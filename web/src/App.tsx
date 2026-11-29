@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
+import { AccountLoginHost } from './components/AccountLoginDialog'
 import { api, apiErrorMessage } from './api'
 import { AgentProviderInfo, Project, Provider, SearchHit, SearchNavTarget, SessionPeekTarget } from './types'
 import { t } from './i18n'
@@ -962,6 +963,7 @@ export default function App() {
     <ModulesProvider>
     <div className={`app-layout${sidebarCollapsed ? ' sidebar-collapsed' : ''} mobile-on-${mobileScreen}`}>
       <ToastContainer toasts={toasts} onDismiss={dismiss} />
+      <AccountLoginHost />
       {updateReady && <UpdatePill onApply={applyUpdate} />}
       {/* Backdrop for mobile drawer — tap to close */}
       <div

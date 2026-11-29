@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { fmtReset, pickClass, fmtPct, limitLabel } from './usageFormat'
 import { RuntimeLine, RuntimeTagChip, runtimeStats } from './RuntimeTag'
+import { openAccountLogin } from '../lib/accountLogin'
 import {
   useRuntimeStatus, buildRuntimeRows, fallbackRuntimeRow, globalDefaultAccount, refreshRuntimeStatus,
   serverNow, windowKeys, type RuntimeRow,
@@ -73,9 +74,37 @@ function DefaultSwitch({ rows, now, projectAccount, onSwitched }: {
           that, not this default.
         </div>
       )}
-      {rows.some(r => !r.available) && (
-        <div className="usage-accounts-foot">
-          Greyed-out account needs a login: <code>tools/claude-acct login &lt;id&gt;</code>
+    </div>
+  )
+}
+
+/** Sign-in from the menu: a red "Log in" per signed-out Claude account, and a quiet
+ *  "log in again" line for the rest (a login the CLI still reports as valid can still be
+ *  revoked on claude.ai). Both open the ONE cockpit sign-in dialog (lib/accountLogin). */
+function AccountSignIn({ rows, onOpen }: { rows: RuntimeRow[]; onOpen: () => void }) {
+  const out = rows.filter(r => r.loginRequired)
+  const ok = rows.filter(r => !r.loginRequired)
+  if (!rows.length) return null
+  const open = (r: RuntimeRow) => { onOpen(); openAccountLogin(r.account!, r.name) }
+  return (
+    <div className="rt-signin">
+      {out.map(r => (
+        <button key={r.key} className="rt-signin-btn" onClick={() => open(r)}
+                title={r.reason || 'signed out'} data-testid={`account-login-${r.account}`}>
+          <RuntimeTagChip tag={r.tag} />
+          <span>{r.name} is signed out</span>
+          <span className="rt-signin-cta">Log in</span>
+        </button>
+      ))}
+      {ok.length > 0 && (
+        <div className="usage-accounts-foot rt-signin-again">
+          Log in again:{' '}
+          {ok.map((r, i) => (
+            <span key={r.key}>
+              {i > 0 && ' · '}
+              <button className="rt-signin-link" onClick={() => open(r)}>{r.name}</button>
+            </span>
+          ))}
         </div>
       )}
     </div>
@@ -258,6 +287,7 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
             )}
           </div>
           {current?.error && <div className="usage-accounts-msg rt-error">{current.error}</div>}
+          <AccountSignIn rows={claudeAccounts} onOpen={() => { setExpanded(false); setHover(false) }} />
 
           {/* Every window of the runtime on screen — the pill only carries the binding one. */}
           {shown.windows ? (

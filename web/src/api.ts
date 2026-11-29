@@ -114,6 +114,23 @@ export interface AccountRow {
   shared_broken: string[]
   limits: Record<string, UsageLimitRow> | null
   limits_ts: number | null
+  /** The CLI says this account is signed out (or its credentials are gone) — offer "Log in". */
+  login_required?: boolean
+  /** ISO time the CLI reports the login lapses, when it knows. */
+  login_expires_at?: string | null
+}
+
+/** One cockpit sign-in (`claude auth login` running on the server, waiting for the code). */
+export interface AccountLoginSession {
+  ok: boolean
+  login_id: string
+  account: string
+  state: 'starting' | 'waiting_code' | 'exchanging' | 'done' | 'failed' | 'cancelled'
+  /** The sign-in page to open in the browser; empty once the code was submitted. */
+  url: string
+  error: string
+  email: string
+  expires_in: number
 }
 
 export interface AccountsPayload {
@@ -767,6 +784,18 @@ export const api = {
   accountRemove: (id: string) =>
     apiFetch<{ ok: boolean; active: string }>(
       '/api/accounts/remove', { method: 'POST', body: JSON.stringify({ id }) }),
+  /** Start `claude auth login` for this account on the server → the sign-in URL. */
+  accountLoginStart: (id: string) =>
+    apiFetch<AccountLoginSession>(
+      `/api/accounts/${encodeURIComponent(id)}/login`, { method: 'POST', body: '{}' }),
+  /** Hand the code the browser showed to the waiting CLI. */
+  accountLoginCode: (loginId: string, code: string) =>
+    apiFetch<AccountLoginSession>(
+      `/api/accounts/login/${encodeURIComponent(loginId)}/code`,
+      { method: 'POST', body: JSON.stringify({ code }) }),
+  accountLoginCancel: (loginId: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/accounts/login/${encodeURIComponent(loginId)}/cancel`, { method: 'POST', body: '{}' }),
 
   // Usage analytics — full historical cost/usage over ALL ~/.claude transcripts
   // (CLI + Cardloop + sub-agents). days='all' for all-time; models = filter subset.

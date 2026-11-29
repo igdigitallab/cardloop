@@ -847,6 +847,9 @@ class _LiveEntry:
     drain_task: object = None
     # Set by the drain when the CLI process died between turns; see _live_client_gone.
     gone: str = ""
+    # The subscription this CLI was launched on ("" = main). A login from the cockpit
+    # evicts the idle clients of that account so the next turn starts on the new tokens.
+    account: str = ""
 
 
 _live_clients: "dict[str, _LiveEntry]" = {}  # session_key -> _LiveEntry
@@ -2172,6 +2175,26 @@ async def _evict_live_client(session_key: str, ctx: "dict | None") -> None:
               f"{_DISCONNECT_WAIT_SEC}s or failed ({exc!r}); teardown continues in the background")
 
 
+async def evict_idle_clients_for_account(account_id: str, ctx: "dict | None") -> list[str]:
+    """Evict every IDLE live client launched on this subscription; returns their keys.
+
+    Called after the operator logs that account in from the cockpit. A CLI that hit
+    "Not logged in" keeps running with what it read at launch; dropping it makes the next turn
+    start a fresh process on the new credentials. A client mid-turn or with live sub-agents is
+    left alone, exactly like the LRU rule — killing live work is never the price of a login.
+    """
+    want = "" if account_id in ("", "main") else account_id
+    registry: "dict[str, _LiveEntry]" = (ctx or {}).get("live_clients", _live_clients)
+    _running_dict = (ctx or {}).get("running", running)
+    keys = [k for k, e in list(registry.items())
+            if (e.account if e.account not in ("", "main") else "") == want
+            and k not in _running_dict and not _session_has_live_subagents(k)]
+    for k in keys:
+        print(f"[live-client] {k}: evicting after a login to {account_id or 'main'!r}")
+        await _evict_live_client(k, ctx)
+    return keys
+
+
 async def rewind_conversation(
     cwd: str,
     resume_session_id: str,
@@ -2393,6 +2416,7 @@ async def _get_or_create_live_client(
         last_used=time.monotonic(),
         idle_task=None,
         session_key=session_key,
+        account=account or "",
     )
     registry[session_key] = entry
     entry.idle_task = _schedule_idle_eviction(session_key, ctx)

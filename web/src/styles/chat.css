@@ -752,6 +752,13 @@
   border: none;
   padding: 0;
 }
+.chat-msg-login { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.chat-msg-login-btn {
+  padding: 3px 12px; font-size: 12px; font-weight: 600; font-family: var(--sans);
+  color: var(--red); background: var(--bg-card, transparent);
+  border: 1px solid var(--red); border-radius: var(--radius-sm); cursor: pointer;
+}
+.chat-msg-login-btn:hover { background: var(--bg3); }
 
 /* Meta row under a message: timestamp + the action row on ONE line, right-aligned.
    The time is a sibling of .msg-actions (not a child) so it keeps full opacity while

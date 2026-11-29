@@ -264,3 +264,27 @@
   .settings-check-hit { min-width: 44px; min-height: 44px; margin: -12px -8px -12px 0; }
   .settings-check-hit input { width: 22px; height: 22px; }
 }
+
+/* ── Account sign-in dialog (AccountLoginDialog) ─────────────────────── */
+.acct-login-modal { max-width: 480px; }
+.acct-login-body { display: flex; flex-direction: column; gap: 14px; }
+.acct-login-step { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; }
+.acct-login-step-dim { opacity: .7; }
+.acct-login-num {
+  flex: 0 0 auto; width: 20px; height: 20px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--border2); font-size: 11px; font-family: var(--mono); color: var(--text2);
+}
+.acct-login-step-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.acct-login-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.acct-login-copy { padding: 6px 12px; }
+.acct-login-url {
+  font-family: var(--mono); font-size: 10px; color: var(--text3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all;
+}
+.acct-login-code { flex: 1; min-width: 0; min-height: 36px; padding: 6px 10px; font-family: var(--mono); font-size: 13px; }
+.acct-login-submit { width: auto; padding: 7px 16px; }
+.acct-login-note { font-size: 12px; color: var(--text3); }
+.acct-login-ok { font-size: 13px; color: var(--green, var(--text)); }
+.acct-login-fail { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.acct-login-foot { display: flex; justify-content: flex-end; gap: 6px; }

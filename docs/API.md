@@ -291,14 +291,23 @@ Knobs: `HEALTH_CHECK_MODE`, `HEALTH_CHECK_INTERVAL_SEC`, `HEALTH_CONTEXT_FLOOR_W
 An extra Claude subscription is a separate `CLAUDE_CONFIG_DIR` under `~/.claude-accounts/<id>/`
 holding only its own `.credentials.json`; `projects/`, `skills/`, `hooks/`, `settings.json` … are
 symlinked back to `~/.claude` so history and session resume stay shared. `main` is virtual and
-injects no env at all. Login happens in a terminal: `tools/claude-acct login <id>`.
+injects no env at all. Login happens in the cockpit ("Log in" in the runtime menu, or on a refused
+chat send) — the server runs the CLI's own `claude auth login` in that account's dir and the operator
+pastes back the code the browser shows (`account_login.py`); `tools/claude-acct login <id>` is the
+terminal fallback.
 
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
-| `GET` | `/api/accounts` | All selectable accounts: `{id,label,is_main,active,ok,reason,email,plan,shared_ok,shared_broken}` + `active`, `accounts_root`, `login_hint` | Yes |
+| `GET` | `/api/accounts` | All selectable accounts: `{id,label,is_main,active,ok,reason,email,plan,shared_ok,shared_broken,login_required,login_expires_at}` + `active`, `accounts_root`, `login_hint`. `login_required` = the CLI says signed out (or the credentials a login would write are missing) | Yes |
 | `POST` | `/api/accounts` | `{id,label?}` → scaffold `~/.claude-accounts/<id>` with shared symlinks and register it. Returns `linked[]` and `next_step` (the login command). Not usable until logged in | Yes |
 | `POST` | `/api/accounts/active` | `{id}` → every SUBSEQUENT run uses that subscription. `400` + reason if the account has no readable credentials. Response `in_flight` = runs still executing on the previous account | Yes |
 | `POST` | `/api/accounts/remove` | `{id}` → forget the account (files on disk are left untouched); active falls back to `main` | Yes |
+| `POST` | `/api/accounts/{id}/login` | Start `claude auth login --claudeai` for that account (its own `CLAUDE_CONFIG_DIR`; `main` = none) → `{login_id, account, state:"waiting_code", url, expires_in}`. One sign-in per account: a new start cancels the previous one. An abandoned or failed attempt never touches existing credentials. `400` + reason if no URL appears within 25 s | Yes |
+| `POST` | `/api/accounts/login/{login_id}/code` | `{code}` → written to the waiting CLI's stdin (never logged). `200 {state:"done", email, account_info}` or `400 {state:"failed", error}` with the CLI's own reason; a refused code ends that CLI run, so retry = a new `/login` | Yes |
+| `POST` | `/api/accounts/login/{login_id}/cancel` | Kill the waiting CLI | Yes |
+| `GET` | `/api/accounts/{id}/auth-status` | Fresh sign-in state `{account, status:{logged_in,method,email,expires_at}\|null, login_required}`. A credentials file with a token and a future `refreshTokenExpiresAt` answers without spawning the CLI; otherwise `claude auth status --json` | Yes |
+
+A chat send on a signed-out subscription is refused BEFORE the engine runs: `409 {error, login_required:true, account}` — the chat renders a "Log in" button and puts the text back in the composer. `/api/agent-providers` account rows carry `login_required`, `login_expires_at` and `falls_back` (the server swaps an inherited pin only on a failed file check, never on a CLI-reported sign-out).
 
 Per-project pinning rides on the ordinary project settings: `POST /api/projects/{id}/settings`
 with `{"account": "<id>"}` pins that project (chat, board cards and deferred runs) to one

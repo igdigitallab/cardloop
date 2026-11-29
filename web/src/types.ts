@@ -113,6 +113,12 @@ export interface AgentProviderAccount {
   plan?: string
   /** Why it is unavailable — surfaced as the row's title attribute. */
   reason?: string
+  /** Signed out (or credentials gone): the runtime menu offers "Log in" for it. */
+  login_required?: boolean
+  login_expires_at?: string | null
+  /** The server swaps an INHERITED pin on this account for the global one (failed file check).
+   *  A CLI-reported sign-out greys the row but does not swap — the turn is refused instead. */
+  falls_back?: boolean
 }
 
 /** spec-092 P3: an inference endpoint this provider's harness can be pointed at.
@@ -845,6 +851,8 @@ export interface ChatMessage {
   sessionBreak?: { prev: PrevSession; next: string | null }
   /** Error message if the turn ended with an error */
   error?: string
+  /** The turn was refused because this Claude account is signed out — render "Log in". */
+  loginAccount?: string
   /** Unix timestamp (ms) when the message was created / result arrived */
   ts?: number
   /** Cost visibility metrics — stamped when result event arrives (assistant only) */

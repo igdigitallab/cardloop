@@ -281,6 +281,24 @@
 .rt-follow .rt-line-stat { color: var(--text3); }
 .rt-head-note { text-transform: none; letter-spacing: 0; }
 .rt-error { color: var(--red); }
+/* Sign-in from the runtime menu: red rows for signed-out accounts, a quiet re-login line. */
+.rt-signin { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
+.rt-signin-btn {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  padding: 4px 8px; background: transparent; border: none; border-radius: var(--radius-sm);
+  color: var(--red); font-size: 11px; font-family: var(--sans); text-align: left; cursor: pointer;
+}
+.rt-signin-btn:hover { background: var(--bg3); }
+.rt-signin-cta {
+  margin-left: auto; padding: 1px 7px; border: 1px solid var(--red); border-radius: var(--radius-sm);
+  font-weight: 600;
+}
+.rt-signin-again { padding-top: 2px; }
+.rt-signin-link {
+  background: none; border: none; padding: 0; color: var(--text2); font: inherit;
+  text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+}
+.rt-signin-link:hover { color: var(--text); }
 .rt-windows { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
 
 /* Default switch: segmented [M 22%] [W 98%] — Claude accounts only. */

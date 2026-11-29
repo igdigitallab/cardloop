@@ -43,6 +43,9 @@ E2E_PROJECT_IDS = ["e2e-text", "e2e-tool", "e2e-slow", "e2e-busy", "e2e-multiblo
 # The project-health pill scenarios (test_project_health.py) own one project.
 E2E_PROJECT_IDS.append("e2e-health")
 
+# Signing a subscription in from the cockpit (test_account_login.py).
+E2E_PROJECT_IDS.append("e2e-acctlogin")
+
 # The agent file-drop + option-picker scenario (test_chat_file_drop.py).
 E2E_PROJECT_IDS.append("e2e-filedrop")
 
@@ -130,6 +133,30 @@ def _seed_data(dest: Path, project_cwds: dict, extras: "dict | None" = None) -> 
     }
     (data_dir / "topics.json").write_text(json.dumps(topics, indent=2))
     (data_dir / "sessions.json").write_text("{}")
+
+
+def _claude_cli_env(env: dict, fake_home: Path, bindir: Path) -> None:
+    """Point the cockpit's `claude` at tests/fake_claude_cli.py, and its Claude dirs at fake_home.
+
+    account_login asks the CLI whether an account is signed out before every turn; the real
+    CLI against an empty fake HOME would say "signed out" and refuse every send in the suite.
+    The fake only writes inside FAKE_CLAUDE_CLI_ROOT. CLAUDE_CONFIG_DIR & co. are dropped: an
+    agent's shell exports the REAL one, and the cockpit would otherwise treat that live
+    subscription as its `main` (it used to read its tokens for the usage badge).
+    """
+    import stat as _stat
+    import sys as _sys
+
+    fake = Path(__file__).resolve().parent.parent / "fake_claude_cli.py"
+    wrapper = bindir / "claude"
+    wrapper.write_text(f'#!/bin/sh\nexec "{_sys.executable}" "{fake}" "$@"\n')
+    wrapper.chmod(wrapper.stat().st_mode | _stat.S_IXUSR)
+    for k in ("CLAUDE_CONFIG_DIR", "CLAUDE_ACCOUNTS_DIR", "CLAUDE_CREDENTIALS_PATH",
+              "CLAUDE_CODE_OAUTH_TOKEN"):
+        env.pop(k, None)
+    env["CLAUDE_CLI_PATH"] = str(wrapper)
+    env["FAKE_CLAUDE_CLI_ROOT"] = str(fake_home)
+    env["FAKE_CLAUDE_EMAIL"] = "e2e-login@example.com"
 
 
 def _wait_for_health(base_url: str, timeout: float = 20.0) -> None:
@@ -231,6 +258,7 @@ def e2e_server(tmp_path_factory):
     })
     env.pop("ANTHROPIC_API_KEY", None)
     env.pop("WEB_COOKIE_SALT", None)   # a developer's real salt must not leak in (spec-096 P3.1 test)
+    _claude_cli_env(env, fake_home, tmp_path_factory.mktemp("e2e-claude-bin"))
     # This cockpit is the "Grok switched OFF" half of the suite: a developer's own GROK_* must not turn it on.
     for k in [k for k in env if k.startswith("GROK_")]:
         env.pop(k)
@@ -289,6 +317,7 @@ def e2e_grok_server(tmp_path_factory):
     })
     env.update(gs.grok_env(app_dir, bindir, wrapper, tmp_path_factory.mktemp("e2e-grok-denied")))
     env.pop("ANTHROPIC_API_KEY", None)
+    _claude_cli_env(env, fake_home, tmp_path_factory.mktemp("e2e-grok-claude-bin"))
     for k in [k for k in env if k.startswith("GROK_") and k not in ("GROK_ENABLED", "GROK_BIN", "GROK_SANDBOX_DENY")]:
         env.pop(k)  # a developer's own GROK_HOME / GROK_ENABLED must not leak in
     # `~/.claude` exists on every real host and the sandbox deny list names it when it does — the

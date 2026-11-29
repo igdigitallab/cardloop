@@ -61,6 +61,7 @@ import {
   sinceFor,
 } from '../lib/historyPaging'
 import { streamErrorText } from '../lib/streamErrors'
+import { openAccountLogin, loginRequiredAccount } from '../lib/accountLogin'
 import { Modal, ModalHead } from '../components/Modal'
 import { Paperclip, ClipboardList, Wrench, Clock, Square, Pencil, Trash2, File, Image, Flame, Snowflake, Plus } from 'lucide-react'
 
@@ -3365,6 +3366,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     const filePaths = readyFiles.map(a => `attached file: ${a.path}`)
     const fullPrompt = filePaths.length > 0 ? `${effectiveText}\n\n${filePaths.join('\n')}` : effectiveText
 
+    // What the composer held, so a turn the server REFUSES (signed-out subscription, provider
+    // off, backend down) gives the operator their text back instead of eating it.
+    const restoreInput = overrideText === undefined ? input : null
+    const restoreAttachments = overrideText === undefined ? attachments : null
     if (overrideText === undefined) { setInput(''); setAttachments([]) }
     setError('')
     setStreaming(true)
@@ -3425,8 +3430,23 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
 
       if (!res.ok || !res.body) {
         const errText = await res.text().catch(() => res.statusText)
+        let errBody: unknown = null
+        try { errBody = JSON.parse(errText) } catch { /* not JSON */ }
+        if (!res.ok) {
+          // A refusal is a clean end, like an `error` frame: the turn never ran, so history has
+          // none of it, and the recovery hydrate in `finally` used to replace the feed with that
+          // history — the message and the reason vanished together ("my message just disappears"
+          // when the chat's subscription was signed out).
+          gotError = true
+          if (restoreInput !== null) {
+            setInput(cur => (cur ? cur : restoreInput))
+            if (restoreAttachments) setAttachments(cur => (cur.length ? cur : restoreAttachments))
+          }
+        }
         // The server's sentence, not the JSON around it ("grok is not enabled for this project").
-        throw new Error(errorTextFromBody(errText))
+        throw Object.assign(new Error(errorTextFromBody(errText)), {
+          loginAccount: loginRequiredAccount(errBody),
+        })
       }
 
       // Seq of the latest tool frame on this stream: a 'text' after it closes a NEW block (see
@@ -3662,7 +3682,14 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         // A dropped connection is not a dead turn — say so (lib/streamErrors).
         const msg = streamErrorText(err)
         setError(msg)
-        setMessages(prev => finalizeStreaming(prev, msg))
+        const loginAccount = (err as { loginAccount?: string | null } | null)?.loginAccount || undefined
+        setMessages(prev => {
+          const next = finalizeStreaming(prev, msg)
+          const last = next[next.length - 1]
+          return loginAccount && last?.role === 'assistant' && last.error === msg
+            ? [...next.slice(0, -1), { ...last, loginAccount }]
+            : next
+        })
       }
     } finally {
       window.clearInterval(watchdog)
@@ -4409,6 +4436,18 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                   onClick={() => setResetModalOpen(true)}
                 >
                   {rotating ? '…' : t['chat.wall_reset_btn']}
+                </button>
+              </div>
+            )
+          }
+          if (msg.loginAccount) {
+            // Signed-out subscription: fix it in place — the text is back in the composer.
+            const acct = msg.loginAccount
+            return (
+              <div className="chat-msg-error chat-msg-login" data-testid="chat-login-required">
+                <span>⚠ {msg.error}</span>
+                <button className="chat-msg-login-btn" onClick={() => openAccountLogin(acct)}>
+                  Log in
                 </button>
               </div>
             )

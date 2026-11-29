@@ -33,6 +33,8 @@ export interface RuntimeRow {
   backend: string
   available: boolean
   reason?: string
+  /** Claude accounts only: signed out — the menu offers "Log in" for this row. */
+  loginRequired?: boolean
   /** False when there is no percentage to show: a local backend (it spends no subscription)
    *  or a provider that publishes no limit windows (Grok). `limitsNote` tells them apart. */
   hasQuota: boolean
@@ -297,6 +299,7 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
           account: a.id, backend: '', available: p.available && a.available,
           reason: !p.available ? (p.error || 'Claude is not available')
             : a.available ? undefined : (a.reason || 'this subscription cannot run'),
+          loginRequired: !!a.login_required,
           // An API key / cloud provider bills per token: the plan windows do not apply, and an
           // empty bar would read as "limits not read yet" forever.
           hasQuota: !perToken,
@@ -408,11 +411,13 @@ export function effectiveRuntimeKey(
   return `claude:${chat?.account || projectAccount || globalAccount || 'main'}:`
 }
 
-/** Ids of Claude accounts the registry says cannot run. */
+/** Ids of Claude accounts the server swaps out of an INHERITED pin (its `accounts.resolve` rule). */
 export function unusableAccounts(providers: AgentProviderInfo[]): Set<string> {
   const out = new Set<string>()
   for (const a of providers.find(p => p.provider === 'claude')?.accounts ?? []) {
-    if (!a.available) out.add(a.id)
+    // `falls_back` is the server's own swap rule (accounts.resolve); a signed-out account is
+    // greyed in the menu but NOT swapped, so it must not leave this set's caller guessing.
+    if (a.falls_back ?? !a.available) out.add(a.id)
   }
   return out
 }

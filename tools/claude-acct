@@ -12,6 +12,9 @@
 #   tools/claude-acct check  work            verify credentials + shared dirs
 #   tools/claude-acct run    work -- <cmd>   run any command bound to that account
 #
+# The cockpit can do the login itself ("Log in" in the runtime menu — account_login.py runs
+# `claude auth login` for you); this script is the terminal fallback.
+#
 # Nothing here writes to ~/.claude. The only file that is NOT shared with the main account
 # is .credentials.json — that is the whole point.
 set -euo pipefail

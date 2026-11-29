@@ -45,6 +45,7 @@ import schedules as _schedules
 import modules as _modules
 # Multi-subscription switch: which credentials every new run uses.
 import accounts as _accounts
+import account_login as _account_login
 # spec-096 P2: the ONE atomic writer for every secret file (mkstemp = 0600 from creation).
 import fsutil as _fsutil
 import auth_salt as _auth_salt
@@ -9271,10 +9272,18 @@ async def api_usage(req: web.Request) -> web.Response:
 
 async def api_accounts(req: web.Request) -> web.Response:
     accounts = _accounts.list_accounts()
+    probe = req.app["ctx"].get("account_auth_status")
+    if probe is not None:
+        res = await asyncio.gather(*(probe(a["id"]) for a in accounts), return_exceptions=True)
+        for a, st in zip(accounts, res):
+            st = None if isinstance(st, BaseException) else st
+            a["login_required"] = _account_login.needs_login(st) or (
+                not a.get("ok") and any(r in (a.get("reason") or "") for r in _LOGIN_FIXABLE_REASONS))
+            a["login_expires_at"] = (st or {}).get("expires_at")
     return web.json_response({
         "active": _accounts.active_id(),
         "accounts": accounts,
-        # The exact command to run in the cockpit terminal to log a fresh account in.
+        # Fallback for a terminal; the cockpit's own "Log in" button runs the same CLI flow.
         "login_hint": "tools/claude-acct login <id>",
         "accounts_root": str(_accounts.accounts_root()),
     })
@@ -9332,6 +9341,62 @@ async def api_accounts_remove(req: web.Request) -> web.Response:
     if not ok:
         return web.json_response({"error": reason}, status=400)
     return web.json_response({"ok": True, "active": _accounts.active_id()})
+
+
+# ── Log a subscription in from the cockpit (account_login.py) ─────────────────────────────────
+# POST /api/accounts/{id}/login              → start `claude auth login` → {login_id, url, …}
+# POST /api/accounts/login/{login_id}/code   → {code} → the CLI's verdict {state, email, error}
+# POST /api/accounts/login/{login_id}/cancel → kill the waiting CLI
+# GET  /api/accounts/{id}/auth-status        → fresh `claude auth status` for one account
+# The code goes straight to the CLI's stdin; it is never logged or stored.
+
+async def api_account_login_start(req: web.Request) -> web.Response:
+    aid = (req.match_info.get("id") or "").strip()
+    try:
+        sess = await _account_login.start(aid)
+    except _account_login.LoginError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    return web.json_response({"ok": True, **sess.public()})
+
+
+async def api_account_login_code(req: web.Request) -> web.Response:
+    try:
+        body = await req.json()
+    except Exception:
+        return web.json_response({"error": "bad request"}, status=400)
+    login_id = req.match_info.get("login_id") or ""
+    try:
+        sess = await _account_login.submit(login_id, str(body.get("code") or ""))
+    except _account_login.LoginError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    out = sess.public()
+    if sess.state != "done":
+        return web.json_response({"ok": False, **out, "error": sess.error or "login failed"},
+                                 status=400)
+    return web.json_response({"ok": True, **out, "account_info": _accounts.inspect(sess.account_id)})
+
+
+async def api_account_login_cancel(req: web.Request) -> web.Response:
+    _account_login.cancel(req.match_info.get("login_id") or "")
+    return web.json_response({"ok": True})
+
+
+async def api_account_auth_status(req: web.Request) -> web.Response:
+    aid = (req.match_info.get("id") or "").strip()
+    if aid != _accounts.MAIN_ID and aid not in _accounts.load_state()["accounts"]:
+        return web.json_response({"error": f"unknown account {aid!r}"}, status=404)
+    status = await _account_login.auth_status(aid, max_age=0)
+    return web.json_response({"account": aid, "status": status,
+                              "login_required": _account_login.needs_login(status)})
+
+
+async def _evict_after_login(account_id: str, ctx: dict) -> None:
+    """A CLI launched while the account was signed out keeps its dead tokens; drop the idle ones."""
+    try:
+        import engine as _eng
+        await _eng.evict_idle_clients_for_account(account_id, ctx)
+    except Exception as exc:
+        print(f"[account-login] {account_id}: idle-client eviction failed: {exc!r}")
 
 
 # GET /api/usage/ledger?days=7  → aggregates over the on-disk cost ledger (data/usage_ledger.jsonl).
@@ -12715,18 +12780,37 @@ async def api_agent_providers(req: web.Request) -> web.Response:
     # by accounts.resolve(). Codex has no account dimension of its own (one ChatGPT
     # subscription per host), so it reports an empty list rather than omitting the key —
     # a consumer can then treat `accounts` as always present.
-    claude_accounts = [
-        {
+    _acct_list = _accounts.list_accounts()
+    # `claude auth status` per account (cached ~90 s, probed in parallel): the file check above
+    # cannot see a signed-out `main` — it always validates — so without this the picker offered
+    # a dead subscription as usable. Unknown (no probe, timeout) never greys anything out.
+    _status_probe = ctx.get("account_auth_status")
+    _statuses: list = [None] * len(_acct_list)
+    if _status_probe is not None:
+        _res = await asyncio.gather(*(_status_probe(a.get("id")) for a in _acct_list),
+                                    return_exceptions=True)
+        _statuses = [None if isinstance(r, BaseException) else r for r in _res]
+    claude_accounts = []
+    for a, _st in zip(_acct_list, _statuses):
+        _signed_out = _account_login.needs_login(_st)
+        _fixable = _signed_out or any(r in (a.get("reason") or "") for r in _LOGIN_FIXABLE_REASONS)
+        claude_accounts.append({
             "id": a.get("id"),
             "label": a.get("label") or a.get("id"),
-            "available": bool(a.get("ok")),
+            "available": bool(a.get("ok")) and not _signed_out,
             "active": bool(a.get("active")),
-            "email": a.get("email") or "",
+            "email": a.get("email") or (_st or {}).get("email") or "",
             "plan": a.get("plan") or "",
-            "reason": a.get("reason") or "",
-        }
-        for a in _accounts.list_accounts()
-    ]
+            "reason": ("signed out — log in" if _signed_out else (a.get("reason") or "")),
+            # The UI offers "Log in" on exactly these rows.
+            "login_required": bool(_fixable),
+            # accounts.resolve() swaps an inherited account for the global one ONLY on a failed
+            # file check — never for a CLI-reported sign-out (a signed-out `main` stays `main`
+            # and the turn is refused). The UI mirrors THIS, not `available`, or its pill would
+            # name a subscription the server is not going to use.
+            "falls_back": not bool(a.get("ok")),
+            "login_expires_at": (_st or {}).get("expires_at"),
+        })
     # spec-092 P3: the local endpoint is a BACKEND of claude, not a third provider — the
     # bundled CLI is the harness either way, only ANTHROPIC_BASE_URL changes. Its row is
     # always listed (so the operator can see it exists and why it is down) but is only
@@ -14764,6 +14848,46 @@ async def _resolve_run_backend(ctx: dict, chat: "dict | None", provider: str,
     return backend, ""
 
 
+# `accounts.validate` reasons a login fixes (the rest — a missing config dir, an unregistered
+# id — need `tools/claude-acct new`, not a sign-in).
+_LOGIN_FIXABLE_REASONS = ("not logged in", "no accessToken", "credentials unreadable")
+
+
+def _login_required_body(account_id: str, detail: str = "") -> dict:
+    """The 409 body for a turn refused because its subscription is signed out.
+
+    `login_required` + `account` let the chat put a "Log in" button next to the refusal instead
+    of only a sentence — the operator fixes it in place and sends again.
+    """
+    try:
+        label = _accounts.inspect(account_id).get("label") or account_id
+    except Exception:
+        label = account_id
+    msg = f"The {label!r} subscription is signed out — log in, then send again."
+    if detail:
+        msg += f" ({detail})"
+    return {"error": msg, "login_required": True, "account": account_id}
+
+
+async def _account_signed_out(ctx: dict, account_id: str) -> bool:
+    """True only when the CLI itself says this account is signed out, confirmed fresh.
+
+    The cached answer (<= 90 s) decides whether to look closer; a refusal always re-asks the CLI,
+    so a login done in a terminal a minute ago never bounces a message. No probe wired (unit
+    tests, an install without bot.py) or a probe that cannot tell = never refuse.
+    """
+    probe = ctx.get("account_auth_status")
+    if probe is None:
+        return False
+    try:
+        if not _account_login.needs_login(await probe(account_id)):
+            return False
+        return _account_login.needs_login(await probe(account_id, max_age=0))
+    except Exception as exc:
+        print(f"[account-login] sign-in check for {account_id!r} failed: {exc!r}")
+        return False
+
+
 def _resolve_run_account(chat: "dict | None", project: "dict | None") -> "tuple[str | None, str]":
     """Which Claude subscription answers this turn: chat override -> project default.
 
@@ -16161,6 +16285,11 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # quietly spending `main` (see _resolve_run_account).
     _run_account, _run_account_err = _resolve_run_account(_run_chat, project)
     if _run_account_err:
+        _pinned_acct = str((_run_chat or {}).get("account") or "")
+        if _pinned_acct and any(r in _run_account_err for r in _LOGIN_FIXABLE_REASONS):
+            return web.json_response(
+                _login_required_body(_pinned_acct, _run_account_err.split("cannot run: ", 1)[-1]),
+                status=409)
         return web.json_response({"error": _run_account_err}, status=409)
     # spec-092 P3: the inference endpoint. A chat pinned to the local backend refuses here
     # when the box is down, instead of dying mid-turn — and never silently falls back to the
@@ -16173,6 +16302,14 @@ async def api_project_chat(req: web.Request) -> web.Response:
     model, _model_note = await _coerce_model_for_backend(ctx, _run_backend, model)
     if _model_note:
         print(f"[runtime] {session_key}: {_model_note}")
+    # A signed-out subscription used to take the message, start the CLI, and answer "Not logged
+    # in · Please run /login" — or, for `main`, give no sign at all until the turn died. Refuse
+    # BEFORE the run with the account named, so the chat can offer the login in place.
+    if _spec.is_default and not _run_backend:
+        _eff_account = _accounts.resolve(_run_account)
+        if await _account_signed_out(ctx, _eff_account):
+            print(f"[account-login] {session_key}: refused a turn — {_eff_account!r} is signed out")
+            return web.json_response(_login_required_body(_eff_account), status=409)
 
     # spec-092 item 5: a runtime that cannot honour a requested per-turn option ERRORS — it
     # never silently clears the flag (the old `_ask_mode = False for Codex` line removed the
@@ -20700,6 +20837,9 @@ async def start(ctx: dict) -> None:
         # Seed built-in default prompt templates (merge, never overwrite operator entries)
         _seed_default_prompts(ctx)
 
+        # A login from the cockpit drops the idle CLIs still holding that account's dead tokens.
+        _account_login.on_success = lambda _aid, _ctx=ctx: _evict_after_login(_aid, _ctx)
+
         app = web.Application(
             middlewares=[security_headers_middleware, error_middleware, auth_middleware],
             client_max_size=20 * 1024 * 1024,
@@ -20850,6 +20990,10 @@ async def start(ctx: dict) -> None:
         app.router.add_post("/api/accounts", api_accounts_create)
         app.router.add_post("/api/accounts/active", api_accounts_activate)
         app.router.add_post("/api/accounts/remove", api_accounts_remove)
+        app.router.add_post("/api/accounts/{id}/login", api_account_login_start)
+        app.router.add_post("/api/accounts/login/{login_id}/code", api_account_login_code)
+        app.router.add_post("/api/accounts/login/{login_id}/cancel", api_account_login_cancel)
+        app.router.add_get("/api/accounts/{id}/auth-status", api_account_auth_status)
         app.router.add_get("/api/models", api_models)
         app.router.add_get("/api/agent-providers", api_agent_providers)
         app.router.add_post("/api/projects/{id}/chats/{chat_id}/handoff", api_project_chat_handoff)

@@ -139,6 +139,11 @@ def _build_ctx() -> dict:
     # GROK_ENABLED is off, so a chat pinned to Grok errors instead of falling back to Claude.
     ctx["run_grok_engine"] = grok_engine.run_grok_engine
     ctx["grok_provider_info"] = grok_engine.provider_info
+    # "Is this subscription signed out?" (`claude auth status`, cached). Wired here and not
+    # defaulted in webapp: a ctx built by a unit test must never spawn the real CLI, whose
+    # answer would depend on whether the machine running the suite is logged in.
+    import account_login
+    ctx["account_auth_status"] = account_login.auth_status
     return ctx
 
 

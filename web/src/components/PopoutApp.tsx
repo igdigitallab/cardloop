@@ -10,6 +10,7 @@ import { LoginScreen } from './LoginScreen'
 import { ProjectView } from './ProjectView'
 import { Spinner } from './Spinner'
 import { UsageBadge } from './UsageBadge'
+import { AccountLoginHost } from './AccountLoginDialog'
 import { UpdatePill } from './UpdatePill'
 import { ModulesProvider } from '../hooks/useModules'
 import { useBuildWatch } from '../hooks/useBuildWatch'
@@ -137,6 +138,7 @@ export function PopoutApp({ params }: { params: PopoutParams }) {
   return (
     <ModulesProvider>
       <div className="app-layout popout-layout">
+        <AccountLoginHost />
         {updateReady && <UpdatePill onApply={applyUpdate} />}
         <div className="main-area">
           <div className="project-tabbar popout-bar">
