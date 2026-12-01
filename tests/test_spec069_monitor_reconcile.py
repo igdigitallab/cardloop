@@ -29,7 +29,10 @@ import webapp
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(tmp_path, monkeypatch):
+    # _sdk_sessions_dir() resolves under Path.home(): without a tmp HOME every run
+    # wrote eight fake transcripts into the operator's real ~/.claude/projects.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     webapp._monitors.clear()
     webapp._monitors_dismissed.clear()
     yield
