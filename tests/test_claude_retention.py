@@ -1,17 +1,16 @@
-"""tools/claude-retention: what an old session unit is, and what must never be deleted."""
-import importlib.machinery
-import importlib.util
+"""claude_retention + the cockpit sweep: what an old session unit is, what must never be deleted."""
+import asyncio
+import json
 import os
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
-_TOOL = Path(__file__).resolve().parent.parent / "tools" / "claude-retention"
-_loader = importlib.machinery.SourceFileLoader("claude_retention", str(_TOOL))
-_spec = importlib.util.spec_from_loader("claude_retention", _loader)
-cr = importlib.util.module_from_spec(_spec)
-_loader.exec_module(cr)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import claude_retention as cr  # noqa: E402
+import features.session_retention as sr  # noqa: E402
 
 NOW = time.time()
 OLD = NOW - 30 * 86400
@@ -110,6 +109,15 @@ def test_apply_keeps_memory_git_and_unknown_files(world):
     assert (world / ".claude-accounts" / "work" / "projects").is_symlink()
 
 
+def test_accounts_dir_override_is_honoured(world, tmp_path, monkeypatch):
+    elsewhere = tmp_path / "accts"
+    _write(elsewhere / "w2" / "file-history" / SID_OLD / "x@v1", mtime=OLD)
+    _age_dir(elsewhere / "w2" / "file-history" / SID_OLD, OLD)
+    monkeypatch.setenv("CLAUDE_ACCOUNTS_DIR", str(elsewhere))
+    paths = {p for _k, p in _planned(world, {SID_LIVE})}
+    assert elsewhere / "w2" / "file-history" / SID_OLD in paths
+
+
 def test_dry_run_deletes_nothing(world, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(world))
     monkeypatch.setattr(cr, "live_session_ids", lambda: set())
@@ -129,3 +137,56 @@ def test_live_session_ids_reads_cmdlines(tmp_path):
     (tmp_path / "123" / "cmdline").write_bytes(f"claude\0--resume\0{SID_LIVE}\0".encode())
     (tmp_path / "self").mkdir()
     assert cr.live_session_ids(tmp_path) == {SID_LIVE}
+
+
+def test_cli_wrapper_runs_the_module(world, monkeypatch):
+    import subprocess
+    env = dict(os.environ, HOME=str(world))
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    env.pop("CLAUDE_ACCOUNTS_DIR", None)
+    tool = Path(__file__).resolve().parent.parent / "tools" / "claude-retention"
+    out = subprocess.run([sys.executable, str(tool), "--days", "7"], env=env,
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert "would delete session" in out.stdout
+    assert (world / ".claude" / "projects" / "-home-op-app" / f"{SID_OLD}.jsonl").exists()
+
+
+# ── the cockpit loop (features/session_retention) ──
+
+@pytest.mark.parametrize("raw,expected", [
+    (None, None), ("", None), ("0", None), ("0.5", None), ("abc", None), ("-3", None),
+    ("7", 7.0), ("14.5", 14.5),
+])
+def test_configured_days(raw, expected):
+    env = {} if raw is None else {sr.ENV: raw}
+    assert sr.configured_days(env) == expected
+
+
+def test_register_is_a_noop_when_off(monkeypatch):
+    monkeypatch.delenv(sr.ENV, raising=False)
+    sr.register(None, {})  # must not import webapp or start anything
+
+
+def test_sweep_once_applies_and_records(world, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(world))
+    monkeypatch.setattr(cr, "live_session_ids", lambda: {SID_LIVE})
+    data = tmp_path / "data"
+    data.mkdir()
+    rec = asyncio.run(sr.sweep_once({"DATA": data}, 7))
+    assert rec["entries"] == 6 and rec["bytes"] > 0 and "error" not in rec
+    assert sr.read_state(data)["entries"] == 6
+    assert "paths" not in sr.read_state(data)  # thousands of paths never land in the state file
+    app = world / ".claude" / "projects" / "-home-op-app"
+    assert not (app / f"{SID_OLD}.jsonl").exists()
+    assert (app / "memory" / "MEMORY.md").exists() and (app / f"{SID_LIVE}.jsonl").exists()
+
+
+def test_sweep_once_records_a_failure_and_does_not_raise(tmp_path):
+    def boom(days, do_apply):
+        raise PermissionError("denied")
+    data = tmp_path / "data"
+    data.mkdir()
+    rec = asyncio.run(sr.sweep_once({"DATA": data}, 7, run=boom))
+    assert rec["error"] == "PermissionError: denied"
+    assert json.loads((data / sr.STATE_FILE).read_text())["error"] == "PermissionError: denied"

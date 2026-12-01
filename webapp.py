@@ -21129,6 +21129,8 @@ async def start(ctx: dict) -> None:
         _register_load_monitor(app, ctx)
         from features.project_health import register as _register_project_health  # deferred import
         _register_project_health(app, ctx)
+        from features.session_retention import register as _register_retention  # deferred import
+        _register_retention(app, ctx)
 
         # Static files — everything else (SPA)
         app.router.add_get("/dl/{name}", public_download)

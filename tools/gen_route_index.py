@@ -103,6 +103,7 @@ def build_app():
     """Build the full route table without starting anything. Returns (app, feature_of)."""
     sys.path.insert(0, str(ROOT))
     import importlib
+    import importlib.util
 
     import webapp
     from aiohttp import web
@@ -126,6 +127,8 @@ def build_app():
     app = scope["_build_routes"](ctx)
     assert isinstance(app, web.Application)
     for pkg in features:
+        if importlib.util.find_spec(f"features.{pkg}.routes") is None:
+            continue  # a feature may serve no routes (session_retention is only a loop)
         mod = importlib.import_module(f"features.{pkg}.routes")
         mod.add_routes(app)
     return app, webapp, features

@@ -814,7 +814,38 @@ def _data_permissions_fact(data_dir: Path) -> Fact:
     return Fact("data/ permissions", f"{mode:04o} (owner only)")
 
 
-def probe_data(repo_root: Path = REPO_ROOT) -> "list[Fact]":
+def _retention_fact(env: dict, data_dir: Path, now: "float | None" = None) -> Fact:
+    """Is the daily sweep of old Claude Code session data on, and did it run lately?"""
+    raw = (env.get("TRANSCRIPT_RETENTION_DAYS") or "").strip()
+    try:
+        days = float(raw) if raw else 0.0
+    except ValueError:
+        return Fact("session retention", f"TRANSCRIPT_RETENTION_DAYS={raw!r} is not a number — sweep off",
+                    level="warn", remedy="set a whole number of days (e.g. 7) or remove it")
+    if days < 1:
+        return Fact("session retention", "off — transcripts are kept until Claude Code's cleanupPeriodDays",
+                    level="info", remedy="set TRANSCRIPT_RETENTION_DAYS (e.g. 7) if ~/.claude/projects keeps growing")
+    try:
+        state = json.loads((data_dir / "session_retention.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = None
+    if not state:
+        return Fact("session retention", f"keep {days:g} days; no sweep yet (the first runs 10 min after start)",
+                    level="info")
+    age = (now or time.time()) - float(state.get("at") or 0)
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(state.get("at") or 0)))
+    if state.get("error"):
+        return Fact("session retention", f"keep {days:g} days; last sweep {when} FAILED: {state['error']}",
+                    level="warn", remedy="tools/claude-retention --days N shows what it would delete; see the journal [retention]")
+    if age > 3 * 86400:
+        return Fact("session retention", f"keep {days:g} days; last sweep {when} — over 3 days ago",
+                    level="warn", remedy="the daily loop is not running: restart the service, then check the journal [retention]")
+    gb = float(state.get("bytes") or 0) / 2**30
+    return Fact("session retention", f"keep {days:g} days; last sweep {when} deleted {state.get('entries', 0)} "
+                                     f"entries, {gb:.2f} GB")
+
+
+def probe_data(repo_root: Path = REPO_ROOT, env: "dict | None" = None) -> "list[Fact]":
     facts: "list[Fact]" = []
     data_dir = repo_root / "data"
 
@@ -823,6 +854,8 @@ def probe_data(repo_root: Path = REPO_ROOT) -> "list[Fact]":
         return facts
 
     facts.append(Fact("data/ size", _dir_size(data_dir)))
+    facts.append(Fact("Claude transcripts", _dir_size(Path.home() / ".claude" / "projects")))
+    facts.append(_retention_fact(env if env is not None else {}, data_dir))
     facts.append(_data_permissions_fact(data_dir))
 
     topics = _count_json_entries(data_dir / "topics.json")
@@ -1701,7 +1734,7 @@ def collect(repo_root: Path = REPO_ROOT) -> "tuple[dict, list[str]]":
                                  _get_totp_status, repo_root),
         "Service": _safe_section("Service", probe_service, service_name),
         "Runtime": _safe_section("Runtime", probe_runtime, port, repo_root),
-        "Data": _safe_section("Data", probe_data, repo_root),
+        "Data": _safe_section("Data", probe_data, repo_root, env),
         "Load": _safe_section("Load", probe_load, repo_root),
         "Grok": _safe_section("Grok", probe_grok, env, repo_root, secrets_out=grok_secrets),
     }

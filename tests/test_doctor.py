@@ -2804,3 +2804,43 @@ def test_full_access_skips_the_per_project_inspect(box):
     f = box.probe(proc_root=box.tmp / "noproc")[LABEL]
     assert f.level == "info" and "not checked under full access" in f.value
     assert _proj_calls(box) == []
+
+
+# ── session retention (features/session_retention) ──
+
+def _retention(env, data_dir, state=None, now=None):
+    if state is not None:
+        (data_dir / "session_retention.json").write_text(json.dumps(state))
+    return doctor._retention_fact(env, data_dir, now=now)
+
+
+def test_retention_off_is_info(tmp_path):
+    f = _retention({}, tmp_path)
+    assert f.level == "info" and f.value.startswith("off")
+
+
+def test_retention_garbage_value_warns(tmp_path):
+    assert _retention({"TRANSCRIPT_RETENTION_DAYS": "week"}, tmp_path).level == "warn"
+
+
+def test_retention_on_without_a_sweep_yet_is_info(tmp_path):
+    f = _retention({"TRANSCRIPT_RETENTION_DAYS": "7"}, tmp_path)
+    assert f.level == "info" and "no sweep yet" in f.value
+
+
+def test_retention_recent_sweep_is_ok(tmp_path):
+    f = _retention({"TRANSCRIPT_RETENTION_DAYS": "7"}, tmp_path,
+                   {"at": 1_000_000, "days": 7, "entries": 12, "bytes": 3 * 2**30}, now=1_000_000 + 3600)
+    assert f.level == "ok" and "12 entries, 3.00 GB" in f.value
+
+
+def test_retention_stale_sweep_warns(tmp_path):
+    f = _retention({"TRANSCRIPT_RETENTION_DAYS": "7"}, tmp_path,
+                   {"at": 1_000_000, "days": 7, "entries": 0, "bytes": 0}, now=1_000_000 + 4 * 86400)
+    assert f.level == "warn" and "over 3 days ago" in f.value
+
+
+def test_retention_failed_sweep_warns(tmp_path):
+    f = _retention({"TRANSCRIPT_RETENTION_DAYS": "7"}, tmp_path,
+                   {"at": 1_000_000, "days": 7, "error": "PermissionError: denied"}, now=1_000_000 + 60)
+    assert f.level == "warn" and "FAILED" in f.value
