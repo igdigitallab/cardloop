@@ -361,3 +361,20 @@ To inspect the profile by hand: `secret get cloak-manager-token`, then
   2026-11-19: 21 false places for a one-turn Codex session, 32 for Grok, 0 real). `collect_held`
   strips `forget._NOISE_TAGS` from prompts before sampling; the prompt's own digests still use the
   full text. `<task-notification>` stays: it is the session's own sub-agent output.
+
+## Wiping a whole project, not one session: three stores forget does not reach (2026-12-02)
+
+- **Rotated sessions are invisible to forget.** `forget_claude.locate` returns `None` (→ 404) when the
+  transcript and `<sid>/` are gone, and `TRANSCRIPT_RETENTION_DAYS` removes them on schedule. Their text
+  still sits in `search.db`, `usage.db`, `timeline/`, `inbox/`, `audit/`. A project-level wipe needs its own
+  pass: `DELETE FROM doc_rows/docs WHERE project_id=…` under `_get_search_lock()` with `secure_delete` +
+  `wal_checkpoint(TRUNCATE)` + `VACUUM`, and it must run AFTER the files are gone. `search.py` re-indexes
+  anything still on disk, so purging the index first only buys one scan cycle.
+- **"Delete project" is a move, not a delete.** The trash route `shutil.move`s the cwd into `data/trash/`
+  (+ sidecar JSON) and unbinds `topics.json`/`sessions.json`. The data survives until the trash entry is
+  removed by hand.
+- **The nightly journal re-publishes any non-private project.** `tools/daily-journal.py` (cron 03:30)
+  summarises every topic without `"private": true` into `vault/Journal` (→ Syncthing, git push, restic) and
+  Telegram. Set the flag before working on anything that must not spread; `topics.json` is hot-reloaded,
+  and `load_projects()` is the check. `forget.residue_scan` only takes windows from a deleted session;
+  for a marker regex use `rg -a` over `data/` and `~/.claude`.
