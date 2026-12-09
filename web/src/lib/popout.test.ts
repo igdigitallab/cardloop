@@ -17,20 +17,20 @@ test('parsePopoutParams: only ?popout=<id> makes a pop-out', () => {
   assert.equal(parsePopoutParams(''), null)
   assert.equal(parsePopoutParams('?popout='), null)
   assert.equal(parsePopoutParams('?popout=%20'), null)
-  assert.deepEqual(parsePopoutParams('?popout=cardloop'), { projectId: 'cardloop', tab: null })
-  assert.deepEqual(parsePopoutParams('?popout=cardloop&tab=board'), { projectId: 'cardloop', tab: 'board' })
+  assert.deepEqual(parsePopoutParams('?popout=cardloop'), { projectId: 'cardloop', tab: null, embed: false })
+  assert.deepEqual(parsePopoutParams('?popout=cardloop&tab=board'), { projectId: 'cardloop', tab: 'board', embed: false })
 })
 
 test('parsePopoutParams: an unknown tab is dropped, not trusted', () => {
-  assert.deepEqual(parsePopoutParams('?popout=x&tab=secrets'), { projectId: 'x', tab: null })
-  assert.deepEqual(parsePopoutParams('?popout=x&tab=claude-md'), { projectId: 'x', tab: null })
+  assert.deepEqual(parsePopoutParams('?popout=x&tab=secrets'), { projectId: 'x', tab: null, embed: false })
+  assert.deepEqual(parsePopoutParams('?popout=x&tab=claude-md'), { projectId: 'x', tab: null, embed: false })
 })
 
 test('popoutUrl round-trips through parsePopoutParams', () => {
   const url = popoutUrl('my project/1', 'browser')
   assert.ok(url.startsWith('/?'))
-  assert.deepEqual(parsePopoutParams(url.slice(1)), { projectId: 'my project/1', tab: 'browser' })
-  assert.deepEqual(parsePopoutParams(popoutUrl('p').slice(1)), { projectId: 'p', tab: null })
+  assert.deepEqual(parsePopoutParams(url.slice(1)), { projectId: 'my project/1', tab: 'browser', embed: false })
+  assert.deepEqual(parsePopoutParams(popoutUrl('p').slice(1)), { projectId: 'p', tab: null, embed: false })
 })
 
 test('popoutWindowName is stable per project and distinct across projects', () => {

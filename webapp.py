@@ -23,6 +23,7 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import weakref
 import sys
 import threading
 import time
@@ -2726,15 +2727,50 @@ def _record_attempt(ip: str, success: bool) -> None:
         _login_attempts[ip] = bucket[-200:]
 
 
+# EMBED_ALLOWED_ORIGINS: CSV of origins that may frame the cockpit's chat-only view. Strict on
+# purpose: scheme + host [+ port], nothing else (no path, no wildcard, no userinfo) - an entry
+# that does not match is dropped silently, so a typo can only ever LOSE access, never widen it.
+_EMBED_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$")
+
+
+def _embed_allowed_origins() -> "list[str]":
+    """Validated origins from EMBED_ALLOWED_ORIGINS (read per call; empty = framing off)."""
+    out: "list[str]" = []
+    for part in os.environ.get("EMBED_ALLOWED_ORIGINS", "").split(","):
+        part = part.strip()
+        if part and _EMBED_ORIGIN_RE.match(part) and part.lower() not in out:
+            out.append(part.lower())
+    return out
+
+
+def _with_frame_ancestors(existing: "str | None", origins: "list[str]") -> str:
+    """A Content-Security-Policy value whose frame-ancestors is 'self' + origins. An existing
+    policy keeps every other directive; only its frame-ancestors directive is replaced."""
+    directive = "frame-ancestors 'self' " + " ".join(origins)
+    kept = [d.strip() for d in (existing or "").split(";")
+            if d.strip() and not d.strip().lower().startswith("frame-ancestors")]
+    return "; ".join(kept + [directive])
+
+
 @web.middleware
 async def security_headers_middleware(request: web.Request, handler):
     """Add conservative HTTP security headers to every response.
 
     Deliberately omits Content-Security-Policy because the SPA loads inline
     scripts / dynamic imports that a strict CSP would break.
+
+    The one exception to X-Frame-Options: DENY: when EMBED_ALLOWED_ORIGINS is set, the app's
+    HTML document requested with ?embed=1 carries `frame-ancestors 'self' <origins>` instead.
+    Nothing else is ever framable - not the API, not the assets, not the document without embed=1.
     """
     response = await handler(request)
-    response.headers.setdefault("X-Frame-Options", "DENY")
+    origins = _embed_allowed_origins()
+    if (origins and request.get("is_app_document") and request.query.get("embed") == "1"
+            and "X-Frame-Options" not in response.headers):
+        response.headers["Content-Security-Policy"] = _with_frame_ancestors(
+            response.headers.get("Content-Security-Policy"), origins)
+    else:
+        response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     return response
@@ -19651,7 +19687,11 @@ def _render_template_archetype(template_name: str, vars: dict, here: Path, proje
       {{#if_content}} ... {{/if_content}}             — kept for content, removed for others
       {{#if_scratchpad}} ... {{/if_scratchpad}}       — kept for scratchpad, removed for others
     """
-    text = _render_template(template_name, vars, here)
+    return _apply_archetype_blocks(_render_template(template_name, vars, here), project_type)
+
+
+def _apply_archetype_blocks(text: str, project_type: str) -> str:
+    """Resolve the {{#if_*}} archetype-conditional blocks of an already-rendered template."""
 
     def _process_block(t: str, tag: str, keep: bool) -> str:
         open_tag = "{{#" + tag + "}}"
@@ -19953,6 +19993,346 @@ async def api_new_project(req: web.Request) -> web.Response:
         "session_key": session_key,
         "started": True,
     })
+
+
+# ───────────── external-key open-or-create + user-defined archetypes ─────────────
+#
+# An outside system (a CRM) opens a project's chat by its OWN key (`crm-firm:12`). The cockpit
+# finds the project that carries that `ext_key`, or creates it on first use. Creation stays behind
+# the operator's session cookie like every /api/* route: there is no second door.
+
+_EXT_KEY_RE = re.compile(r"^[A-Za-z0-9:_.-]{1,80}$")
+_ARCHETYPE_NAME_RE = re.compile(r"^[a-z0-9-]{1,40}$")
+_ARCHETYPE_VARS = ("name", "slug", "date", "type", "ext_key", "ext_id")
+# One lock for every open/create/bind: creation is rare, and a global lock also serialises two
+# DIFFERENT keys that would pick the same folder name. Kept per event loop (a lock is bound to
+# the loop that first waits on it).
+_EXT_KEY_LOCKS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _ext_key_lock() -> "asyncio.Lock":
+    loop = asyncio.get_running_loop()
+    lock = _EXT_KEY_LOCKS.get(loop)
+    if lock is None:
+        lock = _EXT_KEY_LOCKS[loop] = asyncio.Lock()
+    return lock
+
+
+def _ext_id(key: str) -> str:
+    """The part of an external key after the last colon (the whole key when it has none)."""
+    return key.rsplit(":", 1)[-1]
+
+
+def _archetypes_dir() -> Path:
+    raw = os.environ.get("CARDLOOP_ARCHETYPES_DIR", "").strip()
+    return Path(raw).expanduser() if raw else Path.home() / ".claude-ops" / "archetypes"
+
+
+class _ArchetypeError(ValueError):
+    """A user archetype that cannot be used; the message is shown to the caller (HTTP 400)."""
+
+
+def _load_archetype(name: str) -> dict:
+    """Read and validate <archetypes dir>/<name>/. Returns {name, dir, base, group, model,
+    autostart, onboarding}. Raises _ArchetypeError with a plain message."""
+    if not isinstance(name, str) or not _ARCHETYPE_NAME_RE.match(name):
+        raise _ArchetypeError("archetype: name must match [a-z0-9-]{1,40}")
+    root = _archetypes_dir()
+    adir = root / name
+    try:
+        # resolve() follows symlinks: an archetype folder that points outside the root is refused.
+        adir_real = adir.resolve()
+        adir_real.relative_to(root.resolve())
+    except (OSError, ValueError):
+        raise _ArchetypeError(f"archetype {name!r}: not found") from None
+    if not adir_real.is_dir():
+        raise _ArchetypeError(f"archetype {name!r}: not found")
+    try:
+        meta = json.loads((adir_real / "archetype.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise _ArchetypeError(f"archetype {name!r}: archetype.json is missing") from None
+    except (OSError, ValueError) as e:
+        raise _ArchetypeError(f"archetype {name!r}: archetype.json is not valid JSON ({e})") from None
+    if not isinstance(meta, dict):
+        raise _ArchetypeError(f"archetype {name!r}: archetype.json must be an object")
+    base = meta.get("base")
+    if base not in _PROJECT_ARCHETYPES:
+        raise _ArchetypeError(f"archetype {name!r}: base must be one of {list(_PROJECT_ARCHETYPES)}")
+    group = meta.get("group")
+    if group is not None:
+        group = _normalize_group_path(group) if isinstance(group, str) else None
+        if group is None or len(group) > 120:
+            raise _ArchetypeError(f"archetype {name!r}: group must be a folder path string")
+    model = meta.get("model")
+    if model is not None:
+        if not isinstance(model, str) or model.strip().lower() not in _ALLOWED_MODELS:
+            raise _ArchetypeError(f"archetype {name!r}: model must be one of {sorted(_ALLOWED_MODELS)}")
+        model = model.strip().lower()
+    autostart = meta.get("autostart", False)
+    if not isinstance(autostart, bool):
+        raise _ArchetypeError(f"archetype {name!r}: autostart must be true or false")
+    onboarding = meta.get("onboarding")
+    if onboarding is not None:
+        if (not isinstance(onboarding, str) or not onboarding or onboarding != Path(onboarding).name
+                or onboarding in (".", "..") or not (adir_real / onboarding).is_file()):
+            raise _ArchetypeError(f"archetype {name!r}: onboarding must name a file inside the archetype folder")
+    if autostart and not onboarding:
+        raise _ArchetypeError(f"archetype {name!r}: autostart needs an onboarding file")
+    if not (adir_real / "CLAUDE.md.tpl").is_file():
+        raise _ArchetypeError(f"archetype {name!r}: CLAUDE.md.tpl is missing")
+    return {"name": name, "dir": adir_real, "base": base, "group": group, "model": model,
+            "autostart": autostart, "onboarding": onboarding}
+
+
+def _list_archetypes() -> "list[dict]":
+    """User archetypes for GET /api/archetypes: valid ones with base/group, broken ones with `error`."""
+    root = _archetypes_dir()
+    out: "list[dict]" = []
+    try:
+        names = sorted(p.name for p in root.iterdir() if p.is_dir() and _ARCHETYPE_NAME_RE.match(p.name))
+    except OSError:
+        return out
+    for n in names:
+        try:
+            a = _load_archetype(n)
+            out.append({"name": n, "base": a["base"], "group": a["group"], "autostart": a["autostart"]})
+        except _ArchetypeError as e:
+            out.append({"name": n, "base": None, "group": None, "autostart": False, "error": str(e)})
+    return out
+
+
+async def api_archetypes(req: web.Request) -> web.Response:
+    """GET /api/archetypes — user-defined project archetypes (data, not code; see docs/API.md)."""
+    return web.json_response({"archetypes": _list_archetypes()})
+
+
+def _subst(text: str, vars: dict) -> str:
+    for k in _ARCHETYPE_VARS:
+        text = text.replace("{{" + k + "}}", str(vars.get(k, "")))
+    return text
+
+
+def _ext_key_owner(ctx: dict, key: str) -> "tuple[str, dict] | None":
+    """(session_key, registry entry) of the first project that carries this ext_key."""
+    for k, b in ctx["topics"].items():
+        if b.get("ext_key") == key and b.get("cwd"):
+            return k, b
+    return None
+
+
+def _clean_tail(key: str) -> str:
+    return re.sub(r"[^a-z0-9-]", "", _ext_id(key).lower().replace("_", "-").replace(".", "-")).strip("-")[:40]
+
+
+def _scaffold_archetype_project(cwd: Path, here: Path, vars: dict, base: str, arch: "dict | None",
+                                init_card: "dict | None", display_name: str) -> None:
+    """Write the starter files of a new keyed project (blocking; run in an executor)."""
+    def tpl(name: str) -> "str | None":
+        if arch is None:
+            return None
+        f = arch["dir"] / name
+        return _apply_archetype_blocks(_subst(f.read_text(encoding="utf-8"), vars), base) if f.is_file() else None
+
+    claude_md = tpl("CLAUDE.md.tpl")
+    (cwd / "CLAUDE.md").write_text(
+        claude_md if claude_md is not None else _render_template_archetype("CLAUDE.md.tpl", vars, here, base),
+        encoding="utf-8")
+    readme = tpl("README.md.tpl")
+    (cwd / "README.md").write_text(
+        readme if readme is not None else _render_template("README.md.tpl", vars, here), encoding="utf-8")
+    if base in ("software", "ops"):
+        (cwd / ".gitignore").write_text(_render_template(".gitignore.tpl", vars, here), encoding="utf-8")
+    tasks_raw = tpl("TASKS.md.tpl")
+    if tasks_raw is None:
+        tasks_raw = _render_template_archetype("TASKS.md.tpl", vars, here, base)
+    preamble, cols = _parse_tasks(tasks_raw)
+    if init_card is not None:
+        cols["in_progress"].append(init_card)
+    (cwd / "TASKS.md").write_text(_serialize_tasks(preamble, cols, display_name), encoding="utf-8")
+    if base in ("software", "ops"):
+        agents_dir = cwd / "docs" / "agents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        for fn in ("issue-tracker.md", "domain.md", "triage-labels.md"):
+            (agents_dir / fn).write_text(_render_template(f"agents/{fn}", vars, here), encoding="utf-8")
+        try:
+            env = {**os.environ, "GIT_AUTHOR_NAME": "Cardloop", "GIT_AUTHOR_EMAIL": "cardloop@localhost",
+                   "GIT_COMMITTER_NAME": "Cardloop", "GIT_COMMITTER_EMAIL": "cardloop@localhost"}
+            subprocess.run(["git", "init"], cwd=str(cwd), check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(cwd), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "Initial scaffold"], cwd=str(cwd), check=True,
+                           capture_output=True, env=env)
+        except Exception as e:  # non-fatal, as in api_new_project
+            print(f"[open_project] git init failed (non-fatal): {e}")
+
+
+def _open_response(ctx: dict, pid: str, cwd: str, name: str, session_key: str, created: bool,
+                   group: "str | None" = None) -> web.Response:
+    body = {"id": pid, "cwd": cwd, "name": name, "session_key": session_key, "created": created}
+    if created:
+        body["group"] = group
+    return web.json_response(body)
+
+
+async def api_open_project(req: web.Request) -> web.Response:
+    """POST /api/projects/open — find the project bound to an external key, or create it.
+
+    Body: key (required, <=80 of [A-Za-z0-9:_.-]); archetype (a user archetype name); slug, name
+    (optional); create (bool, default true). An existing binding is returned untouched
+    (`created: false`); with `create: false` and no binding -> 404. A new project never adopts
+    an existing folder: a taken name falls back to the deterministic `<slug>-<key tail>`, and 409
+    when that is taken too. The agent starts only when the archetype says `autostart: true`.
+    """
+    ctx = req.app["ctx"]
+    try:
+        body = await req.json()
+    except Exception:
+        return web.json_response({"error": "request body must be JSON"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "request body must be a JSON object"}, status=400)
+    key = body.get("key")
+    if not isinstance(key, str) or not _EXT_KEY_RE.match(key):
+        return web.json_response({"error": "key: required, up to 80 characters of [A-Za-z0-9:_.-]"}, status=400)
+    create = body.get("create", True)
+    if not isinstance(create, bool):
+        return web.json_response({"error": "create must be true or false"}, status=400)
+    arch_name = body.get("archetype")
+    if arch_name is not None and not isinstance(arch_name, str):
+        return web.json_response({"error": "archetype must be a string"}, status=400)
+    raw_slug, raw_name = body.get("slug"), body.get("name")
+    for label, v in (("slug", raw_slug), ("name", raw_name)):
+        if v is not None and not isinstance(v, str):
+            return web.json_response({"error": f"{label} must be a string"}, status=400)
+    raw_name = (raw_name or "").strip()
+    if len(raw_name) > 80:
+        return web.json_response({"error": "name too long (max 80)"}, status=400)
+
+    async with _ext_key_lock():
+        _maybe_reload_topics(ctx)
+        owner = _ext_key_owner(ctx, key)
+        if owner is not None:
+            sk, entry = owner
+            cwd = entry["cwd"]
+            pid = _project_id(cwd)
+            if pid in _load_archived(ctx):
+                return web.json_response(
+                    {"error": f"the project bound to this key ({pid}) is archived; unarchive it first"}, status=409)
+            if not Path(cwd).is_dir():
+                return web.json_response(
+                    {"error": f"the project folder bound to this key is missing: {pid}"}, status=409)
+            return _open_response(ctx, pid, cwd, entry.get("project", pid), sk, False)
+        if not create:
+            return web.json_response({"error": "no project is bound to this key"}, status=404)
+
+        arch = None
+        if arch_name:
+            try:
+                arch = _load_archetype(arch_name)
+            except _ArchetypeError as e:
+                return web.json_response({"error": str(e)}, status=400)
+        base = arch["base"] if arch else "software"
+
+        slug = _intent_to_slug(raw_slug or "") or _intent_to_slug(raw_name) or _intent_to_slug(
+            key.replace(":", " ").replace("_", " ").replace(".", " ")) or "project"
+        projects_dir = Path.home() / "projects"
+        projects_dir.mkdir(exist_ok=True)
+        known_ids = {_project_id(b.get("cwd", "")) for b in ctx["topics"].values() if b.get("cwd")} \
+            | _load_archived(ctx) | set(ctx["topics"].keys())
+
+        def taken(sl: str) -> bool:
+            return (projects_dir / sl).exists() or sl in known_ids
+
+        if taken(slug):
+            tail = _clean_tail(key)
+            slug = f"{slug}-{tail}" if tail else ""
+            if not slug or taken(slug):
+                return web.json_response(
+                    {"error": f"project folder name is taken ({slug or 'no usable key tail'}); pass another slug"},
+                    status=409)
+        cwd = projects_dir / slug
+        display_name = raw_name or slug
+        vars = {"name": display_name, "slug": slug, "date": time.strftime("%Y-%m-%d"), "type": base,
+                "ext_key": key, "ext_id": _ext_id(key)}
+        autostart = bool(arch and arch["autostart"])
+        run_engine = ctx.get("run_engine")
+        init_card = {"id": _new_card_id(), "text": "Initialise project"} if autostart and run_engine else None
+        onboarding_text = None
+        if autostart:
+            try:
+                onboarding_text = _subst((arch["dir"] / arch["onboarding"]).read_text(encoding="utf-8"), vars)
+            except OSError as e:
+                return web.json_response({"error": f"archetype onboarding file unreadable: {e}"}, status=400)
+
+        try:
+            cwd.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            return web.json_response({"error": f"folder already exists: {slug}"}, status=409)
+        try:
+            await asyncio.get_running_loop().run_in_executor(
+                None, _scaffold_archetype_project, cwd, ctx["HERE"], vars, base, arch, init_card, display_name)
+        except Exception as e:
+            shutil.rmtree(str(cwd), ignore_errors=True)
+            return web.json_response({"error": f"error writing templates: {e}"}, status=500)
+
+        pid = _project_id(str(cwd))
+        entry = {
+            "id": str(_uuid.uuid4()),
+            "project": display_name,
+            "cwd": str(cwd),
+            "model": (arch and arch["model"]) or _effective_default_model(ctx),
+            "type": base,
+            "ext_key": key,
+        }
+        if arch:
+            entry["archetype"] = arch["name"]
+        ctx["topics"][pid] = entry
+        save_topics = ctx.get("save_topics")
+        if callable(save_topics):
+            save_topics()
+
+        project = _find_project_by_id(ctx, pid) or {
+            "id": pid, "name": display_name, "cwd": str(cwd), "model": entry["model"],
+            "session_key": pid, "is_free": False}
+        if autostart and run_engine is not None and ctx["running"].get(pid) is None:
+            ctx["running"][pid] = True  # reserve the slot SYNCHRONOUSLY, as api_new_project does
+            init_card["text"] = onboarding_text
+            init_card["model"] = arch["model"] or _onboarding_model(ctx)
+            _spawn_bg(_run_card(ctx, req.app, project, init_card, pid))
+        return _open_response(ctx, pid, str(cwd), display_name, pid, True, arch["group"] if arch else None)
+
+
+async def api_project_ext_key(req: web.Request) -> web.Response:
+    """POST /api/projects/{id}/ext-key {key} — bind an external key to an existing project
+    (empty key = unbind). A key that already belongs to another project is a 409."""
+    ctx = req.app["ctx"]
+    pid = req.match_info["id"]
+    try:
+        body = await req.json()
+    except Exception:
+        return web.json_response({"error": "request body must be JSON"}, status=400)
+    key = body.get("key") if isinstance(body, dict) else None
+    if not isinstance(key, str) or (key != "" and not _EXT_KEY_RE.match(key)):
+        return web.json_response({"error": "key: a string of up to 80 characters of [A-Za-z0-9:_.-], or empty to unbind"},
+                                 status=400)
+    async with _ext_key_lock():
+        project = _find_project_by_id_any(ctx, pid)
+        if project is None:
+            return web.json_response({"error": "project not found"}, status=404)
+        cwd = project["cwd"]
+        if key:
+            owner = _ext_key_owner(ctx, key)
+            if owner is not None and owner[1].get("cwd") != cwd:
+                return web.json_response(
+                    {"error": f"key is already bound to project {_project_id(owner[1]['cwd'])}"}, status=409)
+        for b in ctx["topics"].values():
+            if b.get("cwd") == cwd:
+                if key:
+                    b["ext_key"] = key
+                else:
+                    b.pop("ext_key", None)
+        save_topics = ctx.get("save_topics")
+        if callable(save_topics):
+            save_topics()
+    return web.json_response({"ok": True, "id": pid, "ext_key": key or None})
 
 
 async def api_project_label(req: web.Request) -> web.Response:
@@ -20337,12 +20717,17 @@ async def spa_handler(req: web.Request) -> web.Response:
         target.relative_to(dist.resolve())
     except ValueError:
         # path traversal → serve index (safe)
+        req["is_app_document"] = True
         return web.FileResponse(index, headers=_cache_headers("index.html"))
 
     if target.is_file():
+        # Marks the app's HTML document for security_headers_middleware (embed framing).
+        if target == index.resolve():
+            req["is_app_document"] = True
         return web.FileResponse(target, headers=_cache_headers(rel))
 
     # SPA fallback
+    req["is_app_document"] = True
     return web.FileResponse(index, headers=_cache_headers("index.html"))
 
 
@@ -20875,6 +21260,10 @@ async def start(ctx: dict) -> None:
         app.router.add_get("/api/projects/{id}/context-pack", api_project_context_pack)
         # "+ New project" — creates untitled-<ts>/, adds to topics.json, spawns onboarding
         app.router.add_post("/api/projects/new", api_new_project)
+        # External-key open-or-create (an outside system opens a project's chat by its own key)
+        app.router.add_post("/api/projects/open", api_open_project)
+        app.router.add_post("/api/projects/{id}/ext-key", api_project_ext_key)
+        app.router.add_get("/api/archetypes", api_archetypes)
         # Spec-023: Project Archive — static route MUST be before {id} routes
         app.router.add_get("/api/projects/archived", api_projects_archived)
         app.router.add_post("/api/projects/{id}/archive", api_project_archive)

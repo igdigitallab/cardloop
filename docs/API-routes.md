@@ -11,7 +11,7 @@
 venv/bin/python tools/gen_route_index.py
 ```
 
-206 routes on 178 paths (201 need the session cookie, 5 do not). Methods and paths are exact; the description is the first line of the handler's docstring, or the matching [API.md](API.md) row when the handler has no docstring (a dash means neither has one). Request and response shapes for the main flows are in [API.md](API.md); for the rest, the handler named in the table is the reference.
+209 routes on 181 paths (204 need the session cookie, 5 do not). Methods and paths are exact; the description is the first line of the handler's docstring, or the matching [API.md](API.md) row when the handler has no docstring (a dash means neither has one). Request and response shapes for the main flows are in [API.md](API.md); for the rest, the handler named in the table is the reference.
 
 ## Authentication
 
@@ -44,6 +44,7 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 | `POST` | `/api/accounts/{id}/login` | cookie | `api_account_login_start` | Start `claude auth login --claudeai` for that account (its own `CLAUDE_CONFIG_DIR`; `main` = none) → `{login_id, account, state:"waiting_code", url,…` |
 | `GET` | `/api/activity-stream` | cookie | `api_activity_stream_all` | Unified stream of ALL bus events (unread indicators in sidebar). |
 | `GET` | `/api/agent-providers` | cookie | `api_agent_providers` | Live provider/auth/model capabilities. |
+| `GET` | `/api/archetypes` | cookie | `api_archetypes` | User-defined project archetypes (data, not code; see docs/API.md). |
 | `DELETE` | `/api/auth/totp` | cookie | `api_totp_disable` | Disable TOTP (authenticated break-glass via cockpit). |
 | `POST` | `/api/auth/totp/activate` | cookie | `api_totp_activate` | Confirm enrollment with a valid TOTP code. |
 | `POST` | `/api/auth/totp/enroll` | cookie | `api_totp_enroll` | Begin TOTP enrollment. |
@@ -106,6 +107,7 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 | `GET` | `/api/projects` | cookie | `api_projects` | List all projects (from `data/topics.json`, deduped by cwd) |
 | `GET` | `/api/projects/archived` | cookie | `api_projects_archived` | — |
 | `POST` | `/api/projects/new` | cookie | `api_new_project` | Creates a new project folder with starter templates and |
+| `POST` | `/api/projects/open` | cookie | `api_open_project` | Find the project bound to an external key, or create it. |
 | `GET` | `/api/projects/{id}/activity` | cookie | `api_project_activity` | Recent activity log for the project |
 | `GET` | `/api/projects/{id}/activity-stream` | cookie | `api_project_activity_stream` | Bus event stream for a specific project. |
 | `POST` | `/api/projects/{id}/agents/stop` | cookie | `api_project_agents_stop` | Spec-089 §1: stop every running Workflow/sub-agent. |
@@ -138,6 +140,7 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 | `GET` | `/api/projects/{id}/delete-precheck` | cookie | `api_project_delete_precheck` | — |
 | `GET` | `/api/projects/{id}/epic-specs` | cookie | `api_project_epic_specs` | Spec-049 B / spec-059 Move 1: the project's |
 | `GET` | `/api/projects/{id}/epic-specs/{name}` | cookie | `api_project_epic_spec_content` | Markdown of one epic spec file. |
+| `POST` | `/api/projects/{id}/ext-key` | cookie | `api_project_ext_key` | {key} — bind an external key to an existing project |
 | `POST` | `/api/projects/{id}/favorite` | cookie | `api_project_favorite` | Spec-031: POST /api/projects/{id}/favorite — toggle favorite status. |
 | `GET` | `/api/projects/{id}/file` | cookie | `api_project_file` | File contents. |
 | `GET` | `/api/projects/{id}/files` | cookie | `api_project_files` | Directory listing. |
@@ -243,5 +246,5 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 
 ## Not listed one by one
 
-- **HEAD**: aiohttp registers a HEAD twin for every GET route (92 of them). It has the same path, auth and handler as its GET.
+- **HEAD**: aiohttp registers a HEAD twin for every GET route (93 of them). It has the same path, auth and handler as its GET.
 - **`/{path_info}` (any method)**: the SPA fallback. It serves the built web UI (`web/dist`) for every path that no route above matched. It is outside `/api/`, so the auth middleware does not guard it.

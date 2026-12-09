@@ -28,6 +28,13 @@ export interface PopoutParams {
   projectId: string
   /** Inner tab to land on; null when absent or not a known tab id. */
   tab: TabId | null
+  /** `embed=1`: chat only, for a frame inside another site (lib/extOpen.ts). */
+  embed: boolean
+}
+
+/** True when the address asks for the chat-only embedded view (`embed=1`). */
+export function parseEmbed(search: string): boolean {
+  return new URLSearchParams(search).get('embed') === '1'
 }
 
 /** Parse `location.search`; null when this is not a pop-out window. */
@@ -39,12 +46,14 @@ export function parsePopoutParams(search: string): PopoutParams | null {
   return {
     projectId,
     tab: tab && (POPOUT_TABS as readonly string[]).includes(tab) ? (tab as TabId) : null,
+    embed: parseEmbed(search),
   }
 }
 
-export function popoutUrl(projectId: string, tab?: TabId | null): string {
+export function popoutUrl(projectId: string, tab?: TabId | null, embed?: boolean): string {
   const p = new URLSearchParams({ [POPOUT_PARAM]: projectId })
   if (tab) p.set('tab', tab)
+  if (embed) p.set('embed', '1')
   return `/?${p.toString()}`
 }
 

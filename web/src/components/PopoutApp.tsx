@@ -1,13 +1,21 @@
 /**
  * The pop-out window: ONE project in its own OS window (see lib/popout.ts for what it
  * deliberately leaves out and why). Mounted by main.tsx instead of <App/> when the URL
- * carries ?popout=<projectId>.
+ * carries ?popout=<projectId>, or ?open=<key> (lib/extOpen.ts: find-or-create the project
+ * bound to an external key, then continue as a pop-out of it).
+ *
+ * `embed=1` renders ONLY the project's chat under a slim name bar, for a frame inside another
+ * site (360-520 px wide). Same ChatTab, same session — not a copy.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api } from '../api'
+import { api, apiErrorMessage } from '../api'
+import { t } from '../i18n'
 import { Project } from '../types'
 import { LoginScreen } from './LoginScreen'
 import { ProjectView } from './ProjectView'
+import { ErrorBoundary } from './ErrorBoundary'
+import { ChatTab } from '../tabs/ChatTab'
+import { ProjectActivityProvider } from '../hooks/useProjectActivity'
 import { Spinner } from './Spinner'
 import { UsageBadge } from './UsageBadge'
 import { AccountLoginHost } from './AccountLoginDialog'
@@ -15,6 +23,7 @@ import { UpdatePill } from './UpdatePill'
 import { ModulesProvider } from '../hooks/useModules'
 import { useBuildWatch } from '../hooks/useBuildWatch'
 import { isAppBusy } from '../lib/appBusy'
+import { OpenParams, cockpitUrl, groupToAssign, openRequestBody, openedUrl } from '../lib/extOpen'
 import {
   PopoutParams, WindowBounds, applyBounds, isMisplaced, isPopoutWindow, placementState, readBounds,
   requestPlacement, trackBounds,
@@ -31,8 +40,23 @@ const MISSES_BEFORE_GONE = 3
 /** Plain HTTP (not localhost) = one shared 6-connection pool for every window of the browser. */
 const PLAIN_HTTP = location.protocol === 'http:' && !['localhost', '127.0.0.1'].includes(location.hostname)
 
-export function PopoutApp({ params }: { params: PopoutParams }) {
-  const { projectId } = params
+/** Framed and not signed in: the sign-in form is not offered inside someone else's page. */
+function EmbedSignIn({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className="popout-center embed-center">
+      <div>{t['embed.signin_needed']}</div>
+      <a className="btn btn-primary btn-sm" href="/" target="_blank" rel="noopener">{t['embed.signin_link']}</a>
+      <button className="btn btn-secondary btn-sm" onClick={onRetry}>{t['embed.retry']}</button>
+    </div>
+  )
+}
+
+export function PopoutApp({ params, open }: { params?: PopoutParams; open?: OpenParams }) {
+  // With ?open= the id is unknown until the server answers; with ?popout= it is the address.
+  const [projectId, setProjectId] = useState<string | null>(params?.projectId ?? null)
+  const embed = params?.embed ?? open?.embed ?? false
+  const [openError, setOpenError] = useState<string | null>(null)
+  const [openTry, setOpenTry] = useState(0)
   const [authState, setAuthState] = useState<AuthState>('loading')
   const [project, setProject] = useState<Project | null>(null)
   const [missing, setMissing] = useState(false)
@@ -45,13 +69,36 @@ export function PopoutApp({ params }: { params: PopoutParams }) {
   const [misplaced, setMisplaced] = useState<WindowBounds | null>(null)
   const { updateReady, applyUpdate } = useBuildWatch(() => !isAppBusy())
 
-  useEffect(() => {
+  const checkAuth = useCallback(() => {
     api.me()
       .then(res => setAuthState(res.authed ? 'authed' : 'unauthed'))
       .catch(() => setAuthState('unauthed'))
   }, [])
+  useEffect(checkAuth, [checkAuth])
+
+  // ?open=<key>: after sign-in, find or create the project, then trade the address for
+  // ?popout=<id> so a reload does not send the request again. A failure is shown, with a retry.
+  useEffect(() => {
+    if (authState !== 'authed' || projectId || !open) return
+    let cancelled = false
+    setOpenError(null)
+    api.openProject(openRequestBody(open))
+      .then(async res => {
+        if (cancelled) return
+        const group = groupToAssign(res)
+        if (group) {
+          try { await api.setProjectGroup(res.id, group) } catch { /* group assignment is non-fatal */ }
+        }
+        if (cancelled) return
+        try { window.history.replaceState(null, '', openedUrl(res.id, open.embed)) } catch { /* sandboxed */ }
+        setProjectId(res.id)
+      })
+      .catch(e => { if (!cancelled) setOpenError(apiErrorMessage(e)) })
+    return () => { cancelled = true }
+  }, [authState, projectId, open, openTry])
 
   const loadProject = useCallback(async () => {
+    if (!projectId) return
     try {
       const res = await api.projects()
       const found = res.projects.find(p => p.id === projectId) ?? null
@@ -72,7 +119,7 @@ export function PopoutApp({ params }: { params: PopoutParams }) {
   }, [projectId])
 
   useEffect(() => {
-    if (authState !== 'authed') return
+    if (authState !== 'authed' || !projectId) return
     void loadProject()
     api.models().then(res => setModels(res.models)).catch(() => { /* static fallback */ })
     const id = window.setInterval(() => { void loadProject() }, PROJECT_POLL_MS)
@@ -82,7 +129,7 @@ export function PopoutApp({ params }: { params: PopoutParams }) {
       window.clearInterval(id)
       window.removeEventListener('focus', onFocus)
     }
-  }, [authState, loadProject])
+  }, [authState, projectId, loadProject])
 
   useEffect(() => {
     document.title = project ? `${project.name} · Cardloop` : 'Cardloop'
@@ -98,7 +145,7 @@ export function PopoutApp({ params }: { params: PopoutParams }) {
   useEffect(() => {
     // Only a real pop-out remembers its place: the same URL opened in an ordinary tab (a
     // bookmark) would otherwise record the tab's bounds for the next window.open.
-    if (!isPopoutWindow()) return
+    if (!isPopoutWindow() || !projectId) return
     const saved = readBounds(projectId)
     const off = saved ? isMisplaced(saved, window.screenX, window.screenY) : false
     const stop = trackBounds(projectId, !off)
@@ -121,7 +168,20 @@ export function PopoutApp({ params }: { params: PopoutParams }) {
     return <div className="popout-center"><Spinner /></div>
   }
   if (authState === 'unauthed') {
-    return <LoginScreen onLogin={() => setAuthState('authed')} />
+    return embed
+      ? <EmbedSignIn onRetry={checkAuth} />
+      : <LoginScreen onLogin={() => setAuthState('authed')} />
+  }
+  if (!projectId) {
+    if (openError) {
+      return (
+        <div className="popout-center embed-center">
+          <div>{t['embed.open_failed']}: {openError}</div>
+          <button className="btn btn-secondary btn-sm" onClick={() => setOpenTry(n => n + 1)}>{t['embed.retry']}</button>
+        </div>
+      )
+    }
+    return <div className="popout-center" title={t['embed.opening']}><Spinner /></div>
   }
   if (missing) {
     return (
@@ -133,6 +193,32 @@ export function PopoutApp({ params }: { params: PopoutParams }) {
   }
   if (!project) {
     return <div className="popout-center"><Spinner /></div>
+  }
+
+  if (embed) {
+    return (
+      <ModulesProvider>
+        <div className="app-layout popout-layout embed-layout">
+          <AccountLoginHost />
+          {updateReady && <UpdatePill onApply={applyUpdate} />}
+          <div className="main-area">
+            <div className="embed-bar">
+              <span className="embed-bar-title" title={project.name}>{project.name}</span>
+              <a className="embed-bar-link" href={cockpitUrl(project.id)} target="_blank" rel="noopener">
+                {t['embed.open_in_cockpit']}
+              </a>
+            </div>
+            <ProjectActivityProvider projectId={project.id} active={visible}>
+              <div className="main-content project-free-layout">
+                <ErrorBoundary label="Chat">
+                  <ChatTab project={project} onProjectsReload={loadProject} isActive={visible} models={models} />
+                </ErrorBoundary>
+              </div>
+            </ProjectActivityProvider>
+          </div>
+        </div>
+      </ModulesProvider>
+    )
   }
 
   return (
@@ -169,7 +255,7 @@ export function PopoutApp({ params }: { params: PopoutParams }) {
                 isActive={visible}
                 models={models}
                 popout
-                initialTab={params.tab ?? 'browser'}
+                initialTab={params?.tab ?? 'browser'}
               />
             </div>
           </div>

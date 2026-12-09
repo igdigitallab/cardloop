@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client'
 import App from './App'
 import { PopoutApp } from './components/PopoutApp'
 import { parsePopoutParams } from './lib/popout'
+import { parseOpenParams } from './lib/extOpen'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import '@fontsource-variable/geist'
 import '@fontsource-variable/geist-mono'
@@ -24,10 +25,13 @@ async function start() {
   // ?popout=<projectId> — a single-project window for another monitor (lib/popout.ts).
   // Branching here keeps <App/> and everything it owns out of the pop-out entirely.
   const popout = parsePopoutParams(window.location.search)
+  // ?open=<key> — an outside system (a CRM) opens the project bound to its own key, creating it
+  // on first use; the window continues as a pop-out of it (lib/extOpen.ts).
+  const open = popout ? null : parseOpenParams(window.location.search)
   ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>
       <ErrorBoundary>
-        {popout ? <PopoutApp params={popout} /> : <App />}
+        {popout || open ? <PopoutApp params={popout ?? undefined} open={open ?? undefined} /> : <App />}
       </ErrorBoundary>
     </React.StrictMode>
   )

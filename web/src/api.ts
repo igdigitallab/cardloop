@@ -263,6 +263,13 @@ export const api = {
       }
     ),
 
+  /** Open the project bound to an external key, creating it on first use (lib/extOpen.ts). */
+  openProject: (body: Record<string, string>) =>
+    apiFetch<{ id: string; cwd: string; name: string; session_key: string; created: boolean; group?: string | null }>(
+      '/api/projects/open',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+    ),
+
   claudeMd: (id: string) =>
     apiFetch<import('./types').ClaudeMd>(`/api/projects/${id}/claude-md`),
 

@@ -32,6 +32,9 @@ Cookie is obtained via `POST /api/login` and cleared via `POST /api/logout`.
 |--------|------|-------------|------|
 | `GET` | `/api/projects` | List all projects (from `data/topics.json`, deduped by cwd) | Yes |
 | `POST` | `/api/projects/new` | Create new project: makes `~/projects/untitled-<ts>/`, adds to `topics.json`, spawns onboarding card in In Progress | Yes |
+| `POST` | `/api/projects/open` | Open-or-create the project bound to an external key — see [External key and embedding](#external-key-and-embedding) | Yes |
+| `POST` | `/api/projects/{id}/ext-key` | Bind an external key to an existing project — `{"key":"crm-firm:12"}`; `409` if another project holds it; empty `key` unbinds | Yes |
+| `GET` | `/api/archetypes` | User-defined project archetypes — `{archetypes:[{name, base, group, autostart, error?}]}` | Yes |
 | `GET` | `/api/projects/{id}/claude-md` | Read project `CLAUDE.md` | Yes |
 | `POST` | `/api/projects/{id}/claude-md` | Write project `CLAUDE.md` | Yes |
 | `GET` | `/api/projects/{id}/readme` | Read project `README.md` | Yes |
@@ -52,6 +55,49 @@ Cookie is obtained via `POST /api/login` and cleared via `POST /api/logout`.
 | `GET` | `/api/projects/{id}/health` | Structural health check (6 points: CLAUDE.md, cockpit rules, TASKS.md preamble, README, .gitignore/.env, .git) — `{color:"green\|yellow\|red", checks:[...]}` | Yes |
 | `POST` | `/api/projects/{id}/audit` | Spawn audit card in In Progress; agent walks `templates/reference/audit-prompt.md` and creates issue cards | Yes |
 | `POST` | `/api/projects/{id}/upgrade` | Spawn upgrade card: supplements existing CLAUDE.md / TASKS.md / README / .gitignore from templates without overwriting | Yes |
+
+---
+
+## External key and embedding
+
+An outside system (a CRM, say) can open a project's chat by its **own** key, and the project is created on first use. Creation stays behind the operator's normal cockpit session (the `cops_auth` cookie) — there is no API-key door that creates projects or starts agents.
+
+### `POST /api/projects/open`
+
+Body: `key` (required, up to 80 characters of `[A-Za-z0-9:_.-]`, e.g. `crm-firm:12`); optional `archetype` (a user archetype name, below), `slug` (cleaned like a slug derived from an intent, max 40), `name` (display name, max 80), `create` (bool, default `true`).
+
+- A project in the registry already carries this `ext_key` -> `{id, cwd, name, session_key, created: false}`, with no side effects. (`409` if that project is archived or its folder is gone.)
+- Otherwise `create: false` -> `404`. `create: true` -> the project is created: `~/projects/<slug>/` with starter files, registered like `POST /api/projects/new` plus the fields `ext_key` and `archetype`; response `{id, cwd, name, session_key, created: true, group}` (`group` from the archetype, else `null`).
+- An existing folder is **never** adopted. A taken name falls back to the deterministic `<slug>-<key tail>` (the key part after the last colon, cleaned); if that is taken too the answer is `409`. There are no timestamp suffixes, so repeating a call gives the same result.
+- The agent is **not** started unless the archetype sets `autostart: true`. Concurrent calls with one key create one project (one lock serialises open/create/bind).
+
+### `POST /api/projects/{id}/ext-key`
+
+`{"key": "crm-firm:12"}` sets `ext_key` on every registry record with the project's `cwd`. A key held by another project is a `409`; an empty `key` removes the binding.
+
+### User archetypes (data, not code)
+
+A directory `$CARDLOOP_ARCHETYPES_DIR` (default `~/.claude-ops/archetypes/`); one subdirectory per archetype, named `[a-z0-9-]{1,40}`:
+
+| File | |
+|------|---|
+| `archetype.json` | `base` (required: `software`, `content`, `ops` or `scratchpad` — the project's registry `type`); optional `group` (sidebar folder, e.g. `Clients/Firms`), `model` (project model), `autostart` (bool), `onboarding` (file name of the first-run prompt; required when `autostart`) |
+| `CLAUDE.md.tpl` | required |
+| `TASKS.md.tpl`, `README.md.tpl` | optional; missing = the built-in template of the base type |
+
+Substitutions: `{{name}}`, `{{slug}}`, `{{date}}`, `{{type}}`, `{{ext_key}}`, `{{ext_id}}` (the key part after the last colon). An unknown archetype, an unreadable or invalid `archetype.json`, or a folder that resolves outside the archetypes directory is a `400` with a plain message and nothing is created. `GET /api/archetypes` lists them (a broken one shows an `error`).
+
+### Deep link and embedded chat
+
+- `/?open=<key>[&archetype=..][&slug=..][&name=..][&embed=1]` — after sign-in the page calls `POST /api/projects/open`, then replaces its address with `/?popout=<id>[&embed=1]` (`history.replaceState`), so a reload does not repeat the request. A freshly created project with an archetype `group` is placed in that group. A failure is shown in the window with a Retry button.
+- `embed=1` (on `?open=` or `?popout=`) shows **only the chat** — no sidebar, tabs or divider — under a slim bar with the project name and an "Open in cockpit" link. It is the same chat and session as the normal view, laid out for a 360-520 px frame.
+- Not signed in inside a frame: the page does not show the password form in someone else's page. It shows a message with "Sign in to the cockpit" (opens the cockpit in a new tab) and a Retry button.
+
+### Allowing the frame: `EMBED_ALLOWED_ORIGINS`
+
+Every response carries `X-Frame-Options: DENY`. When `EMBED_ALLOWED_ORIGINS` (comma-separated origins, `https://crm.example.com[:port]` — no path, no wildcard) is set, **only** the app's HTML document requested with `embed=1` gets `Content-Security-Policy: frame-ancestors 'self' <origins>` instead (an existing policy keeps its other directives). The API, the assets and the document without `embed=1` stay `DENY`. Invalid entries are ignored; empty (default) = nothing is framable.
+
+**Condition for it to work:** the login cookie is `HttpOnly; SameSite=Lax` (and `Secure` over https), host-only. A browser sends a `Lax` cookie to a frame only when the embedding page is on the **same site** as the cockpit (same registrable domain, e.g. `crm.example.com` framing `cockpit.example.com`). A page on an unrelated site cannot use the embedded chat: it would need `SameSite=None`, which the cockpit deliberately does not set.
 
 ---
 
