@@ -50,6 +50,7 @@ import {
   ForgetAnchor, chatForgottenAffectsMe, composerAfterForget, deletedChatSession, forgetAnchorFor, forgottenToast,
   residueMessage,
 } from '../lib/forget'
+import { answerText, appendNote as appendNoteWith } from '../lib/progressNotes'
 import { ForgetDialog } from '../components/ForgetDialog'
 import { errorTextFromBody, refusalReason } from '../lib/refusal'
 import { playChime } from '../lib/chime'
@@ -592,6 +593,11 @@ function reconcileFinalText(messages: ChatMessage[], finalText: string): ChatMes
   }
   // No open text bubble (deltas never arrived, or last bubble has tools) — use normal append
   return appendChunk(messages, { kind: 'text', text: finalText })
+}
+
+// Progress notes (lib/progressNotes): sealed fragments, never merged into an open bubble.
+function appendNote(messages: ChatMessage[], text: string): ChatMessage[] {
+  return appendNoteWith(messages, text, nextId)
 }
 
 function finalizeStreaming(messages: ChatMessage[], err?: string): ChatMessage[] {
@@ -2352,6 +2358,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         ...(m.idx != null ? { idx: m.idx } : {}),
         ...(m.uuid ? { uuid: m.uuid } : {}),
         ...(m.ts != null ? { ts: m.ts } : {}),
+        ...(m.note ? { note: true } : {}),
       }
       // The transcript logs one line per raw model turn, so a no-narration tool chain
       // (call → result → call, with no text in between) becomes several adjacent
@@ -2465,7 +2472,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         for (const ev of liveRes.events) {
           const etype = ev['type'] as string | undefined
           if (etype === 'text') {
-            liveMsgs = reconcileFinalText(liveMsgs, ev['text'] as string ?? '')
+            liveMsgs = ev['note']
+              ? appendNote(liveMsgs, ev['text'] as string ?? '')
+              : reconcileFinalText(liveMsgs, ev['text'] as string ?? '')
           } else if (etype === 'text_delta') {
             liveMsgs = appendDelta(liveMsgs, ev['text'] as string ?? '')
           } else if (etype === 'tool') {
@@ -2849,7 +2858,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         setMessages(prev => appendDelta(prev, rec.text ?? ''))
       } else if (rec.type === 'text') {
         setRun(r => r ? { ...r, lastEventAt: now, currentTool: null } : r)
-        setMessages(prev => reconcileFinalText(prev, rec.text ?? ''))
+        setMessages(prev => rec.note ? appendNote(prev, rec.text ?? '') : reconcileFinalText(prev, rec.text ?? ''))
       } else if (rec.type === 'tool') {
         const { type: _t, seq: _s, ...toolFields } = rec
         const tool = toolFields as unknown as ChatToolCall
@@ -2986,7 +2995,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         setTimeout(() => setCompactToast(false), 4000)
       }
       setRun(r => r ? { ...r, lastEventAt: now, currentTool: null } : r)
-      setMessages(prev => appendChunk(prev, { kind: 'text', text: evt.text }))
+      setMessages(prev => (evt as { note?: boolean }).note
+        ? appendNote(prev, evt.text)
+        : appendChunk(prev, { kind: 'text', text: evt.text }))
 
     } else if (evt.kind === 'tool') {
       if (!busActiveRef.current) return
@@ -3625,6 +3636,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
               case 'text_delta':
                 return busDeadNow && applySeq() ? appendDelta(prev, evt.text ?? '') : prev
               case 'text': {
+                // A progress note never repairs an open bubble: it is drawn only when the bus is dead.
+                if (evt.note) return busDeadNow && applySeq() ? appendNote(prev, evt.text) : prev
                 if (busDeadNow) return applySeq() ? reconcileFinalText(prev, evt.text) : prev
                 // Canonical-final safety net (bus looks alive): a just-opened subscription can
                 // miss its first replay frame. The direct stream carries the same finalized
@@ -4363,7 +4376,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         {/* Body, then the file cards pulled out of its `attached file:` lines, then the
             trailing ```options picker — any of the three may be absent. */}
         {layout?.body && (
-          <div className="chat-msg-body markdown-wrap">
+          <div className={`chat-msg-body markdown-wrap${msg.note ? ' chat-msg-note' : ''}`}>
             <ChatMarkdown text={layout.body} />
           </div>
         )}
@@ -5004,7 +5017,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             const lastFrag = groupMsgs[groupMsgs.length - 1]
             // Copy button copies every fragment's text, in order, tool-only fragments
             // contribute nothing (their text is '').
-            const groupCopyText = groupMsgs.map(f => f.text).filter(Boolean).join('\n\n')
+            // Progress notes are the turn's running commentary, not its answer — left out.
+            const groupCopyText = answerText(groupMsgs)
             // Group timestamp = the last fragment that actually carries one (a trailing
             // tool-only fragment may not have its own ts).
             let groupTs: number | undefined

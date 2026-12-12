@@ -645,6 +645,8 @@ export interface SessionInfo {
 export interface ChatEventText {
   type: 'text'
   text: string
+  /** A progress note: the model's own commentary between tool calls, not part of the answer. */
+  note?: boolean
   /** Mirrors the twin bus event's seq — lets the direct-stream dead-bus fallback dedup
    *  against the bus once it recovers and replays the same event. */
   seq?: number
@@ -769,6 +771,8 @@ export interface HistoryMessage {
   ts?: number | null
   /** Position in the whole Claude feed; never changes (append-only), so it is the paging cursor. */
   idx?: number
+  /** The row holds nothing but progress notes (commentary between tool calls). */
+  note?: boolean
 }
 
 /** Response shape for GET /api/projects/{id}/session-history */
@@ -837,6 +841,8 @@ export interface ChatMessage {
   streaming: boolean
   /** spec-063: message produced by an autonomous background run (drain-surfaced CLI turn). */
   bgRun?: boolean
+  /** A progress note (commentary between tool calls): a sealed fragment, rendered muted. */
+  note?: boolean
   /** spec-073: transcript uuid (user messages from history) — enables the file-rewind action. */
   uuid?: string
   /** spec-098 P4: the run a LIVE-rendered row belongs to (its run_start's run_id). A live row has no

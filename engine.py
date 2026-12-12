@@ -40,6 +40,7 @@ from claude_agent_sdk import (
     TaskStartedMessage,
     TaskUpdatedMessage,
     TextBlock,
+    ThinkingBlock,
     ToolUseBlock,
     UserMessage,
     query as _sdk_query,
@@ -850,6 +851,9 @@ class _LiveEntry:
     # The subscription this CLI was launched on ("" = main). A login from the cockpit
     # evicts the idle clients of that account so the next turn starts on the new tokens.
     account: str = ""
+    # The inference backend this CLI talks to ("" = Claude). The between-turns drain needs it
+    # for the one thing it decides by backend: whether a thinking block is a progress note.
+    backend: str = ""
 
 
 _live_clients: "dict[str, _LiveEntry]" = {}  # session_key -> _LiveEntry
@@ -1054,13 +1058,37 @@ SUBAGENT_TEXT_MAX_CHARS: int = 2000   # per forwarded block
 SUBAGENT_TEXT_MAX_BLOCKS: int = 50    # per sub-agent per turn
 
 
+# Progress notes. On Opus 5.5, Sonnet 5.5 and Fable a note longer than a sentence or two that the
+# model writes between tool calls ("found X, now checking Y") comes back as a `thinking` block,
+# not a `text` block. The CLI asks for `thinking.display: "updates"`, under which a thinking
+# block with text IS such a note and reasoning blocks stay empty. Reading only TextBlocks made
+# the cockpit go quiet for the length of a long turn while the terminal kept narrating: in three
+# days of Opus 5.5 transcripts, 233 notes against 246 text blocks.
+#
+# Surfaced as ordinary `text` events flagged `note: True`, so every consumer that renders text
+# shows them and every consumer that collects "the answer" can leave them out. Finalized blocks
+# only — a note is a sentence or two, streaming it adds nothing. Not for a non-Claude backend
+# (a local model's thinking block is its raw reasoning, not a note). PROGRESS_NOTES=0 turns it off.
+PROGRESS_NOTES: bool = os.getenv("PROGRESS_NOTES", "1") not in ("0", "false", "False")
+
+
+def _progress_note(blk) -> "str | None":
+    """The text of a progress-update thinking block, or None for anything else (a text block,
+    a tool call, a reasoning block returned empty)."""
+    if not isinstance(blk, ThinkingBlock):
+        return None
+    text = (getattr(blk, "thinking", "") or "").strip()
+    return text or None
+
+
 def _subagent_text_events(msg, tool_to_task: dict, counts: dict) -> "list[dict]":
     """spec-085 Phase 3: map a sub-agent AssistantMessage to subagent/text engine events.
 
     `tool_to_task` maps a spawning Agent tool_use id → task_id (filled from
     TaskStartedMessage.tool_use_id); text from an unmapped parent id is dropped (no row
     to attach it to). `counts` tracks forwarded blocks per task for the per-turn cap.
-    Thinking blocks and stream deltas are never forwarded — finalized text only."""
+    Finalized blocks only, never stream deltas: text blocks and progress notes (see
+    PROGRESS_NOTES) — a sub-agent's notes are the best live account of what it is doing."""
     if not FORWARD_SUBAGENT_TEXT or not isinstance(msg, AssistantMessage):
         return []
     task_id = tool_to_task.get(getattr(msg, "parent_tool_use_id", None))
@@ -1068,7 +1096,11 @@ def _subagent_text_events(msg, tool_to_task: dict, counts: dict) -> "list[dict]"
         return []
     out: "list[dict]" = []
     for blk in msg.content:
-        if not (isinstance(blk, TextBlock) and blk.text.strip()):
+        if isinstance(blk, TextBlock) and blk.text.strip():
+            text = blk.text.strip()
+        else:
+            text = _progress_note(blk) if PROGRESS_NOTES else None
+        if not text:
             continue
         n = counts.get(task_id, 0)
         if n >= SUBAGENT_TEXT_MAX_BLOCKS:
@@ -1078,7 +1110,7 @@ def _subagent_text_events(msg, tool_to_task: dict, counts: dict) -> "list[dict]"
             "type": "subagent", "subtype": "text", "task_id": task_id,
             "description": None, "status": None, "summary": None,
             "last_tool_name": None,
-            "text": blk.text.strip()[:SUBAGENT_TEXT_MAX_CHARS],
+            "text": text[:SUBAGENT_TEXT_MAX_CHARS],
         })
     return out
 
@@ -2417,6 +2449,7 @@ async def _get_or_create_live_client(
         idle_task=None,
         session_key=session_key,
         account=account or "",
+        backend=backend or "",
     )
     registry[session_key] = entry
     entry.idle_task = _schedule_idle_eviction(session_key, ctx)
@@ -2702,15 +2735,23 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                 # that spends minutes in tool calls before its first sentence used to be
                 # invisible the whole time (a 4-minute Workflow relaunch on 2026-09-01 left no
                 # run bracket at all) and the cockpit read the CLI as idle. spec-088.
-                texts = [blk.text for blk in msg.content
-                         if isinstance(blk, TextBlock) and blk.text.strip()]
+                # (text, is_note) in block order; notes as in a foreground turn (PROGRESS_NOTES).
+                texts = []
+                for blk in msg.content:
+                    if isinstance(blk, TextBlock) and blk.text.strip():
+                        texts.append((blk.text, False))
+                    elif PROGRESS_NOTES and not entry.backend and _progress_note(blk):
+                        texts.append((_progress_note(blk), True))
                 if _bg_run_cb:
                     try:
                         if not bg_open:
                             _bg_run_cb(session_key, "start")
                             bg_open = True
-                        for _t in texts:
-                            _bg_run_cb(session_key, "text", _t)
+                        for _t, _is_note in texts:
+                            if _is_note:
+                                _bg_run_cb(session_key, "text", _t, note=True)
+                            else:
+                                _bg_run_cb(session_key, "text", _t)
                     except Exception:
                         pass
             elif isinstance(msg, ResultMessage):
@@ -3453,6 +3494,9 @@ async def run_engine(  # type: ignore[return]
     # preview-only; no double-render because the frontend replaces accumulated delta text on receipt
     # of the finalized block via finalizeStreamingWithMetrics).
     _stream_partial = os.environ.get("STREAM_PARTIAL", "1") not in ("0", "false", "False")
+    # Progress notes are a property of the Claude models under the CLI's own thinking display;
+    # behind another backend a thinking block holds something else (see PROGRESS_NOTES).
+    _surface_notes = PROGRESS_NOTES and not backend
 
     # spec-058 v2: ultracode passes NO --effort — the native {"ultracode": true} settings flag
     # pins effort to "xhigh" inside the CLI, and an explicit CLI effort flag would OVERRIDE that
@@ -3793,6 +3837,8 @@ async def run_engine(  # type: ignore[return]
                 for blk in msg.content:
                     if isinstance(blk, TextBlock) and blk.text.strip():
                         yield {"type": "text", "text": blk.text}
+                    elif _surface_notes and _progress_note(blk):
+                        yield {"type": "text", "text": _progress_note(blk), "note": True}
                     elif isinstance(blk, ToolUseBlock):
                         # The Files tab's "Recent" list: which files did the agent just write.
                         _fs_browser.record_touched(DATA, cwd, blk.name, blk.input)

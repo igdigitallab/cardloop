@@ -745,6 +745,12 @@
   background: none;
 }
 
+/* A progress note: what the agent said it was doing between tool calls. Quieter than an answer. */
+.chat-msg-body.chat-msg-note {
+  color: var(--text3);
+  font-size: 12px;
+}
+
 .chat-msg-error {
   font-size: 12px;
   color: var(--red);

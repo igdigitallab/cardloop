@@ -88,10 +88,12 @@ def test_block_cap_per_task():
     assert len(events) == 1 and events[0]["task_id"] == "task-B"
 
 
-def test_thinking_and_tool_blocks_skipped():
+def test_empty_thinking_and_tool_blocks_skipped():
+    # A reasoning block comes back empty; one WITH text is a progress note and is forwarded
+    # (tests/test_progress_notes.py covers that side).
     msg = AssistantMessage(
         content=[
-            ThinkingBlock(thinking="pondering...", signature="sig"),
+            ThinkingBlock(thinking="", signature="sig"),
             ToolUseBlock(id="t1", name="Bash", input={}),
             TextBlock(text="only me"),
         ],

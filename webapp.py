@@ -181,6 +181,8 @@ CONTEXT_WINDOW = _context_window_from_env(os.environ)
 # spec-088 (operator decision 2026-09-01): 300K/500K → 500K/700K. Price of the top end: a turn
 # at 700K re-reads 700K tokens — ~$0.70 cache-read on Fable, ~$7 cold after the 1h cache TTL.
 CONTEXT_WARN_YELLOW = int(os.environ.get("CONTEXT_WARN_YELLOW", "500000"))
+# Progress notes in the history feed — same switch the engine reads (engine.PROGRESS_NOTES).
+_PROGRESS_NOTES = os.environ.get("PROGRESS_NOTES", "1") not in ("0", "false", "False")
 # spec-086: mid-turn steering — inject an operator message into the RUNNING turn's CLI stdin
 # (terminal Claude Code behaviour) instead of parking it in the chat queue until the turn ends.
 STEER_MID_TURN = int(os.environ.get("STEER_MID_TURN", "1"))
@@ -850,8 +852,10 @@ _bg_run_buffered: "dict[str, bool]" = {}  # session_key → whether this bg run 
 _bg_run_preview: "dict[str, str]" = {}    # session_key → first text chunk (push preview)
 
 
-def _bg_run_event(session_key: str, phase: str, text: "str | None" = None) -> None:
-    """Engine-drain callback (sync, never raises): phase ∈ start|text|end."""
+def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
+                  note: bool = False) -> None:
+    """Engine-drain callback (sync, never raises): phase ∈ start|text|end. `note` marks a
+    progress note (engine.PROGRESS_NOTES) — shown like any text, never used as the preview."""
     try:
         if phase == "start":
             run_id = _uuid.uuid4().hex[:12]   # spec-098: a short id repeats inside a long session
@@ -875,13 +879,15 @@ def _bg_run_event(session_key: str, phase: str, text: "str | None" = None) -> No
             _bus_publish(session_key, _live_turn_append(session_key, {
                 "kind": "run_start", "source": "bg", "prompt": "", "run_id": run_id}))
         elif phase == "text" and text:
-            _bg_run_preview.setdefault(session_key, text)
+            _flag = {"note": True} if note else {}
+            if not note:
+                _bg_run_preview.setdefault(session_key, text)
             if _bg_run_buffered.get(session_key):
-                _live_ev = _live_turn_append(session_key, {"type": "text", "text": text, "bg": True})
+                _live_ev = _live_turn_append(session_key, {"type": "text", "text": text, "bg": True, **_flag})
                 _bus_publish(session_key, _live_ev, persist=False)
             else:
-                _bus_publish(session_key, {"type": "text", "text": text, "bg": True}, persist=False)
-            _timeline_append(session_key, {"kind": "text", "text": text, "bg": True})
+                _bus_publish(session_key, {"type": "text", "text": text, "bg": True, **_flag}, persist=False)
+            _timeline_append(session_key, {"kind": "text", "text": text, "bg": True, **_flag})
         elif phase == "end":
             run_id = _bg_run_ids.pop(session_key, None) or ""
             _bg_run_started.pop(session_key, None)
@@ -7835,8 +7841,11 @@ async def _run_card(
             async for event in _card_gen:
                 etype = event["type"]
                 if etype == "text":
-                    answer_parts.append(event["text"])
                     _ev = {"kind": "text", "text": event["text"], "run_id": card_id}
+                    if event.get("note"):
+                        _ev["note"] = True  # a progress note is shown, never part of the answer
+                    else:
+                        answer_parts.append(event["text"])
                     _live_ev = _live_turn_append(session_key, _ev)
                     _bus_publish(session_key, _live_ev, persist=True)
                 elif etype == "text_delta":
@@ -10320,8 +10329,11 @@ async def _execute_deferred(ctx: dict, record: dict) -> None:
         ):
             etype = event["type"]
             if etype == "text":
-                answer_parts.append(event["text"])
                 _ev = {"kind": "text", "text": event["text"], "run_id": record["id"]}
+                if event.get("note"):
+                    _ev["note"] = True  # a progress note is shown, never part of the answer
+                else:
+                    answer_parts.append(event["text"])
                 _live_ev = _live_turn_append(session_key, _ev)
                 _bus_publish(session_key, _live_ev, persist=True)
             elif etype == "text_delta":
@@ -14082,19 +14094,29 @@ def _history_line_msg_unsafe(o: dict) -> "dict | None":
         c = m.get("content")
         if not isinstance(c, list):
             return None
-        text_parts, tools = [], []
+        text_parts, tools, notes = [], [], 0
+        # A thinking block with text is a progress note (see engine.PROGRESS_NOTES) — the same
+        # rule the live feed uses, so a reload shows what the operator watched. Only for a
+        # Claude model: behind a local backend the block holds the model's raw reasoning.
+        _notes_on = _PROGRESS_NOTES and str(m.get("model") or "").startswith("claude-")
         for b in c:
             if not isinstance(b, dict):
                 return None
             if b.get("type") == "text" and (b.get("text") or "").strip():
                 text_parts.append(b["text"])
+            elif _notes_on and b.get("type") == "thinking" and (b.get("thinking") or "").strip():
+                text_parts.append(b["thinking"].strip())
+                notes += 1
             elif b.get("type") == "tool_use":
                 inp = b.get("input") or {}
                 tool_name = b.get("name", "?")
                 tools.append(_format_tool(tool_name, inp if isinstance(inp, dict) else {}))
         if text_parts or tools:
-            return ({"role": "assistant", "text": "\n".join(text_parts), "tools": tools,
-                         "ts": _iso_to_ms(o.get("timestamp"))})
+            row = {"role": "assistant", "text": "\n".join(text_parts), "tools": tools,
+                   "ts": _iso_to_ms(o.get("timestamp"))}
+            if notes and notes == len(text_parts) and not tools:
+                row["note"] = True  # nothing but progress notes: rendered muted, never "the reply"
+            return row
     return None
 
 
@@ -14262,8 +14284,8 @@ def _transcript_tail(p: Path, messages: bool) -> "tuple[int | None, dict | None,
             if m is not None and (m.get("text") or "").strip():
                 if m["role"] == "user" and user is None:
                     user = m
-                elif m["role"] == "assistant" and agent is None:
-                    agent = m
+                elif m["role"] == "assistant" and agent is None and not m.get("note"):
+                    agent = m  # a progress note is not "the agent's last message"
             if last_ts is not None and user is not None and agent is not None:
                 break
     return last_ts, user, agent
@@ -15706,7 +15728,8 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             _bus_publish(session_key, ({**_live_ev, **_cid} if _cid else _live_ev), persist=False)
             if etype == "text":
                 # Preserve the timeline text row the old coarse publish used to persist.
-                _timeline_append(session_key, {"kind": "text", "text": event["text"], "run_id": run_id, **_cid})
+                _timeline_append(session_key, {"kind": "text", "text": event["text"], "run_id": run_id, **_cid,
+                                               **({"note": True} if event.get("note") else {})})
             elif etype == "result":
                 _q_final_ctx_tokens = event.get("context_tokens") or None
                 _new_id = spec.result_id(event)
@@ -16769,8 +16792,13 @@ async def api_project_chat(req: web.Request) -> web.Response:
                 # deduped by the SAME lastAppliedSeqRef gate once the bus recovers and replays.
                 await _send({"type": "text_delta", "text": event["text"], "seq": _live_ev.get("seq")})
             elif etype == "text":
-                await _send({"type": "text", "text": event["text"], "seq": _live_ev.get("seq")})
-                _chat_answer_parts.append(event["text"])  # spec-034 L2: collect for reconciler
+                if event.get("note"):
+                    # A progress note (engine.PROGRESS_NOTES): shown in the feed, not the answer.
+                    await _send({"type": "text", "text": event["text"], "note": True,
+                                 "seq": _live_ev.get("seq")})
+                else:
+                    await _send({"type": "text", "text": event["text"], "seq": _live_ev.get("seq")})
+                    _chat_answer_parts.append(event["text"])  # spec-034 L2: collect for reconciler
             elif etype == "tool":
                 # tool_data already computed above for buffering — reuse it
                 await _send({"type": "tool", **tool_data, "seq": _live_ev.get("seq")})
