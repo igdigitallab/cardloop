@@ -30,7 +30,9 @@ Versions follow semver-like conventions (0.x while the project is under active d
 - On Opus 5.5, Sonnet 5.5 and Fable the notes a model writes between tool calls come back as thinking
   blocks, and the cockpit dropped them: 233 notes against 246 text blocks in three days of one instance's
   Opus transcripts. They now show as muted fragments between the tool chips, live and after a reload, in
-  background runs and in the sub-agent lane (`PROGRESS_NOTES=0` turns them off).
+  background runs and in the sub-agent lane (`PROGRESS_NOTES=0` turns them off). A browser test holds the
+  picture in place: the note muted, once, between the two tool calls — while the turn runs, when it has
+  finished and after a reload (`tests/e2e/test_progress_notes.py`).
 
 ### Fixed — the auto-continue wake repeated what the model had just been told
 - The CLI now delivers most background-task notifications itself (a turn of its own, or mid-turn). The

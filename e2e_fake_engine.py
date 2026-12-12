@@ -11,6 +11,8 @@ process end to end without depending on the Claude Agent SDK or a subscription.
 Script selection is a marker substring in the prompt (checked in order below):
   "e2e:error" -> a single error event, no result (tests error rendering)
   "e2e:tool"  -> one Bash-shaped tool event + text + result (tests tool-row rendering)
+  "e2e:notes" -> tool, a progress note, tool, the reply (tests that a note the model writes
+                 between tool calls renders muted, in its place, live and after a reload)
   "e2e:toolonly" -> one Bash-shaped tool event + result and NO text (a turn the bus has to open
                  and close on its own: tests the run_start bookkeeping when the bus lags)
   "e2e:slow"  -> two text_delta events separated by a long silent gap (tests
@@ -117,6 +119,25 @@ def _append_transcript(cwd: str, sid: str, prompt: str, reply_text: str,
         pass
 
 
+def _append_transcript_blocks(cwd: str, sid: str, prompt: str, blocks: "list[dict]",
+                              model: str = "claude-opus-5-5") -> None:
+    """Like _append_transcript, but one assistant line per content block and with the model
+    named — the way the CLI writes a turn. A thinking block with text is a progress note only
+    in that shape (webapp._history_line_msg). Best-effort, same as above."""
+    try:
+        path = _transcript_path(cwd, sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        lines = [json.dumps({"type": "user", "message": {"content": prompt}, "timestamp": now_iso})]
+        lines += [json.dumps({"type": "assistant", "timestamp": now_iso,
+                              "message": {"model": model, "content": [blk], "usage": {}}})
+                  for blk in blocks]
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+
 def _one_pixel_png() -> bytes:
     """A valid 1x1 RGBA PNG, built rather than pasted so its CRCs are right."""
     def chunk(kind: bytes, data: bytes) -> bytes:
@@ -156,6 +177,33 @@ async def run_engine(
 
     if "e2e:error" in prompt:
         yield {"type": "error", "exc": RuntimeError("e2e scripted failure")}
+        return
+
+    if "e2e:notes" in prompt:
+        # What a turn on a current model looks like: the sentence between two tool calls comes
+        # as a `text` event flagged `note`, the reply as plain text.
+        first = {"name": "Bash", "input": {"command": "echo first", "description": "e2e notes 1"}}
+        second = {"name": "Bash", "input": {"command": "echo second", "description": "e2e notes 2"}}
+        note = "NOTE_between the two commands."
+        text = "e2e notes scenario done."
+        yield {"type": "tool", **first}
+        await asyncio.sleep(_DELTA_GAP_SEC)
+        yield {"type": "text", "text": note, "note": True}
+        await asyncio.sleep(_DELTA_GAP_SEC)
+        yield {"type": "tool", **second}
+        # Long silent stretch before the reply: the test looks at the note while the turn is still
+        # running and no transcript exists — otherwise the post-turn hydrate would repaint the
+        # feed from the transcript and hide a note the live path had dropped or mis-styled.
+        await asyncio.sleep(_SLOW_GAP_SEC)
+        yield {"type": "text_delta", "text": text}
+        yield {"type": "text", "text": text}
+        _append_transcript_blocks(cwd, sid, prompt, [
+            {"type": "tool_use", "name": first["name"], "input": first["input"]},
+            {"type": "thinking", "thinking": note},
+            {"type": "tool_use", "name": second["name"], "input": second["input"]},
+            {"type": "text", "text": text},
+        ])
+        yield {"type": "result", "session_id": sid, "cost_usd": 0.0}
         return
 
     if "e2e:toolonly" in prompt:
