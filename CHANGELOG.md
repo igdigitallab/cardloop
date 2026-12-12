@@ -47,6 +47,14 @@ Versions follow semver-like conventions (0.x while the project is under active d
 - An ultracode turn passes its effort (xhigh) to the CLI explicitly. Since CLI 2.1.284 the ultracode flag
   no longer pins it, so such a turn ran at the CLI's default while the pill said xhigh.
 
+### Added — a live smoke against the real CLI
+- `tools/live_smoke.py` (`make live-smoke`) boots a private copy of the cockpit — its own data dir, a random
+  port and password, a scratch project — and runs four real turns through it, then compares the chat stream
+  and the reloaded history with the CLI's own transcript: the board handed over with the turn, the progress
+  notes, Stop agents through the SDK, and a background completion the CLI delivers itself. The unit and e2e
+  suites replay recorded or scripted messages, so a CLI release that changes how something is delivered
+  passed both; this is the check to run after an SDK bump.
+
 ### Changed — Stop agents stops them
 - The button uses the SDK's `stop_task` on the session's live client (about 0.1 s, no model turn) and
   falls back to the "call TaskStop" instruction only for an id the CLI refuses.

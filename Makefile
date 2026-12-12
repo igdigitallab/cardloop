@@ -1,4 +1,4 @@
-.PHONY: help install update build run test install-dev service doctor
+.PHONY: help install update build run test install-dev service doctor live-smoke
 
 help:           ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -24,6 +24,9 @@ install-dev:    ## Install dev/test dependencies only
 
 doctor:         ## Diagnose a broken (or healthy) cockpit in one command (< 5s, read-only)
 	venv/bin/python tools/doctor.py
+
+live-smoke:     ## Real model turns through a private cockpit: notes, stop, wake (~4 min; after an SDK bump)
+	venv/bin/python tools/live_smoke.py
 
 service:        ## Render + install the systemd unit, then enable & start it
 	@sed -e "s/__USER__/$$(whoami)/g" -e "s#__HOME__#$$HOME#g" cardloop.service.template \
