@@ -29,7 +29,7 @@
   },
   "devDependencies": {
     "@capacitor/android": "^7.6.9",
-    "@capacitor/cli": "^7.6.9",
+    "@capacitor/cli": "^9.2.0",
     "@capacitor/core": "^7.6.9",
     "@eslint/js": "^9.39.5",
     "@types/react": "^18.3.12",
