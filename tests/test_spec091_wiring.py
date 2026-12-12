@@ -208,16 +208,27 @@ async def test_c5_model_override_merges_into_registry_preserving_other_fields(is
 
 
 @pytest.mark.asyncio
-async def test_c6_subagent_files_prompt_still_excludes_quick(isolated_dirs, monkeypatch):
-    """C6: SUBAGENT_FILES_PROMPT is appended to every registry-sourced role except `quick`,
-    exactly as it was for DEFAULT_AGENTS — role-name-based, not roster-index-based."""
+async def test_c6_subagent_files_prompt_rides_the_contract_for_every_registry_role(isolated_dirs, monkeypatch):
+    """C6: SUBAGENT_FILES_PROMPT is no longer woven into role prompts (executor and quick alike):
+    with COPS_MEDIA_DIR it is added to the ONE value passed as --append-subagent-system-prompt,
+    which every sub-agent gets, and every registry-sourced role prompt stays exactly the role
+    file's own text."""
     cwd, _ = isolated_dirs
     opts = await _run_engine_capturing(
         project_name="t", cwd=cwd, prompt="hi", session_key="c6:t", model="sonnet",
         env={"COPS_MEDIA_DIR": "/tmp/media"},
     )
-    assert engine.SUBAGENT_FILES_PROMPT in opts.agents["executor"].prompt
-    assert engine.SUBAGENT_FILES_PROMPT not in opts.agents["quick"].prompt
+    assert opts.extra_args["append-subagent-system-prompt"] == (
+        engine.SUBAGENT_CONTRACT + "\n\n" + engine.SUBAGENT_FILES_PROMPT)
+    assert opts.agents, "registry roster expected"
+    builtin_prompts = {r.name: r.prompt for r in R.load_roles(None).values()}
+    for name, agent in opts.agents.items():
+        assert engine.SUBAGENT_FILES_PROMPT not in agent.prompt, name
+        assert agent.prompt == builtin_prompts[name], name
+    opts = await _run_engine_capturing(
+        project_name="t", cwd=cwd, prompt="hi", session_key="c6b:t", model="sonnet", env={},
+    )
+    assert opts.extra_args["append-subagent-system-prompt"] == engine.SUBAGENT_CONTRACT
 
 
 @pytest.mark.asyncio
@@ -555,8 +566,11 @@ async def test_i1h_ultracode_prompt_names_the_effective_roster(isolated_dirs):
     """I1h fix (A2-audit.md/N1 second half): ULTRACODE_PROMPT used to hardcode the four
     original role names — with a project registry that differs (e.g. only a custom role, or
     all roles disabled), an ultracode turn advertised agent types that do not resolve. A
-    per-call line naming the roster THIS turn actually resolved must be present alongside it."""
+    per-call line naming the roster THIS turn actually resolved must be present alongside it
+    (both now queued for the turn — engine._turn_context — not in the system prompt)."""
     cwd, _ = isolated_dirs
+    engine._ultracode_told.discard("i1h:t")
+    engine._turn_context.pop("i1h:t", None)
     _write(Path(cwd) / ".claude-ops" / "roles" / "solo.md",
            "---\nname: solo\ndescription: use this when solo is needed\n---\nSolo body.\n")
     for name in R.load_roles(None):  # disable every shipped builtin — only "solo" remains
@@ -566,8 +580,11 @@ async def test_i1h_ultracode_prompt_names_the_effective_roster(isolated_dirs):
         ultracode=True,
     )
     appended = opts.system_prompt.get("append") or ""
-    assert engine.ULTRACODE_PROMPT in appended  # the static complement text is untouched
-    assert "Agent types actually available this turn: `solo`." in appended
+    assert engine.ULTRACODE_PROMPT not in appended  # the complement rides with the turn now
+    queued = "\n\n".join(engine._turn_context.pop("i1h:t", []))
+    assert engine.ULTRACODE_PROMPT in queued  # the static complement text is untouched
+    assert "Agent types actually available this turn: `solo`." in queued
+    assert "solo" in engine._ultracode_roster_note(opts.agents)
 
 
 @pytest.mark.asyncio
@@ -576,14 +593,17 @@ async def test_i1h_ultracode_prompt_reports_no_agents_when_roster_is_empty(isola
     instead of silently omitting it (and Agent/Task/Workflow are denied outright — see
     test_i1b_disabling_every_role_denies_agent_spawning_tools)."""
     cwd, _ = isolated_dirs
+    engine._ultracode_told.discard("i1h-empty:t")
+    engine._turn_context.pop("i1h-empty:t", None)
     for name in R.load_roles(None):
         R.set_enabled(cwd, name, "builtin", False)
     opts = await _run_engine_capturing(
         project_name="t", cwd=cwd, prompt="hi", session_key="i1h-empty:t", model="sonnet",
         ultracode=True,
     )
-    appended = opts.system_prompt.get("append") or ""
-    assert "No named agent types are wired for this turn" in appended
+    queued = "\n\n".join(engine._turn_context.pop("i1h-empty:t", []))
+    assert "No named agent types are wired for this turn" in queued
+    assert "No named agent types" not in (opts.system_prompt.get("append") or "")
 
 
 def test_i1m_env_model_override_warns_once_when_registry_is_in_play(isolated_dirs, monkeypatch, capsys):

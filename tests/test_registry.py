@@ -217,10 +217,11 @@ class TestEnvFallbacks:
     def test_nudge_no_language_directive_when_empty(self, monkeypatch):
         """If RESPONSE_LANGUAGE is empty — no language directive is present."""
         mod = self._get_constants(monkeypatch, {"RESPONSE_LANGUAGE": ""})
-        # there must be no "answer in ..." directive
-        assert "answer in" not in mod.DEFAULT_NUDGE
+        # there must be no "Answer in ..." directive
+        assert "Answer in" not in mod.DEFAULT_NUDGE
 
     def test_nudge_has_language_directive_when_set(self, monkeypatch):
         """If RESPONSE_LANGUAGE is set — the directive is present in the nudge."""
         mod = self._get_constants(monkeypatch, {"RESPONSE_LANGUAGE": "ru"})
-        assert "answer in ru" in mod.DEFAULT_NUDGE
+        # its own sentence, capital A
+        assert " Answer in ru." in mod.DEFAULT_NUDGE

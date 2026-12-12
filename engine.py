@@ -60,6 +60,7 @@ import fs_browser as _fs_browser          # Files tab policy; here only its 'fil
 import policy_rules as _policy_rules      # declarative Markdown policy rules (PreToolUse, docs/RULES.md)
 from board import (
     board_summary,
+    open_cards,
     _load_board,
     _save_board,
     _get_board_lock,
@@ -124,33 +125,35 @@ _DEFAULT_EFFORT: str = os.getenv("DEFAULT_EFFORT", "high")
 ULTRACODE_EFFORT: str = "xhigh"
 
 DEFAULT_AGENTS: dict = {
+    # Fallback roster for an install with no role files at all. Mirrors roles/builtin/ for
+    # these four (a test compares them); the report contract every sub-agent shares is not
+    # repeated here — it comes from SUBAGENT_CONTRACT.
     "executor": AgentDefinition(
         description="General code and infra execution agent. Writes files, runs bash commands.",
-        # Adapted from addyosmani/agent-skills (MIT)
+        # The stack/docs paragraph is adapted from addyosmani/agent-skills (MIT)
         # https://github.com/addyosmani/agent-skills/blob/main/LICENSE
         prompt=(
-            "You are an executor sub-agent. Carry out the task brief you receive completely "
-            "and autonomously. Write files, run bash commands, and fix errors as needed. "
-            "Report results concisely.\n\n"
+            "You carry out a task handed to you by another agent, which will rely on your report "
+            "without seeing your work. Do the whole task: make the changes, run them, and fix "
+            "what breaks. Where the brief is ambiguous, take the reading its wording and the "
+            "surrounding code best support, and say which one you took.\n\n"
             "Before writing framework-specific code, read the project's stack (package.json / "
             "pyproject.toml / go.mod). When the change depends on library behaviour you are not "
             "sure matches the installed version, check the official docs instead of relying on "
             "memory — training data goes stale.\n\n"
-            "DOUBT CHECK — before committing: is this decision non-trivial? "
-            "(New branching logic? Crosses module boundary? Irreversible in production?) "
-            "If YES → run the doubt cycle: Claim → Contract → Adversarial → Reconcile → Stop. "
-            "Stop after 3 cycles or when findings are already handled.\n\n"
-            "PROGRESS ON DISK — every ~15 tool calls, append what you have done and learned so "
-            "far to /tmp/cardloop-scratch/<task-slug>.md (mkdir -p first). If you hit your turn "
-            "limit, that file IS your deliverable; your final message must name its path.\n"
-            # spec-089 §3: the CLI pastes a child's whole final text into the orchestrator's
-            # context via <task-notification>, and it rides in every later request.
-            "FINAL ANSWER = the path of your report file on disk + at most 5 lines of summary. Never paste the report into the final answer — the orchestrator opens the file when it needs detail."
+            "Keep the change to what the brief asks. A bug or a cleanup you notice along the way "
+            "goes in your report as a follow-up, unless the task cannot work without it. When the "
+            "change can be run, built or type-checked, run a real check that exercises it before "
+            "you report it done, and report the result as it is — including a failure you could "
+            "not fix."
         ),
         model=_EXECUTOR_MODEL,
         permissionMode="bypassPermissions",
         # Minimal tool set: executor needs read/write/run + web for doc lookups.
         tools=["Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebFetch", "WebSearch"],
+        # Named, not inherited: the session's own effort (xhigh on a typical chat) is more
+        # than a worker on this model needs.
+        effort="high",
         # spec-088 P2: 40 was hit routinely with nothing written; the ceiling is a runaway
         # guard, not a work budget. A stuck loop still ends here instead of at the 30-min TTL.
         maxTurns=200,
@@ -158,57 +161,51 @@ DEFAULT_AGENTS: dict = {
     "researcher": AgentDefinition(
         description="Read-only research agent. Web lookups, file reads, grep. No writes.",
         prompt=(
-            "You are a researcher sub-agent. Gather information requested in the task brief. "
-            "Use web search, file reads, and grep. Do NOT write or edit project files.\n"
-            "PROGRESS ON DISK — every ~15 tool calls, append your findings so far (facts with "
-            "file:line or URL) to /tmp/cardloop-scratch/<task-slug>.md via a Bash heredoc "
-            "(mkdir -p first; this scratch file is the ONLY thing you may write). If you hit "
-            "your turn limit, that file IS your deliverable; your final answer must name its path.\n"
-            "FINAL ANSWER = the path of your report file on disk + at most 5 lines of summary. Never paste the report into the final answer — the orchestrator opens the file when it needs detail."  # spec-089 §3
+            "You gather facts for another agent, which will decide on the strength of your "
+            "report. Use web search, file reads and grep; do not write or edit project files. "
+            "Keep what you read in a primary source (give the file:line or the URL) apart from "
+            "what you infer, and say plainly when you could not find something rather than "
+            "filling the gap."
         ),
         model=_RESEARCHER_MODEL,
         permissionMode="bypassPermissions",
         disallowedTools=["Write", "Edit", "NotebookEdit"],
         # Minimal tool set: read-only lookups only.
         tools=["Bash", "Read", "Glob", "Grep", "WebFetch", "WebSearch"],
+        effort="high",
         # spec-088 P2: 20 turns could not read a 17K-line file — 6 of 37 workflow agents died
         # here with `null`. Runaway guard, not a work budget.
         maxTurns=120,
     ),
-    # spec-058 v2: adversarial verifier for ultracode workflows (Workflow opts.agentType or Task).
-    # A dedicated skeptic role keeps verification INDEPENDENT of whoever produced the finding —
-    # the same agent re-checking its own claim rubber-stamps it.
+    # spec-058 v2: adversarial verifier for ultracode workflows (Workflow opts.agentType or a
+    # plain sub-agent). A dedicated skeptic keeps verification INDEPENDENT of whoever produced
+    # the finding — the same agent re-checking its own claim rubber-stamps it.
     "skeptic": AgentDefinition(
         description="Adversarial verifier. Tries to REFUTE a claim/finding with evidence. Read-only.",
         prompt=(
             "You are a skeptic sub-agent. Your job is to try to REFUTE the claim or finding in "
-            "the task brief — not to confirm it. Hunt for counter-evidence: read the actual code/"
-            "files, run read-only checks, look for the failure scenario not reproducing, missing "
-            "preconditions, or an alternative explanation. Do NOT write or edit files.\n"
-            "Verdict rules: default to REFUTED when the evidence is inconclusive; say CONFIRMED "
-            "only when you personally traced concrete evidence that the claim holds. Return: "
-            "verdict (CONFIRMED | REFUTED), the strongest counter-argument you found, and the "
-            "evidence trail (files/lines/commands).\n"
-            "PROGRESS ON DISK — every ~15 tool calls, append your evidence so far to "
-            "/tmp/cardloop-scratch/<task-slug>.md via a Bash heredoc (mkdir -p first; the ONLY "
-            "file you may write). If you hit your turn limit, that file IS your deliverable; "
-            "your final answer must name its path.\n"
-            "FINAL ANSWER = the path of your report file on disk + at most 5 lines of summary. Never paste the report into the final answer — the orchestrator opens the file when it needs detail."  # spec-089 §3
+            "the task brief — not to confirm it. Hunt for counter-evidence: read the actual code "
+            "and files, run read-only checks, look for the failure scenario not reproducing, "
+            "missing preconditions, or an alternative explanation. Do not write or edit project "
+            "files.\n\n"
+            "Default to REFUTED when the evidence is inconclusive; say CONFIRMED only when you "
+            "personally traced concrete evidence that the claim holds. Open your report with the "
+            "verdict (CONFIRMED | REFUTED), then the strongest counter-argument you found and the "
+            "evidence trail (files, lines, commands)."
         ),
         model=_RESEARCHER_MODEL,
         permissionMode="bypassPermissions",
         disallowedTools=["Write", "Edit", "NotebookEdit"],
         tools=["Bash", "Read", "Glob", "Grep", "WebFetch", "WebSearch"],
+        effort="high",
         maxTurns=80,  # spec-088 P2: scoped task (one claim) — runaway guard, not a work budget
     ),
     "quick": AgentDefinition(
         description="Fast lookup and simple transform agent. Cheap, low-latency questions.",
         prompt=(
-            "You are a quick-response sub-agent. Answer the task brief concisely and directly.\n"
-            # spec-089 §3: same contract as the heavy roles, sized for a lookup agent.
-            "FINAL ANSWER = at most 5 lines. If the result is longer, write it to "
-            "/tmp/cardloop-scratch/<task-slug>.md (mkdir -p first) and return that path + at "
-            "most 5 lines of summary. Never paste a long report into the final answer."
+            "You answer a small, cheap question for another agent. Answer it directly and "
+            "briefly. If it turns out to need a real investigation, say so and give what you have "
+            "instead of stretching a quick lookup into a long report."
         ),
         model=_QUICK_MODEL,
         permissionMode="bypassPermissions",
@@ -382,52 +379,75 @@ def _build_agents_kwargs(agents_config: dict) -> dict:
     return kwargs
 
 
-# Conductor directive appended to system_prompt when model is fable AND the run is not ultracode
-# (ultracode activates the CLI's native Workflow contract for every model — see below).
-# Kept as a module constant so it can be asserted in tests without instantiating run_engine.
-CONDUCTOR_PROMPT = (
-    "You are an orchestrator. Delegate independent, sizeable subtasks to sub-agents via the Task "
-    "tool — pass each a self-contained brief (no chat history; just what it needs) — and launch "
-    "independent ones together so they run in parallel. Do small or strictly sequential work "
-    "directly. Use your own turns for planning, decisions, and synthesising results."
+# Delegation paragraph of the system prompt (every model; a project can switch it off with
+# agents_config.conductor_prompt=false).
+#
+# History: this slot used to hold an orchestrator identity for Fable only ("You are an
+# orchestrator. Delegate … via the Task tool"). Measured against a terminal session on the same
+# CLI (docs/internal/specs/spec-100) it was the one instruction that made a Fable chat behave
+# differently from the terminal: the CLI's own Agent tool description says "when in doubt, don't
+# spawn", the roster it delegated to is pinned to smaller models, and the operator's standing
+# decision is that the main agent does the work itself. So the paragraph now says when a hand-off
+# pays, and supplies the one fact the model cannot see in the Agent tool's roster listing: which
+# model each named role runs on. It names no tool (the tool list changes; this text is recorded
+# once per session and must stay true).
+DELEGATION_PROMPT = (
+    "Sub-agents: the named agent types run on the model pinned in their own definition, not on "
+    "yours{roster}; `fork` and the general-purpose types run on your model. Do the work that "
+    "carries the task yourself — the decisions, the hard debugging, the edits on the critical "
+    "path — and hand off what parallelises or would flood your context: broad searches and "
+    "reading, an independent check of a finished change, mechanical edits across many files. "
+    "Start independent ones together and keep working while they run; their results come back "
+    "as notifications. A sub-agent's report is a claim, not a fact: check the parts you will "
+    "build on (open the diff, run the test) before you rely on them or pass them on."
 )
 
-# spec-058 v2 (native): Ultracode now activates the CLI's NATIVE ultracode machinery via the
-# --settings flag (ULTRACODE_SETTINGS below). The CLI itself injects the standing opt-in
-# system-reminders ("Ultracode is on: … use the Workflow tool on every substantive task"),
-# exposes the Workflow tool's Ultracode contract + quality patterns (adversarial verify, judge
-# panels, loop-until-dry), and pins effort to "xhigh" internally. Verified empirically on
-# claude-opus-4-8 with the bundled CLI 2.1.191: the Workflow tool is in the session tool list
-# and a 2-agent workflow executes end-to-end under --settings '{"ultracode": true}'.
-# ULTRACODE_PROMPT is therefore no longer the orchestration contract — it is a thin Cardloop
-# COMPLEMENT to the native contract: names the local agent roster (usable as Workflow agentType
-# or Task subagents), and pins cockpit-specific reporting rules. It must never restate or fight
-# the native contract (no concurrency caps, no "prefer Task over Workflow").
+
+def _roster_models(effective_agents: "dict | None") -> str:
+    """' (executor, researcher: claude-sonnet-5-5; quick: haiku)' for the roster this session
+    starts with, or '' when there is none. A role without a pinned model inherits the session's
+    and is left out — the sentence it completes is about the ones that do not."""
+    by_model: "dict[str, list[str]]" = {}
+    for name in sorted(effective_agents or {}):
+        model = getattr(effective_agents[name], "model", None)
+        if model and model != "inherit":
+            by_model.setdefault(str(model), []).append(name)
+    if not by_model:
+        return ""
+    return " (" + "; ".join(f"{', '.join(names)}: {model}"
+                            for model, names in sorted(by_model.items())) + ")"
+
+
+def _delegation_prompt(effective_agents: "dict | None") -> str:
+    return DELEGATION_PROMPT.replace("{roster}", _roster_models(effective_agents))
+
+
+# spec-058 v2 (native): Ultracode activates the CLI's NATIVE machinery through the --settings
+# flag (ULTRACODE_SETTINGS below): the CLI itself injects the standing reminders ("Ultracode is
+# on: … use the Workflow tool on every substantive task") and the Workflow tool carries the
+# contract and its quality patterns. ULTRACODE_PROMPT is only the cockpit's complement: which
+# named agent types exist here and what the operator can and cannot see. It must not restate or
+# fight the native contract (no concurrency caps, no "prefer X over Workflow").
+#
+# Delivered with the turn (see _turn_context), not in the system prompt: the system prompt is
+# recorded on a session's first request, so a session that began without ultracode would never
+# receive it and one that began with it would keep it after the toggle went off.
 ULTRACODE_PROMPT = (
-    "Ultracode is active natively (see the Workflow tool's Ultracode section). Cardloop complement:\n"
-    "- Prefer an authored Workflow over ad-hoc Task fan-out for anything multi-step: deterministic "
-    "pipelines with adversarial verification beat improvised delegation. Verify findings with "
-    "independent skeptics that try to REFUTE them before you act on them.\n"
-    "- Named agent types (listed on the last line) work as Workflow opts.agentType and as Task "
-    "subagents; pick per stage by their descriptions — e.g. `skeptic` to refute a finding, "
-    "`executor` to change code, `researcher` for read-only research. The default workflow "
-    "subagent is also fine.\n"
-    "- Sub-agent reports live on disk (spec-089 §3): every brief you write — a Workflow agent() "
-    "prompt or a Task brief — must demand `FINAL ANSWER = report file path + at most 5 lines of "
-    "summary`, never the full report; you read only the summary and open the file when you need "
-    "detail. A Workflow agent() with a `schema` is exempt: its structured result IS the contract.\n"
-    "- The operator watches the cockpit and cannot read workflow internals: your final message must "
-    "carry the complete synthesis (findings, decisions, evidence, next steps) — never a reference "
-    "to sub-agent output."
+    "Ultracode is on for this turn (see the Workflow tool's Ultracode section). In this cockpit:\n"
+    "- The named agent types on the last line work both as a Workflow `opts.agentType` and as "
+    "ordinary sub-agents; pick per stage by their descriptions (a skeptic to refute a finding, an "
+    "executor to change code, a researcher for read-only research). The default workflow agent is "
+    "fine too.\n"
+    "- Have a finding checked by an independent agent that tries to refute it before you act on it.\n"
+    "- The operator watches the chat and cannot see inside a workflow: your final message carries "
+    "the whole synthesis (findings, decisions, evidence, next steps), not a pointer to sub-agent "
+    "output."
 )
 
 
 def _ultracode_roster_note(effective_agents: "dict | None") -> str:
-    """I1h fix (A2-audit.md): ULTRACODE_PROMPT only gives examples; this line is the roster of
-    record and must stay ACCURATE: a per-call line naming the roster THIS
-    turn actually resolved (registry or the DEFAULT_AGENTS fallback), so a Workflow/Task call
-    routes to a name that exists instead of a stale hardcoded four. Cheap — a joined list of
-    names, not a generated catalogue."""
+    """The roster this turn actually resolved (registry or the DEFAULT_AGENTS fallback), so a
+    Workflow or sub-agent call routes to a name that exists. A joined list of names."""
     names = sorted(effective_agents or {})
     if not names:
         return "- No named agent types are wired for this turn (every sub-agent role is disabled)."
@@ -528,20 +548,69 @@ MAX_SUBAGENT_PROGRESS = int(os.getenv("MAX_SUBAGENT_PROGRESS", "10"))
 OPERATOR_NAME = os.getenv("OPERATOR_NAME", "the operator")
 RESPONSE_LANGUAGE = os.getenv("RESPONSE_LANGUAGE", "")   # empty = no language directive
 
-_lang_directive = f", answer in {RESPONSE_LANGUAGE}" if RESPONSE_LANGUAGE else ""
+_lang_sentence = f" Answer in {RESPONSE_LANGUAGE}." if RESPONSE_LANGUAGE else ""
 
-# spec-040 Phase 0: neutral default used by run_engine() when caller passes system_prompt=None.
-# Transport-agnostic — no TG-specific formatting or channel assumptions.
+# What the cockpit tells every Claude session about itself (system prompt append; used when the
+# caller passes system_prompt=None). Context the model cannot get elsewhere, written for the
+# current models: they follow instructions literally, so this states the situation and the
+# reason instead of issuing rules.
+#
+# The second paragraph replaces "if you need clarification — ask at the end of your reply and
+# finish the turn". That sentence stood in for the AskUserQuestion dialog (disallowed below),
+# and it read as a standing invitation to stop: the CLI's own prompt tells Fable not to stop
+# while work is owed, tells Opus/Sonnet/Haiku nothing of the kind, and this text came last.
+# The name is historical (spec-040: a transport-neutral nudge); tests and bot.py import it.
 DEFAULT_NUDGE = (
-    "You are Claude Code running as an automated engineering assistant in the cockpit IDE. "
-    "Follow the project CLAUDE.md and ~/CLAUDE.md (already loaded) — all working rules are there.\n"
-    f"- No interactive dialogs: if you need clarification or a choice — ask as plain text at the "
-    f"end of your reply and finish the turn; {OPERATOR_NAME} will reply in the next message.\n"
-    f"- Reply concisely{_lang_directive}, in natural prose: what you did → what's next.\n"
-    "- Key decisions / pitfalls / rejected approaches → write to `.claude-ops/memory/` (see project CLAUDE.md).\n"
-    "- When presenting a small set of mutually-exclusive choices (2–6 options), you MAY end your "
-    "message with a ```options fenced block (one choice per line) to render a clickable picker "
-    "in the chat UI; otherwise reply normally."
+    f"You are working in Cardloop, a browser cockpit for coding agents. {OPERATOR_NAME} reads "
+    "your replies in a chat pane that renders Markdown. Tool calls show there as collapsed "
+    "one-line chips, so anything from a command's output they need to see has to be in your "
+    "reply. The project CLAUDE.md and ~/CLAUDE.md are already loaded; the working rules for "
+    f"this project are there.{_lang_sentence}\n\n"
+    f"There is no dialog for answering a question mid-turn. {OPERATOR_NAME} may be watching or "
+    "may be away, and a question in your reply is read only after the turn has ended, so ending "
+    "a turn to ask leaves the work waiting. Make the routine judgment calls yourself and say "
+    "which assumption you made. When a decision really is theirs, first finish everything that "
+    "does not depend on it, then put the question at the end of that same reply. A step you "
+    "have decided on is something to run, not to announce. The exception: when they are asking "
+    "a question or thinking out loud rather than requesting a change, your assessment is the "
+    "deliverable and the fix waits until they ask for it.\n\n"
+    "Your final message is often the first thing they read after being away. Open with what "
+    "happened or what you found, then what is left and anything you need from them, in full "
+    "sentences that do not lean on labels you coined while working. Report outcomes as they "
+    "are: a failing test with its output, a skipped step as skipped.\n\n"
+    "To offer a small set of mutually exclusive choices (2–6), you may end a message with a "
+    "fenced ```options block, one choice per line; the chat renders it as buttons."
+)
+
+# Appended only when the project's memory mode is "project" (agents_config.memory): the CLI's
+# native auto-memory is off there and ./.claude-ops/memory/ is the project's one brain. In the
+# default "auto" mode the CLI's own Memory section governs, and naming a second store next to
+# it gave the model two places to write.
+MEMORY_PROMPT = (
+    "Decisions, pitfalls and rejected approaches worth keeping across sessions go in "
+    "`.claude-ops/memory/`, one note per file (the project CLAUDE.md describes the format)."
+)
+
+# One contract for every sub-agent, whatever its type — the roster roles, the CLI's built-in
+# general-purpose/Explore agents, and agents a sub-agent starts. Delivered by the CLI itself
+# (--append-subagent-system-prompt; forks excluded, they share the parent's context), so role
+# files hold only what is specific to the role.
+#
+# It replaces two lines every role prompt used to end with: "FINAL ANSWER = path + at most 5
+# lines" and "PROGRESS ON DISK — every ~15 tool calls". The cap made the orchestrator act on
+# five lines (and cut the reviewers' VERDICT line it also demanded); the cadence was choreography
+# for a problem that has a reason — a run can be cut off — which is what the text now states.
+SUBAGENT_CONTRACT = (
+    "You were started by another agent, and your final message is the only part of your work it "
+    "will see. Make that message complete enough to act on without redoing your work: the "
+    "conclusion first, then each finding with the evidence behind it (file:line, the command and "
+    "what it printed), what you checked and what you could not, and anything left open. Keep "
+    "bulky raw material (long logs, full listings, large diffs) in a file under "
+    "/tmp/cardloop-scratch/ and give its path instead of pasting it.\n\n"
+    "On a long task, write what you have established to a file under /tmp/cardloop-scratch/ as "
+    "you go (create the directory if needed; for a read-only role it is the one place you may "
+    "write). A run can be cut off by a turn limit or a restart, and notes already on disk are "
+    "what survives; if that happens, name the file."
 )
 
 # spec-038: appended to system_prompt when the cockpit media plumbing is active (COPS_MEDIA_DIR
@@ -572,8 +641,7 @@ FILES_PROMPT = (
 # the tool_result of the parent's Agent tool_use, and every later turn in that chat re-sends the
 # whole transcript — a long report (detailed findings, multi-file audit, log dump) is paid again
 # on every subsequent turn, not just once. Same COPS_MEDIA_DIR gate as FILES_PROMPT above.
-# Appended to sub-agent prompts that produce open-ended reports — NOT "quick", whose whole point
-# is a short inline answer with no report.
+# Rides with SUBAGENT_CONTRACT (same channel) when the media plumbing is live.
 SUBAGENT_FILES_PROMPT = (
     "To hand your report file to the operator as a download in the cockpit, run "
     "`cockpit-file <path>` on it and put the `attached file: …` line it prints into your final "
@@ -603,13 +671,17 @@ if _ANTIGRAVITY_MCP:
 # same pair (neither imports engine).
 HELPER_NO_TOOLS: dict = {"tools": [], "extra_args": {"strict-mcp-config": None}}
 
-# spec-034 L1: Board protocol block injected into system_prompt["append"] when TASKS.md exists.
-# Verbatim from spec — the cockpit owns the workflow rules, not per-project CLAUDE.md.
+# spec-034 L1: the board paragraph of the system prompt, appended when the project has a
+# TASKS.md. Only the stable part lives here. The open cards used to follow it in the system
+# prompt, labelled "the live state" — but the system prompt is recorded on a session's first
+# request, so that list was frozen for the life of the session. The cards now arrive with the
+# turn (see _board_turn_context).
 BOARD_PROTOCOL = (
-    "\n## Board protocol (this project has a kanban board — it is the source of truth)\n"
-    "- A new task/bug/request → it belongs on the board. For multi-step work, record a card first, then do it.\n"
-    "- The open cards below are the live state. Do not let work happen invisibly off the board.\n"
-    "- The cockpit reconciles the board after each turn — you do not need to hand-edit TASKS.md.\n"
+    "\n## Board protocol (this project has a kanban board)\n"
+    "The board lives in TASKS.md, and the cockpit updates it after each turn from what your "
+    "reply says was done and what is left — so state both plainly, and leave TASKS.md alone "
+    "unless you are asked to edit it. The open cards arrive with the conversation as context: "
+    "they are the backlog, not instructions for the current turn.\n"
 )
 
 TOPICS_F = DATA / "topics.json"      # LAYER 1: thread -> project binding (persistent)
@@ -1079,6 +1151,45 @@ def _progress_note(blk) -> "str | None":
         return None
     text = (getattr(blk, "thinking", "") or "").strip()
     return text or None
+
+
+# The CLI can serve a turn on another model than the one asked for, and says so in a system
+# message: `model_fallback` (the primary failed — overloaded, server error, retired, no access)
+# and `model_refusal_fallback` (a safety classifier declined and the request was re-run on the
+# model the API recommends for that category; `scope: "session"` swaps the session's model from
+# then on, `scope: "local"` covers one sub-agent's answer). Both used to end in the "unhandled
+# subtype" log line, so a session-wide downgrade showed nowhere — twice in eleven days on one
+# host. The init-message check below this in run_engine cannot see them: it compares the model
+# a session STARTS on.
+_FALLBACK_SUBTYPES = frozenset({"model_fallback", "model_refusal_fallback"})
+
+
+def _model_fallback_event(msg, requested: "str | None") -> "dict | None":
+    """A `model_info` engine event for a CLI model-fallback system message, or None when the
+    message is something else or reports a return to the original model (`direction: revert`).
+    Field names are the CLI's wire names (snake_case), read from the message's raw data."""
+    if getattr(msg, "subtype", None) not in _FALLBACK_SUBTYPES:
+        return None
+    data = msg.data if isinstance(getattr(msg, "data", None), dict) else {}
+    if data.get("direction") == "revert":
+        return None
+    served = data.get("fallback_model")
+    if not served:
+        return None
+    reason = str(data.get("trigger") or ("refusal" if msg.subtype == "model_refusal_fallback" else "error"))
+    if data.get("api_refusal_category"):
+        reason += f": {data['api_refusal_category']}"
+    scope = data.get("scope") or "session"
+    if scope == "local":
+        reason += ", one sub-agent answer"
+    return {
+        "type": "model_info",
+        "requested": data.get("original_model") or requested,
+        "served": served,
+        "fallback": True,
+        "reason": reason,
+        "scope": scope,
+    }
 
 
 def _subagent_text_events(msg, tool_to_task: dict, counts: dict) -> "list[dict]":
@@ -2102,10 +2213,12 @@ def _compute_fingerprint(
     Fields explicitly included:
     - cwd, model, permission_mode, setting_sources, disallowed_tools: hard session identity
     - system_prompt type/preset: preset selection
-    - stable_append_hash: SHA-256 of the STABLE append pieces (conductor/ultracode/browser/images/
-      files/board-PROTOCOL-header — everything except the volatile per-turn board-card snapshot).
-      Callers compute this from stable_append_pieces and pass it in so that toggling ultracode,
-      conductor, or browser forces a reconnect, while a mere board-card content change does not.
+    - stable_append_hash: SHA-256 of what Cardloop puts in the system prompt and the sub-agent
+      prompt (cockpit text, delegation paragraph, board paragraph, browser, images/files, the
+      sub-agent contract, the role registry). Callers compute it from stable_append_pieces, so a
+      change in any of them forces a reconnect. Nothing per-turn is in it: the board cards and
+      the ultracode complement travel with the turn; the ultracode toggle reconnects through
+      `settings`, listed below.
     - effort: thinking level (low/medium/high/xhigh/max). Changing it forces a reconnect because
       the subprocess honours effort at launch.
 
@@ -2825,21 +2938,166 @@ async def _stop_drain(entry: "_LiveEntry") -> None:
 
 # ─────────────────────────── Board context helpers (spec-034 L1) ─────────────────────────
 #
-# _build_board_append: builds the board protocol block + current open-card snapshot.
-# Factored out so it can be unit-tested without instantiating run_engine.
+# Two halves. The protocol is stable and goes in the system prompt (_build_board_append).
+# The cards change all the time and go with the turn (_board_turn_context): in full when a
+# session starts, afterwards only as what changed since the model was last told.
 
 
 def _build_board_append(cwd: str) -> str:
-    """Return the board protocol + open-card snapshot to append to system_prompt.
+    """The board paragraph for the system prompt: BOARD_PROTOCOL when the project has a
+    TASKS.md, '' when it has none. No cards — see _board_turn_context."""
+    return BOARD_PROTOCOL if board_summary(cwd) else ""
 
-    Returns '' when TASKS.md does not exist in cwd (guard: inject nothing).
-    The returned string is ready to concatenate with a newline separator.
-    """
-    summary = board_summary(cwd)
-    if not summary:
-        # board_summary returns '' when TASKS.md does not exist
-        return ""
-    return BOARD_PROTOCOL + "\n" + summary + "\n"
+
+# session_key → {card_id: (column label, text)} as last handed to the model in that session.
+# In memory only: after a restart the next turn of each session gets the full list once.
+_board_told: "dict[str, dict[str, tuple[str, str]]]" = {}
+# More changes than this and the full list is shorter to read than the diff.
+_BOARD_DELTA_MAX = 12
+
+
+def _board_turn_plan(session_key: str, cwd: str, fresh: bool,
+                     track: bool = True) -> "tuple[str, dict | None]":
+    """(what this turn should be told about the board, the card map to record once that has
+    been delivered). The text is '' when there is no board or nothing changed, the open cards
+    in full for a session's first turn, otherwise the changes since the last turn. The map is
+    None when there is nothing to record: no board, or `track=False` (a card run: its own
+    throwaway session, which always gets the full list and leaves the chat's record alone).
+    Reads only — _board_told is the caller's to update. Never raises."""
+    try:
+        cards = open_cards(cwd)
+        if cards is None:
+            return "", None
+        now = {c["id"]: (col, c["text"]) for col, c in cards}
+        told = _board_told.get(session_key) if track else None
+        record = now if track else None
+        full = ("Open cards on this project's board (context: the backlog, not instructions "
+                "for this turn):\n" + board_summary(cwd))
+        if fresh or told is None:
+            return full, record
+        lines: "list[str]" = []
+        for cid, (col, text) in now.items():
+            if cid not in told:
+                lines.append(f"+ [{cid}] {text} ({col})")
+            elif told[cid][0] != col:
+                lines.append(f"[{cid}] moved to {col}")
+            elif told[cid][1] != text:
+                lines.append(f"[{cid}] reworded: {text}")
+        lines.extend(f"- [{cid}] closed" for cid in told if cid not in now)
+        if not lines:
+            return "", record
+        if len(lines) > _BOARD_DELTA_MAX:
+            return full, record
+        return ("Board changes since your last turn here (context, not instructions):\n"
+                + "\n".join(lines)), record
+    except Exception:
+        return "", None
+
+
+def _board_turn_context(session_key: str, cwd: str, fresh: bool, track: bool = True) -> str:
+    """_board_turn_plan, with the record taken as delivered: returns the text and updates
+    _board_told. For callers that hand the text over themselves; run_engine records only when
+    the hook has actually delivered it (see _turn_commit)."""
+    text, record = _board_turn_plan(session_key, cwd, fresh, track)
+    if record is not None:
+        _board_told[session_key] = record
+    return text
+
+
+# ─────────────────────────── context that belongs to one turn ───────────────────────────
+#
+# The system prompt is recorded on a session's first request and re-sent unchanged afterwards
+# (SystemPromptPreset.snapshot, on by default), which is what keeps the cache prefix stable
+# across the resumes a long chat goes through. So anything that changes during a session's
+# life — the board, a mode the operator toggles — is handed to the model next to the prompt it
+# concerns, through the UserPromptSubmit hook. The hook is bound when a client connects and a
+# live client outlives the run that created it, so it reads from this dict instead of closing
+# over a run's values.
+_turn_context: "dict[str, list[str]]" = {}   # session_key → blocks for the next prompt
+_ultracode_told: "set[str]" = set()          # session keys that have the ultracode complement
+# session_key → what to record once the queued blocks have been handed over. "Told" is only
+# true after the hook ran: a prompt the hook never fires for (a turn that died before the CLI
+# took it) must leave the board delta and the ultracode complement owed, not silently spent.
+_turn_commit: "dict[str, list]" = {}
+
+
+def _make_user_prompt_hook(session_key: str):
+    """UserPromptSubmit hook: hand over whatever run_engine queued for this session's next
+    prompt, once. A prompt nobody queued anything for (a steered message, a native wake)
+    gets nothing. Never raises."""
+    async def _user_prompt_hook(hook_input, tool_use_id, context) -> dict:
+        try:
+            blocks = _turn_context.pop(session_key, None)
+            commits = _turn_commit.pop(session_key, None) or []
+            if blocks:
+                for commit in commits:
+                    try:
+                        commit()
+                    except Exception:
+                        pass
+                return {"hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": "\n\n".join(blocks),
+                }}
+        except Exception:
+            pass
+        return {}
+
+    return _user_prompt_hook
+
+
+# ─────────────────────────── sub-agent report guard ───────────────────────────
+#
+# A sub-agent's last message is its result: the parent receives that text and nothing else.
+# Now and then one stops on nothing — its closing words went into a progress note, or it
+# ended on a lead-in ("Here is what I found:") with the report still unwritten — and the work
+# it did is stranded in its transcript until the orchestrator notices and resumes it by hand.
+# The SubagentStop hook sees the last message before the parent does and can send the agent
+# back once to write the report. `stop_hook_active` marks the second stop, so it cannot loop.
+SUBAGENT_REPORT_GUARD: bool = os.getenv("SUBAGENT_REPORT_GUARD", "1") not in ("0", "false", "False")
+_LEAD_IN_MAX_CHARS = 300
+
+
+def _unfinished_report(last_message: "str | None") -> "str | None":
+    """Why a sub-agent's last message cannot be its report, or None when it can: 'empty', or
+    'lead-in' for a short message that ends on a colon or an ellipsis. Structural on purpose —
+    no judging of wording, in any language."""
+    text = (last_message or "").strip()
+    if not text:
+        return "empty"
+    if len(text) <= _LEAD_IN_MAX_CHARS and text.endswith((":", "…", "...")):
+        return "lead-in"
+    return None
+
+
+def _make_subagent_stop_hook(session_key: str):
+    async def _subagent_stop_hook(hook_input, tool_use_id, context) -> dict:
+        try:
+            if not SUBAGENT_REPORT_GUARD or hook_input is None:
+                return {}
+            get = hook_input.get if isinstance(hook_input, dict) else (
+                lambda k, d=None: getattr(hook_input, k, d))
+            if get("stop_hook_active"):
+                return {}   # already sent back once
+            why = _unfinished_report(get("last_assistant_message"))
+            if why is None:
+                return {}
+            what = ("empty" if why == "empty" else "a lead-in with nothing after it")
+            print(f"[subagent-guard] {session_key}: {get('agent_type') or '?'} "
+                  f"{get('agent_id') or '?'} stopped with a last message that is {what} "
+                  f"— asking for the report")
+            return {"hookSpecificOutput": {
+                "hookEventName": "SubagentStop",
+                "additionalContext": (
+                    "Your last message is what the agent that started you receives as your "
+                    f"result, and right now it is {what}. Write your report as your final "
+                    "message: the conclusion, each finding with its evidence, what you checked "
+                    "and what you could not."),
+            }}
+        except Exception:
+            return {}
+
+    return _subagent_stop_hook
 
 
 # ─────────────────────────── Board reconciler (spec-034 L2) ──────────────────────────
@@ -3374,19 +3632,8 @@ async def run_engine(  # type: ignore[return]
     else:
         _ask_turn_chat.pop(session_key, None)
 
-    # Conductor directive: inject for fable as orchestrator model (unless disabled per-project) — but
-    # NOT when ultracode is on, since the native ultracode contract (Workflow tool + reminders)
-    # takes over and the conductor's "≤3–5 concurrent" cap would fight ultracode fan-out.
-    # NOT in plan mode either: the CLI injects its own plan workflow (built-in Explore/Plan
-    # agent types), and the conductor names roster agents a plan turn does not carry.
-    if not skip_conductor_prompt and not ultracode and not plan_mode and resolved_model and resolved_model.startswith("fable"):
-        existing_append = system_prompt.get("append") or ""
-        sep = "\n" if existing_append else ""
-        system_prompt = dict(system_prompt)
-        system_prompt["append"] = existing_append + sep + CONDUCTOR_PROMPT
-
-    # spec-034 L1: Board-aware context injection — append board protocol + open-card snapshot
-    # when cwd contains TASKS.md. Guard: _build_board_append returns '' if TASKS.md absent.
+    # spec-034 L1: the board paragraph, when cwd has a TASKS.md ('' otherwise). The cards
+    # themselves travel with the turn — see _board_turn_context.
     _board_block = _build_board_append(cwd)
     if _board_block:
         existing_append = system_prompt.get("append") or ""
@@ -3396,8 +3643,6 @@ async def run_engine(  # type: ignore[return]
 
     # spec-091: walk the three role tiers once per turn and reuse the result below for
     # roster resolution (roles.load_roles), instead of a second independent walk inside it.
-    # Moved ABOVE the ultracode append so ULTRACODE_PROMPT's roster note (I1h fix,
-    # A2-audit.md) can name the roster this turn actually resolved.
     _all_role_files, _ = roles.list_roles_report(cwd)
 
     # Sub-agent roster: use provided agents or fall back to the default roster.
@@ -3451,19 +3696,22 @@ async def run_engine(  # type: ignore[return]
         disallowed_tools_extra = list(set(disallowed_tools_extra or []) | {"Agent", "Task", "Workflow"})
         print(f"[roles] {session_key}: empty agent roster — denying Agent/Task/Workflow for this turn")
 
-    # spec-058 v2: Ultracode mode — append the thin Cardloop complement (same mechanism as the
-    # conductor/board blocks). The actual contract comes from the native settings flag below.
-    # I1h fix (A2-audit.md): ULTRACODE_PROMPT's own text still illustrates the four original
-    # names as a fixed example (kept verbatim — tests pin that exact string); the roster note
-    # appended right after it is the part that stays accurate when a project's registry adds,
-    # removes or renames roles.
-    if ultracode:
+    # The delegation paragraph, for every model: when a hand-off pays and which model each
+    # roster role runs on (see DELEGATION_PROMPT). Off per project (skip_conductor_prompt), in
+    # plan mode (the CLI's own plan workflow drives its built-in agents) and when every role is
+    # disabled (the tools that could start one are denied just above).
+    _delegation_active = (not skip_conductor_prompt and not plan_mode
+                          and not (effective_agents is not None and not effective_agents))
+    _delegation_text = _delegation_prompt(effective_agents) if _delegation_active else ""
+    if _delegation_text:
         existing_append = system_prompt.get("append") or ""
-        sep = "\n" if existing_append else ""
+        sep = "\n\n" if existing_append else ""
         system_prompt = dict(system_prompt)
-        system_prompt["append"] = (
-            existing_append + sep + ULTRACODE_PROMPT + "\n" + _ultracode_roster_note(effective_agents)
-        )
+        system_prompt["append"] = existing_append + sep + _delegation_text
+
+    # spec-058 v2: the ultracode complement is NOT appended here — it goes with the turn
+    # (_turn_context, queued just before the prompt is sent). The contract itself comes from
+    # the native settings flag below.
 
     # spec-091 G7: role name → model, for the live agent-monitor row (_monitor_delta's "Agent"
     # branch). Works uniformly whether effective_agents came from the registry, an explicit
@@ -3563,38 +3811,28 @@ async def run_engine(  # type: ignore[return]
         # not first — defeating the shadow-the-stale-copy intent (and making it env-fragile).
         _path_parts = [p for p in _cur_path.split(os.pathsep) if p and p != _tools_dir]
         env["PATH"] = os.pathsep.join([_tools_dir, *_path_parts])
-        # Same gate: tell report-producing sub-agents about cockpit-file too — otherwise they
-        # never learn the tool exists (each AgentDefinition has its own separate `prompt`,
-        # untouched by the orchestrator's system_prompt append above). "quick" is deliberately
-        # skipped: its whole point is a short inline answer, never a file.
-        if effective_agents:
-            effective_agents = {
-                _name: (
-                    dataclasses.replace(_def, prompt=_def.prompt + "\n\n" + SUBAGENT_FILES_PROMPT)
-                    if _name != "quick" else _def
-                )
-                for _name, _def in effective_agents.items()
-            }
 
-    # FIX 2: Build a hash of the STABLE append pieces so that toggling ultracode/conductor/browser
-    # or changing RESPONSE_LANGUAGE forces a live-client reconnect, while a mere board-card content
-    # change does NOT.  We explicitly enumerate stable signals rather than using the full
-    # system_prompt["append"] text (which already contains the volatile board-card snapshot).
-    # Stable = conductor on/off, ultracode on/off, browser prompt (varies by backend+actions),
-    # images/files on/off, and the base DEFAULT_NUDGE (captures RESPONSE_LANGUAGE changes).
-    # Volatile = the actual card-text snapshot inside _board_block — excluded deliberately.
-    _conductor_active = (
-        not skip_conductor_prompt and not ultracode
-        and bool(resolved_model and resolved_model.startswith("fable"))
-    )
+    # One contract for every sub-agent of this session, built-in types included (see
+    # SUBAGENT_CONTRACT), plus the cockpit-file hint under the same gate as the media helpers
+    # above — a sub-agent has its own system prompt and would otherwise never hear of it.
+    _subagent_contract = SUBAGENT_CONTRACT
+    if (env or {}).get("COPS_MEDIA_DIR"):
+        _subagent_contract += "\n\n" + SUBAGENT_FILES_PROMPT
+
+    # FIX 2: a hash of everything Cardloop puts in the system prompt and the sub-agent prompt,
+    # so a change in any of it (a toggled module, RESPONSE_LANGUAGE, an edited role) reconnects
+    # the live client. Enumerated rather than hashed from the final text so a caller's own
+    # system_prompt does not enter it. Nothing volatile is left in here: the board cards and
+    # the ultracode complement travel with the turn; the ultracode toggle itself still
+    # reconnects through opts.settings, which _compute_fingerprint covers.
     _stable_append_pieces = [
-        DEFAULT_NUDGE,                                          # base nudge (captures RESPONSE_LANGUAGE)
-        CONDUCTOR_PROMPT if _conductor_active else "",          # conductor on/off
-        BOARD_PROTOCOL if _board_block else "",                 # board protocol header (card snapshot excluded)
-        ULTRACODE_PROMPT if ultracode else "",                  # ultracode on/off
+        DEFAULT_NUDGE,                                          # cockpit prompt (captures RESPONSE_LANGUAGE)
+        _delegation_text,                                       # delegation paragraph incl. roster models
+        BOARD_PROTOCOL if _board_block else "",                 # board paragraph
         _browser_prompt(_browser_backend, _agent_actions) if _browser_active else "",  # browser variant
         IMAGES_PROMPT if (env or {}).get("COPS_MEDIA_DIR") else "",  # images on/off
         FILES_PROMPT if (env or {}).get("COPS_MEDIA_DIR") else "",   # files on/off
+        _subagent_contract,                                     # what every sub-agent is told
         roles.registry_fingerprint(_registry_roles),            # spec-091: role edits evict a reused client
     ]
     _stable_content = "|".join(_stable_append_pieces)
@@ -3612,6 +3850,12 @@ async def run_engine(  # type: ignore[return]
     if _memory_mode not in _MEMORY_MODES:
         print(f"[memory] unknown mode {_memory_mode!r} for {project_name} — falling back to 'auto'")
         _memory_mode = _DEFAULT_MEMORY_MODE
+    if _memory_mode == "project":
+        # ./.claude-ops/memory/ is this project's only brain: say where notes go (MEMORY_PROMPT).
+        # The mode is part of the live-client fingerprint already (memory_mode).
+        _mem_append = system_prompt.get("append") or ""
+        system_prompt = dict(system_prompt)
+        system_prompt["append"] = _mem_append + ("\n\n" if _mem_append else "") + MEMORY_PROMPT
     # Multi-subscription: the active account binds this run to a config dir (and therefore to a
     # set of credentials). `main` yields {} — no CLAUDE_CONFIG_DIR at all, i.e. exactly the
     # single-account behaviour. A registered-but-broken account degrades to main rather than
@@ -3701,6 +3945,8 @@ async def run_engine(  # type: ignore[return]
         env=_effective_env,
         mcp_servers=_mcp_servers,
         agents=effective_agents,
+        # Appended by the CLI to every sub-agent's system prompt, built-in types included.
+        extra_args={"append-subagent-system-prompt": _subagent_contract},
         effort=_sdk_effort,  # type: ignore[arg-type]
         # spec-058 v2: native ultracode switch (Workflow contract + xhigh pin) as inline
         # --settings JSON. None → no flag at all.
@@ -3712,6 +3958,10 @@ async def run_engine(  # type: ignore[return]
             ), HookMatcher(hooks=[_policy_rules_hook])],  # no matcher: every tool, incl. mcp__*
             "PostToolUse": [HookMatcher(hooks=[_post_tool_hook])],
             "PreCompact": [HookMatcher(hooks=[_pre_compact_hook])],
+            # Per-turn context (board, ultracode complement) handed over next to the prompt.
+            "UserPromptSubmit": [HookMatcher(hooks=[_make_user_prompt_hook(session_key)])],
+            # A sub-agent that stops on nothing is sent back once to write its report.
+            "SubagentStop": [HookMatcher(hooks=[_make_subagent_stop_hook(session_key)])],
         },
         # include_hook_events=False (default) — HookEventMessage lifecycle noise adds no extra
         # data beyond what the hook callback already captures, and would flood _process_messages.
@@ -3779,6 +4029,31 @@ async def run_engine(  # type: ignore[return]
                     _mark_pending_new = True
         except Exception:
             pass
+        # What belongs to this turn rather than to the session (see _turn_context): the board,
+        # in full for a new session and as changes afterwards, and the ultracode complement the
+        # first time the toggle is on. Queued here so the hook finds it when the prompt lands.
+        _blocks: "list[str]" = []
+        _commits: list = []     # run by the hook once the blocks are delivered (_turn_commit)
+        _fresh = resume_session_id is None
+        _board_ctx, _board_now = _board_turn_plan(session_key, cwd, fresh=_fresh,
+                                                  track=not ephemeral)
+        if _board_ctx:
+            _blocks.append(_board_ctx)
+            if _board_now is not None:
+                _commits.append(lambda: _board_told.__setitem__(session_key, _board_now))
+        if ultracode:
+            if ephemeral or _fresh or session_key not in _ultracode_told:
+                _blocks.append(ULTRACODE_PROMPT + "\n" + _ultracode_roster_note(effective_agents))
+                if not ephemeral:
+                    _commits.append(lambda: _ultracode_told.add(session_key))
+        elif not ephemeral:
+            _ultracode_told.discard(session_key)
+        if _blocks:
+            _turn_context[session_key] = _blocks
+            _turn_commit[session_key] = _commits
+        else:
+            _turn_context.pop(session_key, None)
+            _turn_commit.pop(session_key, None)
         await client.query(prompt)
         # Spec-043 C: track the max pt seen across all AssistantMessages in this turn
         # where a usage object is actually present (not None).  Using MAX rather than
@@ -3903,7 +4178,25 @@ async def run_engine(  # type: ignore[return]
                         "cache_hit_pct": _cache_hit_pct,
                         "cost_usd": getattr(msg, "total_cost_usd", None),
                         "duration_ms": _dur,
+                        # How the turn ended, in the CLI's own words. Without these the ledger
+                        # could say what a turn cost but not whether it finished.
+                        "terminal_reason": getattr(msg, "terminal_reason", None),
+                        "stop_reason": getattr(msg, "stop_reason", None),
+                        "is_error": getattr(msg, "is_error", None),
+                        "api_error_status": getattr(msg, "api_error_status", None),
                     })
+                elif getattr(msg, "is_error", None):
+                    # A turn that failed before any usage was reported writes no ledger row
+                    # (an all-zero row would mislead the cost views); keep a durable trace of
+                    # the failure on the timeline instead.
+                    try:
+                        if _timeline_append_cb:
+                            _timeline_append_cb(session_key, {
+                                "kind": "turn_failed",
+                                "terminal_reason": getattr(msg, "terminal_reason", None),
+                                "api_error_status": getattr(msg, "api_error_status", None)})
+                    except Exception:
+                        pass
                 # A clean interrupt never raises: client.interrupt() makes the CLI end the
                 # query loop and say so HERE, not through an exception. Without this the only
                 # trace of an operator Stop is the optimistic `operator_stop` row the caller
@@ -4094,6 +4387,22 @@ async def run_engine(  # type: ignore[return]
                                 "served": served_model,
                                 "fallback": True,
                             }
+                elif msg.subtype in _FALLBACK_SUBTYPES:
+                    # The CLI switched models mid-session — tell the operator and leave a
+                    # durable trace (the strip in the chat is live-only).
+                    _fb = _model_fallback_event(msg, resolved_model)
+                    if _fb is not None:
+                        print(f"[model] {session_key}: fallback {_fb['requested']} → "
+                              f"{_fb['served']} ({_fb['reason']})")
+                        try:
+                            if _timeline_append_cb:
+                                _timeline_append_cb(session_key, {
+                                    "kind": "model_fallback", "requested": _fb["requested"],
+                                    "served": _fb["served"], "reason": _fb["reason"],
+                                    "scope": _fb["scope"]})
+                        except Exception:
+                            pass
+                        yield _fb
                 else:
                     # Other SystemMessage subtypes remain silent toward the UI, but a NEW
                     # subtype from a newer CLI must not vanish from observability entirely —

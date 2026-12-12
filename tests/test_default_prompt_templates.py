@@ -283,9 +283,13 @@ def test_executor_prompt_dropped_planning_script_and_url_comments():
     assert "PLANNING MODE" not in prompt and "Cite the URL" not in prompt
 
 
-def test_executor_prompt_contains_doubt_check():
+def test_executor_prompt_ends_with_verification_rule():
+    """The old DOUBT CHECK addendum was replaced by a closing verification rule: the executor
+    runs a real check that exercises the change before it reports it done."""
     prompt = _bot.DEFAULT_AGENTS["executor"].prompt
-    assert "DOUBT CHECK" in prompt, "Executor prompt must include DOUBT CHECK addendum"
+    assert "DOUBT CHECK" not in prompt
+    assert prompt.rstrip().endswith("including a failure you could not fix.")
+    assert "run a real check that exercises it before you report it done" in prompt
 
 
 def test_researcher_and_quick_prompts_unchanged():

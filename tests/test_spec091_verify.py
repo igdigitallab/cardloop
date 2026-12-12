@@ -236,6 +236,18 @@ async def test_e4_dotdot_and_absolute_like_names_rejected(aiohttp_client, roles_
     assert not role_dir.exists() or list(role_dir.iterdir()) == []
 
 
+def _git_builtin_diff() -> str:
+    """The full `git diff` of roles/builtin ('' when untracked or clean). Compared before vs
+    after a test, so uncommitted edits to the shipped roles do not make it fail."""
+    import subprocess
+    tracked = subprocess.run(["git", "ls-files", "--", "roles/builtin"],
+                              cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    if not tracked:
+        return ""
+    return subprocess.run(["git", "diff", "--", "roles/builtin"],
+                           cwd=ROOT, capture_output=True, text=True).stdout
+
+
 async def test_e3_builtin_scope_write_delete_never_touches_repo_files(
         aiohttp_client, roles_app, fake_ctx_with_project):
     """E3, verified on DISK (not just the error message): attempting to write or delete
@@ -248,6 +260,7 @@ async def test_e3_builtin_scope_write_delete_never_touches_repo_files(
     builtin_dir = Path(R.BUILTIN_DIR)
     for f in builtin_dir.glob("*.md"):
         before[f.name] = f.read_bytes()
+    git_before = _git_builtin_diff()
 
     for name in ("executor", "researcher", "skeptic", "quick", "reviewer-logic"):
         r1 = await client.post(f"/api/projects/myproject/roles/{name}",
@@ -261,16 +274,10 @@ async def test_e3_builtin_scope_write_delete_never_touches_repo_files(
         after[f.name] = f.read_bytes()
     assert before == after
 
-    # Belt + suspenders: if roles/builtin is already tracked by git, confirm git also sees
-    # no change (a byte-identical-but-touched mtime would still show as unmodified here).
-    # At T1 time roles/builtin is still untracked (`?? roles/builtin/`), so `git diff` is a
-    # no-op either way -- the before/after byte comparison above is the real assertion.
-    tracked = subprocess.run(["git", "ls-files", "--", "roles/builtin"],
-                              cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    if tracked:
-        out = subprocess.run(["git", "diff", "--stat", "--", "roles/builtin"],
-                              cwd=ROOT, capture_output=True, text=True)
-        assert out.stdout.strip() == "", f"git diff shows a change under roles/builtin: {out.stdout}"
+    # Belt + suspenders: git must see the same diff after as before. The working tree may
+    # legitimately carry uncommitted role edits (the operator's own), so the assertion is
+    # "this test changed nothing", not "the tree is clean".
+    assert _git_builtin_diff() == git_before, "git diff under roles/builtin changed during the test"
 
 
 async def test_f5_toggle_builtin_role_copies_to_project_never_mutates_repo(
@@ -282,6 +289,7 @@ async def test_f5_toggle_builtin_role_copies_to_project_never_mutates_repo(
     h = _auth_headers(fake_ctx_with_project)
     builtin_file = Path(R.BUILTIN_DIR) / "quick.md"
     before = builtin_file.read_bytes()
+    git_before = _git_builtin_diff()
 
     r = await client.post("/api/projects/myproject/roles/quick/enabled",
                            json={"scope": "builtin", "enabled": False}, headers=h)
@@ -297,12 +305,7 @@ async def test_f5_toggle_builtin_role_copies_to_project_never_mutates_repo(
     assert project_file.is_file()
     assert "enabled: false" in project_file.read_text()
 
-    tracked = subprocess.run(["git", "ls-files", "--", "roles/builtin"],
-                              cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    if tracked:
-        out = subprocess.run(["git", "diff", "--stat", "--", "roles/builtin"],
-                              cwd=ROOT, capture_output=True, text=True)
-        assert out.stdout.strip() == ""
+    assert _git_builtin_diff() == git_before
 
 
 # ═══════════════════════ C5 regression, against the REAL registry path (not just _build_agents_kwargs) ═══════════════════════

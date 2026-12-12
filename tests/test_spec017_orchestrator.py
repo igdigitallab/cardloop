@@ -2,7 +2,11 @@
 Tests for spec-017: Fable conductor + executor sub-agents (Phase A + Phase B).
 
 Phase A: model plumbing — fable alias, default model, allowed models.
-Phase B: sub-agent event forwarding, conductor prompt injection, agents param wiring.
+Phase B: sub-agent event forwarding, delegation prompt injection, agents param wiring.
+
+The "conductor" (Fable-only orchestrator identity, CONDUCTOR_PROMPT) is gone: DELEGATION_PROMPT
+replaces it, is appended for every model with the resolved roster's models filled in, and is
+still switched off per project by `skip_conductor_prompt` (the setting keeps its old name).
 """
 import sys
 import json
@@ -161,14 +165,42 @@ def test_model_fable_accepted_by_put_model(tmp_path):
 
 
 # ═══════════════════════════════════════════════════════════════
-# Phase B — Sub-agent events and conductor prompt
+# Phase B — Sub-agent events and delegation prompt
 # ═══════════════════════════════════════════════════════════════
 
 
-def test_conductor_prompt_constant_exists():
-    """CONDUCTOR_PROMPT module constant must be non-empty and mention 'orchestrator'."""
-    assert hasattr(bot, "CONDUCTOR_PROMPT")
-    assert "orchestrator" in bot.CONDUCTOR_PROMPT.lower()
+def test_delegation_prompt_constant_exists():
+    """DELEGATION_PROMPT is re-exported from bot, carries no orchestrator identity and keeps
+    the roster placeholder that engine._delegation_prompt fills."""
+    assert hasattr(bot, "DELEGATION_PROMPT")
+    assert bot.DELEGATION_PROMPT is engine.DELEGATION_PROMPT
+    assert not hasattr(engine, "CONDUCTOR_PROMPT")
+    low = bot.DELEGATION_PROMPT.lower()
+    assert "orchestrator" not in low
+    assert "task tool" not in low
+    assert "{roster}" in bot.DELEGATION_PROMPT
+
+
+def test_delegation_prompt_names_the_models_of_the_resolved_roster():
+    """The roster line lists role names grouped by the model they are pinned to; a role that
+    inherits is left out; an empty roster leaves no placeholder behind."""
+    from claude_agent_sdk import AgentDefinition
+    roster = {
+        "executor": AgentDefinition(description="d", prompt="p", model="claude-sonnet-5-5"),
+        "researcher": AgentDefinition(description="d", prompt="p", model="claude-sonnet-5-5"),
+        "quick": AgentDefinition(description="d", prompt="p", model="haiku"),
+        "skeptic": AgentDefinition(description="d", prompt="p", model="inherit"),
+    }
+    assert engine._roster_models(roster) == " (executor, researcher: claude-sonnet-5-5; quick: haiku)"
+    text = engine._delegation_prompt(roster)
+    assert "{roster}" not in text
+    assert "executor, researcher: claude-sonnet-5-5" in text
+    assert "quick: haiku" in text
+    assert "skeptic" not in text
+    for empty in (None, {}):
+        assert engine._roster_models(empty) == ""
+        assert "{roster}" not in engine._delegation_prompt(empty)
+        assert "()" not in engine._delegation_prompt(empty)
 
 
 def test_default_agents_roster():
@@ -346,9 +378,8 @@ async def test_run_engine_passes_agents_to_opts(tmp_path):
     assert opts.agents == custom_agents, f"agents not passed: {opts.agents}"
 
 
-@pytest.mark.asyncio
-async def test_conductor_prompt_injected_for_fable(tmp_path):
-    """When model=fable, run_engine must inject CONDUCTOR_PROMPT into system_prompt append."""
+async def _run_and_capture_append(tmp_path, **kwargs):
+    """Run run_engine once with a fake client; return the system prompt's append text and opts."""
     captured_opts = {}
 
     class FakeClient:
@@ -376,65 +407,29 @@ async def test_conductor_prompt_injected_for_fable(tmp_path):
             cwd=str(tmp_path),
             prompt="hi",
             session_key="c:t",
-            model="fable",
+            **kwargs,
         ):
             pass
 
     opts = captured_opts.get("opts")
     assert opts is not None
-    # system_prompt passed as dict {type, preset, append}; the append field carries conductor text
     sp = opts.system_prompt
-    if isinstance(sp, dict):
-        append_text = sp.get("append", "")
-    else:
-        # If SDK serialised it, check str representation
-        append_text = str(sp)
-    assert bot.CONDUCTOR_PROMPT in append_text, (
-        f"CONDUCTOR_PROMPT not found in system_prompt.append: {append_text!r}"
-    )
+    return (sp.get("append", "") if isinstance(sp, dict) else str(sp)), opts
 
 
 @pytest.mark.asyncio
-async def test_conductor_prompt_not_injected_for_sonnet(tmp_path):
-    """When model=sonnet, run_engine must NOT inject CONDUCTOR_PROMPT."""
-    captured_opts = {}
-
-    class FakeClient:
-        def __init__(self, options):
-            captured_opts["opts"] = options
-
-        async def query(self, prompt):
-            pass
-
-        async def receive_response(self):
-            return
-            yield
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-    with patch.object(engine, "ClaudeSDKClient", FakeClient), \
-         patch.object(engine, "running", {}), \
-         patch.object(engine, "audit", lambda *a, **k: None):
-        async for _ in bot.run_engine(
-            project_name="test",
-            cwd=str(tmp_path),
-            prompt="hi",
-            session_key="c:t",
-            model="sonnet",
-        ):
-            pass
-
-    opts = captured_opts.get("opts")
-    assert opts is not None
-    sp = opts.system_prompt
-    append_text = sp.get("append", "") if isinstance(sp, dict) else str(sp)
-    assert bot.CONDUCTOR_PROMPT not in append_text, (
-        f"CONDUCTOR_PROMPT must NOT be injected for sonnet: {append_text!r}"
-    )
+@pytest.mark.parametrize("model", ["fable", "sonnet"])
+async def test_delegation_prompt_injected_for_every_model(tmp_path, model):
+    """The delegation paragraph is no longer Fable-only: it is in system_prompt.append for
+    fable AND sonnet, with the roster placeholder filled in from the resolved roster."""
+    append_text, opts = await _run_and_capture_append(tmp_path, model=model)
+    expected = engine._delegation_prompt(opts.agents)
+    assert expected in append_text, f"delegation prompt missing for {model}: {append_text!r}"
+    assert "{roster}" not in append_text
+    assert "orchestrator" not in append_text.lower()
+    # the roster line names the models the effective roster is pinned to
+    pinned = {a.model for a in opts.agents.values() if a.model and a.model != "inherit"}
+    assert pinned and all(m in append_text for m in pinned)
 
 
 @pytest.mark.asyncio
@@ -682,47 +677,22 @@ def test_agents_config_conductor_prompt_toggle(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_conductor_prompt_skipped_when_toggle_off(tmp_path):
-    """run_engine with skip_conductor_prompt=True must NOT inject conductor directive even for fable."""
-    captured_opts = {}
+@pytest.mark.parametrize("model", ["fable", "sonnet"])
+async def test_delegation_prompt_skipped_when_toggle_off(tmp_path, model):
+    """skip_conductor_prompt=True keeps the delegation paragraph out, for every model."""
+    append_text, opts = await _run_and_capture_append(
+        tmp_path, model=model, skip_conductor_prompt=True)
+    assert engine._delegation_prompt(opts.agents) not in append_text
+    assert "Sub-agents: the named agent types" not in append_text
 
-    class FakeClient:
-        def __init__(self, options):
-            captured_opts["opts"] = options
 
-        async def query(self, prompt):
-            pass
-
-        async def receive_response(self):
-            return
-            yield
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-    with patch.object(engine, "ClaudeSDKClient", FakeClient), \
-         patch.object(engine, "running", {}), \
-         patch.object(engine, "audit", lambda *a, **k: None):
-        async for _ in bot.run_engine(
-            project_name="test",
-            cwd=str(tmp_path),
-            prompt="hi",
-            session_key="c:t",
-            model="fable",
-            skip_conductor_prompt=True,
-        ):
-            pass
-
-    opts = captured_opts.get("opts")
-    assert opts is not None
-    sp = opts.system_prompt
-    append_text = sp.get("append", "") if isinstance(sp, dict) else str(sp)
-    assert bot.CONDUCTOR_PROMPT not in append_text, (
-        f"CONDUCTOR_PROMPT must NOT be injected when skip_conductor_prompt=True: {append_text!r}"
-    )
+@pytest.mark.asyncio
+async def test_delegation_prompt_skipped_in_plan_mode_and_for_an_empty_roster(tmp_path):
+    """Plan mode and an explicitly empty roster carry no delegation paragraph either."""
+    append_text, opts = await _run_and_capture_append(tmp_path, model="sonnet", plan_mode=True)
+    assert "Sub-agents: the named agent types" not in append_text
+    append_text, opts = await _run_and_capture_append(tmp_path, model="sonnet", agents={})
+    assert "Sub-agents: the named agent types" not in append_text
 
 
 def test_build_agents_kwargs_model_override(tmp_path):
@@ -805,13 +775,13 @@ def test_agents_have_max_turns():
         assert agent.maxTurns > 0, f"{name}: maxTurns must be positive"
 
 
-def test_conductor_prompt_has_fan_out_guidance_without_a_numeric_cap():
-    """CONDUCTOR_PROMPT (fable only) says WHEN to fan out, not how many: Fable 5.1 delegates
-    reliably in parallel, and the old "≤3–5 concurrent" cap was a prior-model guardrail
-    (prompt audit 2026-09-23)."""
-    p = bot.CONDUCTOR_PROMPT
-    assert "parallel" in p, f"CONDUCTOR_PROMPT must say independent work runs in parallel: {p!r}"
-    assert "directly" in p, f"CONDUCTOR_PROMPT must keep small work in the main loop: {p!r}"
+def test_delegation_prompt_has_fan_out_guidance_without_a_numeric_cap():
+    """DELEGATION_PROMPT says WHEN to hand work off, not how many: independent work runs in
+    parallel, the work that carries the task stays with the lead, and the old "≤3–5
+    concurrent" cap (a prior-model guardrail, prompt audit 2026-09-23) stays removed."""
+    p = bot.DELEGATION_PROMPT
+    assert "parallel" in p, f"DELEGATION_PROMPT must say independent work runs in parallel: {p!r}"
+    assert "yourself" in p, f"DELEGATION_PROMPT must keep the critical-path work with the lead: {p!r}"
     assert "≤" not in p and "3–5" not in p, f"numeric fan-out cap must stay removed: {p!r}"
 
 

@@ -320,20 +320,22 @@ def test_fingerprint_unchanged_when_only_board_snapshot_differs(tmp_path):
     )
 
 
-def test_fingerprint_changes_when_conductor_toggled(tmp_path):
-    """Toggling conductor (via skip_conductor_prompt) must change stable_append_hash and fingerprint."""
+def test_fingerprint_changes_when_delegation_toggled(tmp_path):
+    """Toggling the delegation paragraph (skip_conductor_prompt) must change stable_append_hash
+    and fingerprint."""
     opts = _make_base_opts(tmp_path)
-    # With conductor
-    pieces_with = [engine.DEFAULT_NUDGE, "", engine.CONDUCTOR_PROMPT, "", "", "", ""]
+    # With delegation (the roster placeholder already filled in, as run_engine does)
+    delegation = engine._delegation_prompt({"executor": engine.DEFAULT_AGENTS["executor"]})
+    pieces_with = [engine.DEFAULT_NUDGE, "", delegation, "", "", "", ""]
     hash_with = hashlib.sha256("|".join(pieces_with).encode()).hexdigest()[:16]
-    # Without conductor
+    # Without delegation
     pieces_without = [engine.DEFAULT_NUDGE, "", "", "", "", "", ""]
     hash_without = hashlib.sha256("|".join(pieces_without).encode()).hexdigest()[:16]
 
     fp_with = engine._compute_fingerprint(opts, stable_append_hash=hash_with, effort="high")
     fp_without = engine._compute_fingerprint(opts, stable_append_hash=hash_without, effort="high")
     assert fp_with != fp_without, (
-        "Fingerprint must differ when conductor is toggled (stable_append_hash differs)"
+        "Fingerprint must differ when delegation is toggled (stable_append_hash differs)"
     )
 
 

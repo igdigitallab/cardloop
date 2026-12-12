@@ -155,32 +155,41 @@ async def test_path_not_touched_without_media_env(tmp_path):
 # inline answer, never a file.
 
 
+_SUBAGENT_FLAG = "append-subagent-system-prompt"
+
+
 @pytest.mark.asyncio
 async def test_subagent_files_prompt_appended_when_media_env_present(tmp_path):
-    """COPS_MEDIA_DIR in env → executor/researcher/skeptic prompts gain the cockpit-file hint."""
+    """COPS_MEDIA_DIR in env → the cockpit-file hint rides with SUBAGENT_CONTRACT in the one
+    --append-subagent-system-prompt value (every sub-agent gets it, none through its role prompt)."""
     opts = await _drain_run_engine(tmp_path, env={"COPS_MEDIA_DIR": str(tmp_path)})
     assert opts is not None
-    agents = opts.agents
-    assert agents is not None
-    for name in ("executor", "researcher", "skeptic"):
-        assert engine.SUBAGENT_FILES_PROMPT in agents[name].prompt, (
-            f"{name} prompt missing SUBAGENT_FILES_PROMPT: {agents[name].prompt!r}"
-        )
+    assert opts.extra_args[_SUBAGENT_FLAG] == (
+        engine.SUBAGENT_CONTRACT + "\n\n" + engine.SUBAGENT_FILES_PROMPT)
+    for name, agent in opts.agents.items():
+        assert engine.SUBAGENT_FILES_PROMPT not in agent.prompt, (
+            f"{name}: role prompts are no longer modified at run time")
 
 
 @pytest.mark.asyncio
-async def test_subagent_files_prompt_skips_quick(tmp_path):
-    """quick stays untouched — its whole point is a short inline answer, never a file."""
+async def test_subagent_files_prompt_is_in_no_role_prompt_even_for_quick(tmp_path):
+    """The hint is no longer woven into role prompts at all, quick included — it used to skip
+    quick because a short inline answer is its whole point; now the contract text says when
+    a file is worth it and every role prompt stays exactly what its file/DEFAULT_AGENTS says."""
     opts = await _drain_run_engine(tmp_path, env={"COPS_MEDIA_DIR": str(tmp_path)})
     assert opts is not None
     assert engine.SUBAGENT_FILES_PROMPT not in opts.agents["quick"].prompt
+    for name in ("executor", "researcher", "skeptic", "quick"):
+        assert opts.agents[name].prompt == engine.DEFAULT_AGENTS[name].prompt
 
 
 @pytest.mark.asyncio
 async def test_subagent_files_prompt_absent_without_media_env(tmp_path):
-    """No COPS_MEDIA_DIR → sub-agent prompts stay exactly the DEFAULT_AGENTS originals."""
+    """No COPS_MEDIA_DIR → the sub-agent value is SUBAGENT_CONTRACT alone and the role prompts
+    stay exactly the DEFAULT_AGENTS originals."""
     opts = await _drain_run_engine(tmp_path, env={})
     assert opts is not None
+    assert opts.extra_args[_SUBAGENT_FLAG] == engine.SUBAGENT_CONTRACT
     for name in ("executor", "researcher", "skeptic", "quick"):
         assert opts.agents[name].prompt == engine.DEFAULT_AGENTS[name].prompt
         assert engine.SUBAGENT_FILES_PROMPT not in opts.agents[name].prompt

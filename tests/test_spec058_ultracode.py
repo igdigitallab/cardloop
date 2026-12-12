@@ -5,7 +5,12 @@ run_engine(ultracode=True) must:
   - pass settings=ULTRACODE_SETTINGS ({"ultracode": true}) so the CLI activates its NATIVE
     ultracode machinery (Workflow contract + standing opt-in reminders + internal xhigh pin),
   - pass NO --effort (opts.effort is None) — a CLI effort flag would override the native pin,
-  - append the thin ULTRACODE_PROMPT complement to system_prompt["append"].
+  - queue the ULTRACODE_PROMPT complement (plus the roster note) in engine._turn_context for
+    the prompt of THIS turn. It is NOT in system_prompt["append"]: the system prompt is recorded
+    on a session's first request, so a session that began without ultracode would never see it
+    and one that began with it would keep it after the toggle went off. It is queued once per
+    session key until the toggle goes off (engine._ultracode_told), always for a fresh session
+    or an ephemeral run.
 
 run_engine(ultracode=False) (the default) must leave all three untouched.
 """
@@ -22,15 +27,33 @@ import bot
 import engine
 
 
+@pytest.fixture(autouse=True)
+def _clean_turn_state():
+    """Per-turn context and the told-set are module state: keep every test independent."""
+    for state in (engine._turn_context, engine._ultracode_told, engine._board_told):
+        state.clear()
+    yield
+    for state in (engine._turn_context, engine._ultracode_told, engine._board_told):
+        state.clear()
+
+
 def _fake_client_capturing(captured: dict):
-    """A ClaudeSDKClient stand-in that records the ClaudeAgentOptions it is built with."""
+    """A ClaudeSDKClient stand-in that records the ClaudeAgentOptions it is built with and,
+    at query() time (after run_engine queued it, before any hook could pop it), a copy of the
+    blocks queued for the session's next prompt."""
 
     class FakeClient:
         def __init__(self, options):
             captured["opts"] = options
 
         async def query(self, prompt):
-            pass
+            captured.setdefault("queued", []).append(
+                list(engine._turn_context.get(captured.get("key", "c:t"), [])))
+            # The CLI runs the UserPromptSubmit hooks before a prompt reaches the model; that
+            # delivery is what marks the queued context as told.
+            for matcher in (captured["opts"].hooks or {}).get("UserPromptSubmit", []):
+                for hook in matcher.hooks:
+                    await hook({"hook_event_name": "UserPromptSubmit", "prompt": prompt}, None, None)
 
         async def receive_response(self):
             return
@@ -45,23 +68,33 @@ def _fake_client_capturing(captured: dict):
     return FakeClient
 
 
-async def _drain_run_engine(tmp_path, **kwargs):
-    """Run run_engine with the SDK mocked out and return the captured ClaudeAgentOptions."""
+async def _drain_with_queue(tmp_path, **kwargs):
+    """Run run_engine with the SDK mocked out; return (captured ClaudeAgentOptions, the blocks
+    queued for the prompt at query() time — one list per query)."""
     captured: dict = {}
     model = kwargs.pop("model", "sonnet")
+    key = kwargs.pop("session_key", "c:t")
+    captured["key"] = key
+    # a resume id is only honoured while its transcript exists: pretend it does
     with patch.object(engine, "ClaudeSDKClient", _fake_client_capturing(captured)), \
+         patch.object(engine, "_transcript_exists", lambda *a, **k: True), \
          patch.object(engine, "running", {}), \
          patch.object(engine, "audit", lambda *a, **k: None):
         async for _ in bot.run_engine(
             project_name="test",
             cwd=str(tmp_path),
             prompt="hi",
-            session_key="c:t",
+            session_key=key,
             model=model,
             **kwargs,
         ):
             pass
-    return captured.get("opts")
+    return captured.get("opts"), captured.get("queued", [])
+
+
+async def _drain_run_engine(tmp_path, **kwargs):
+    """Run run_engine with the SDK mocked out and return the captured ClaudeAgentOptions."""
+    return (await _drain_with_queue(tmp_path, **kwargs))[0]
 
 
 def _append_text(opts) -> str:
@@ -81,7 +114,7 @@ def test_ultracode_settings_constant_is_native_switch():
 
 def test_ultracode_prompt_is_thin_complement():
     """ULTRACODE_PROMPT complements (never restates) the native contract: it names the local
-    agent roster incl. the skeptic verifier, pushes Workflow-first orchestration with adversarial
+    agent roster incl. the skeptic verifier, points at the Workflow tool with adversarial
     verification, and pins the cockpit reporting rule (full synthesis in the final message)."""
     assert hasattr(engine, "ULTRACODE_PROMPT")
     low = engine.ULTRACODE_PROMPT.lower()
@@ -93,6 +126,10 @@ def test_ultracode_prompt_is_thin_complement():
     # Must NOT reintroduce the old prompt-side contract bits that fight the native one.
     assert "~6 at once" not in low
     assert "you are in ultracode mode" not in low
+    # Rewritten: no reports-on-disk / 5-line demand, no "prefer an authored Workflow".
+    assert "final answer" not in low and "5 lines" not in low
+    assert "prefer an authored workflow" not in low
+    assert "on disk" not in low
 
 
 def test_skeptic_agent_in_default_roster():
@@ -105,8 +142,9 @@ def test_skeptic_agent_in_default_roster():
 
 @pytest.mark.asyncio
 async def test_ultracode_on_activates_native_switch(tmp_path):
-    """ultracode=True → settings=ULTRACODE_SETTINGS, NO effort flag, complement appended."""
-    opts = await _drain_run_engine(tmp_path, ultracode=True)
+    """ultracode=True → settings=ULTRACODE_SETTINGS, NO effort flag; the complement rides with
+    the turn (ULTRACODE_PROMPT + the roster note), not in the system prompt."""
+    opts, queued = await _drain_with_queue(tmp_path, ultracode=True)
     assert opts is not None
     assert opts.settings == engine.ULTRACODE_SETTINGS, (
         f"native ultracode settings not passed: {opts.settings!r}"
@@ -114,9 +152,17 @@ async def test_ultracode_on_activates_native_switch(tmp_path):
     assert opts.effort is None, (
         f"ultracode must pass NO --effort (native pin wins), got {opts.effort!r}"
     )
-    assert engine.ULTRACODE_PROMPT in _append_text(opts), (
-        f"ULTRACODE_PROMPT not found in system_prompt.append: {_append_text(opts)!r}"
+    assert engine.ULTRACODE_PROMPT not in _append_text(opts), (
+        "ULTRACODE_PROMPT must no longer be part of the system prompt"
     )
+    assert "Ultracode is on" not in _append_text(opts)
+    assert len(queued) == 1
+    assert any(engine.ULTRACODE_PROMPT in b for b in queued[0]), (
+        f"ULTRACODE_PROMPT not queued for the prompt: {queued!r}"
+    )
+    note = engine._ultracode_roster_note(opts.agents)
+    assert any(b == engine.ULTRACODE_PROMPT + "\n" + note for b in queued[0])
+    assert "c:t" in engine._ultracode_told
 
 
 @pytest.mark.asyncio
@@ -132,22 +178,26 @@ async def test_ultracode_suppresses_explicit_effort(tmp_path):
 @pytest.mark.asyncio
 async def test_ultracode_off_is_noop(tmp_path):
     """ultracode=False (default) → no settings payload, no directive, effort honoured."""
-    opts = await _drain_run_engine(tmp_path, ultracode=False, effort="high")
-    assert opts is not None
+    opts, queued = await _drain_with_queue(tmp_path, ultracode=False, effort="high")
     assert opts.settings is None, f"settings must stay None when ultracode=False: {opts.settings!r}"
     assert engine.ULTRACODE_PROMPT not in _append_text(opts), (
         f"ULTRACODE_PROMPT must NOT be injected when ultracode=False: {_append_text(opts)!r}"
     )
+    assert not any(engine.ULTRACODE_PROMPT in b for q in queued for b in q), (
+        f"ULTRACODE_PROMPT must NOT be queued when ultracode=False: {queued!r}"
+    )
+    assert "c:t" not in engine._ultracode_told
     assert opts.effort == "high", f"effort should be untouched, got {opts.effort!r}"
 
 
 @pytest.mark.asyncio
 async def test_ultracode_default_is_off(tmp_path):
     """Omitting ultracode entirely behaves like ultracode=False."""
-    opts = await _drain_run_engine(tmp_path, effort="medium")
+    opts, queued = await _drain_with_queue(tmp_path, effort="medium")
     assert opts is not None
     assert opts.settings is None
     assert engine.ULTRACODE_PROMPT not in _append_text(opts)
+    assert not any(engine.ULTRACODE_PROMPT in b for q in queued for b in q)
     assert opts.effort == "medium"
 
 
@@ -155,32 +205,83 @@ async def test_ultracode_default_is_off(tmp_path):
 async def test_ultracode_activates_for_opus_too(tmp_path):
     """ultracode is model-agnostic: an opus project gets the native switch too (verified live:
     the Workflow tool is served to claude-opus-4-8 and executes under the settings flag)."""
-    opts = await _drain_run_engine(tmp_path, model="opus", ultracode=True)
+    opts, queued = await _drain_with_queue(tmp_path, model="opus", ultracode=True)
     assert opts.settings == engine.ULTRACODE_SETTINGS
     assert opts.effort is None
-    assert engine.ULTRACODE_PROMPT in _append_text(opts)
+    assert any(engine.ULTRACODE_PROMPT in b for b in queued[0])
+    assert engine.ULTRACODE_PROMPT not in _append_text(opts)
 
 
 @pytest.mark.asyncio
-async def test_ultracode_on_fable_does_not_also_inject_conductor(tmp_path):
-    """fable + ultracode → the native contract is the sole orchestration contract; CONDUCTOR_PROMPT
-    is NOT also injected (its ≤3–5 concurrent cap would fight ultracode's workflow fan-out)."""
-    opts = await _drain_run_engine(tmp_path, model="fable", ultracode=True)
+async def test_ultracode_on_fable_also_gets_the_delegation_paragraph(tmp_path):
+    """DELEGATION_PROMPT carries no concurrency cap any more (the old conductor's "≤3–5" could
+    fight ultracode's fan-out), so it is appended in ultracode runs too — in the system prompt,
+    while the ultracode complement is not."""
+    opts, queued = await _drain_with_queue(tmp_path, model="fable", ultracode=True)
     txt = _append_text(opts)
-    assert engine.ULTRACODE_PROMPT in txt
-    assert engine.CONDUCTOR_PROMPT not in txt, (
-        f"fable+ultracode must not also inject the conductor cap: {txt!r}"
-    )
-
-
-@pytest.mark.asyncio
-async def test_conductor_still_injected_for_fable_without_ultracode(tmp_path):
-    """Regression guard: plain fable (no ultracode) still gets CONDUCTOR_PROMPT, no ultracode bits."""
-    opts = await _drain_run_engine(tmp_path, model="fable")
-    txt = _append_text(opts)
-    assert engine.CONDUCTOR_PROMPT in txt
+    assert engine._delegation_prompt(opts.agents) in txt
     assert engine.ULTRACODE_PROMPT not in txt
+    assert any(engine.ULTRACODE_PROMPT in b for b in queued[0])
+    assert "≤" not in engine.DELEGATION_PROMPT and "3–5" not in engine.DELEGATION_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_delegation_still_injected_for_fable_without_ultracode(tmp_path):
+    """Regression guard: plain fable (no ultracode) gets the delegation paragraph in the system
+    prompt and no ultracode bits anywhere."""
+    opts, queued = await _drain_with_queue(tmp_path, model="fable")
+    txt = _append_text(opts)
+    assert engine._delegation_prompt(opts.agents) in txt
+    assert engine.ULTRACODE_PROMPT not in txt
+    assert not any(engine.ULTRACODE_PROMPT in b for q in queued for b in q)
     assert opts.settings is None
+
+
+@pytest.mark.asyncio
+async def test_ultracode_complement_is_queued_once_per_session_until_toggled_off(tmp_path):
+    """First ultracode turn of a session queues it; a resumed second ultracode turn on the same
+    key does not; turning the toggle off forgets the key, so switching it on again queues it."""
+    def has_complement(q):
+        return any(engine.ULTRACODE_PROMPT in b for b in q)
+
+    _, q1 = await _drain_with_queue(tmp_path, ultracode=True, resume_session_id=None)
+    assert has_complement(q1[0])
+    _, q2 = await _drain_with_queue(tmp_path, ultracode=True, resume_session_id="sess-1")
+    assert not has_complement(q2[0]), "told already: a resumed turn must not repeat it"
+    assert "c:t" in engine._ultracode_told
+    _, q3 = await _drain_with_queue(tmp_path, ultracode=False, resume_session_id="sess-1")
+    assert not has_complement(q3[0])
+    assert "c:t" not in engine._ultracode_told
+    _, q4 = await _drain_with_queue(tmp_path, ultracode=True, resume_session_id="sess-1")
+    assert has_complement(q4[0]), "toggled off and on again: the model must be told again"
+
+
+@pytest.mark.asyncio
+async def test_ultracode_complement_is_always_queued_for_fresh_and_ephemeral_runs(tmp_path):
+    """A fresh session (no resume id) and an ephemeral card run are never 'told already'."""
+    engine._ultracode_told.add("c:t")
+    _, q = await _drain_with_queue(tmp_path, ultracode=True, resume_session_id=None)
+    assert any(engine.ULTRACODE_PROMPT in b for b in q[0]), "fresh session gets it again"
+    engine._ultracode_told.clear()
+    for _ in range(2):
+        _, q = await _drain_with_queue(tmp_path, ultracode=True, resume_session_id="sess-1",
+                                       ephemeral=True)
+        assert any(engine.ULTRACODE_PROMPT in b for b in q[0])
+    assert "c:t" not in engine._ultracode_told, "an ephemeral run leaves the record alone"
+
+
+def test_user_prompt_hook_hands_over_queued_blocks_once():
+    """The hook run_engine's blocks travel through: pops what is queued for ITS session key,
+    joins the blocks with a blank line, and returns {} when nothing is queued."""
+    import asyncio
+    hook = engine._make_user_prompt_hook("c:hook")
+    engine._turn_context["c:hook"] = ["one", "two"]
+    engine._turn_context["c:other"] = ["not mine"]
+    out = asyncio.run(hook({}, None, None))
+    assert out == {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                          "additionalContext": "one\n\ntwo"}}
+    assert engine._turn_context == {"c:other": ["not mine"]}
+    assert asyncio.run(hook({}, None, None)) == {}
 
 
 # ───────── crossSessionInbound: inbound peer messages are a setting, not a given ─────────

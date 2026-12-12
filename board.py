@@ -390,6 +390,17 @@ _SUMMARY_MAX_CHARS = 4000
 _COLUMN_LABEL = {key: label for key, label, _ in BOARD_COLUMNS}
 
 
+def open_cards(cwd: str) -> "list[tuple[str, dict]] | None":
+    """Every open card (backlog / in progress / review) as (column label, card), in board
+    order and without the caps board_summary applies. None when the project has no TASKS.md."""
+    if not _tasks_path(cwd).exists():
+        return None
+    _, _, cols = _load_board(cwd)
+    return [(_COLUMN_LABEL[col_key], card)
+            for col_key in ("backlog", "in_progress", "review")
+            for card in cols.get(col_key, [])]
+
+
 def board_summary(cwd: str) -> str:
     """Return a compact, token-cheap rendering of open cards (backlog/in_progress/review).
 

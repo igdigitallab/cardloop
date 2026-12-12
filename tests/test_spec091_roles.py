@@ -381,16 +381,9 @@ _NEW_SEVEN = [
     "architect", "debugger", "test-writer", "docs-writer",
 ]
 
-_PROGRESS_ON_DISK_PARAGRAPH = (
-    "PROGRESS ON DISK — every ~15 tool calls, append what you have done and learned so far "
-    "to /tmp/cardloop-scratch/<task-slug>.md (mkdir -p first). If you hit your turn limit, that "
-    "file IS your deliverable; your final message must name its path."
-)
-_FINAL_ANSWER_RULE = (
-    "FINAL ANSWER = the path of your report file on disk + at most 5 lines of summary. Never "
-    "paste the report into the final answer — the orchestrator opens the file when it needs "
-    "detail."
-)
+# The report rule used to be pasted into each of these roles; it lives in engine.SUBAGENT_CONTRACT
+# now (delivered by the CLI to every sub-agent), so no role file may repeat it.
+_RETIRED_REPORT_RULE_MARKERS = ("PROGRESS ON DISK", "FINAL ANSWER", "at most 5 lines")
 
 
 @pytest.fixture()
@@ -407,13 +400,55 @@ def test_h1_all_eleven_builtin_roles_exist_and_parse(builtin_roles):
 
 
 @pytest.mark.parametrize("name", _NEW_SEVEN)
-def test_h2_new_role_prompt_contains_progress_on_disk_paragraph_verbatim(builtin_roles, name):
-    assert _PROGRESS_ON_DISK_PARAGRAPH in builtin_roles[name].prompt
+def test_h2_new_role_prompt_does_not_repeat_the_progress_on_disk_paragraph(builtin_roles, name):
+    """The running-notes rule moved to SUBAGENT_CONTRACT (scratch dir + 'name the file')."""
+    prompt = builtin_roles[name].prompt
+    assert "PROGRESS ON DISK" not in prompt
+    assert "/tmp/cardloop-scratch/" not in prompt
+    contract = engine.SUBAGENT_CONTRACT
+    assert "/tmp/cardloop-scratch/" in contract
+    assert "as you go" in contract and "cut off" in contract and "name the file" in contract
 
 
 @pytest.mark.parametrize("name", _NEW_SEVEN)
-def test_h3_new_role_prompt_contains_final_answer_rule_verbatim(builtin_roles, name):
-    assert _FINAL_ANSWER_RULE in builtin_roles[name].prompt
+def test_h3_new_role_prompt_does_not_repeat_the_final_answer_rule(builtin_roles, name):
+    """The report rule moved to SUBAGENT_CONTRACT: the final message is all the caller sees."""
+    prompt = builtin_roles[name].prompt
+    for marker in _RETIRED_REPORT_RULE_MARKERS:
+        assert marker not in prompt, f"{name} still carries {marker!r}"
+    assert "final message is the only part of your work it will see" in engine.SUBAGENT_CONTRACT
+
+
+@pytest.mark.parametrize("name", ["reviewer-logic", "reviewer-security", "reviewer-quality"])
+def test_h3b_reviewers_still_end_with_the_verdict_line(builtin_roles, name):
+    last = builtin_roles[name].prompt.rstrip().splitlines()[-1]
+    assert "VERDICT: SHIP | BLOCKS" in last
+
+
+def test_h3d_builtin_turn_ceilings_and_effort(builtin_roles):
+    """The ceilings the redesign set (a runaway guard, not a work budget) and the effort the
+    three working roles name instead of inheriting the session's."""
+    assert {n: builtin_roles[n].max_turns for n in builtin_roles} == {
+        "executor": 200, "researcher": 120, "skeptic": 80, "quick": 25,
+        "reviewer-logic": 60, "reviewer-quality": 60, "reviewer-security": 60,
+        "docs-writer": 80, "architect": 80, "test-writer": 120, "debugger": 150}
+    for name in ("executor", "researcher", "skeptic"):
+        assert builtin_roles[name].effort == "high", name
+
+
+def test_h3e_executor_prompt_ends_with_the_verification_rule(builtin_roles):
+    assert "run a real check that exercises it before you report it done" in (
+        builtin_roles["executor"].prompt.rstrip().splitlines()[-1])
+
+
+def test_h3c_default_agents_mirror_the_builtin_files(builtin_roles):
+    """The broken-install fallback must say what the shipped role files say."""
+    for name in ("executor", "researcher", "skeptic", "quick"):
+        d, r = engine.DEFAULT_AGENTS[name], builtin_roles[name]
+        assert d.prompt.strip() == r.prompt.strip(), name
+        assert d.model == r.model, name
+        assert d.effort == r.effort, name
+        assert d.maxTurns == r.max_turns, name
 
 
 def test_h4_three_reviewers_on_three_different_model_tiers(builtin_roles):

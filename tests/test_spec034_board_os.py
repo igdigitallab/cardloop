@@ -2,7 +2,8 @@
 Tests for spec-034 Phase 1: Board-Centric OS (L0, L1, L2).
 
 L0: board.py extracted primitives + board_summary
-L1: _build_board_append injects board protocol + card snapshot into system_prompt
+L1: _build_board_append puts only the stable board protocol into system_prompt; the cards
+    travel with the turn (_board_turn_context: full list first, then deltas)
 L2: reconcile_board background task applies haiku-suggested ops to the board
 """
 import asyncio
@@ -123,15 +124,19 @@ class TestBuildBoardAppend:
         result = _build_board_append(str(tmp_path))
         assert "Board protocol" in result
 
-    def test_with_known_card_id_in_append(self, tmp_path):
-        """When TASKS.md has a card with id 'abc123', that id appears in the board append."""
+    def test_card_id_is_not_in_the_system_prompt_append_but_is_in_the_turn_context(self, tmp_path):
+        """The cards moved out of the system prompt: the append is the protocol alone, the id
+        and text show up in the turn context of a fresh session."""
         (tmp_path / "TASKS.md").write_text(
             "## Backlog\n- [ ] Fix the auth bug <!--ops:abc123-->\n",
             encoding="utf-8",
         )
         result = _build_board_append(str(tmp_path))
-        assert "abc123" in result
-        assert "Board protocol" in result  # protocol header present
+        assert result == engine.BOARD_PROTOCOL
+        assert "Board protocol" in result
+        assert "abc123" not in result and "auth bug" not in result
+        ctx = engine._board_turn_context("k:fresh", str(tmp_path), fresh=True)
+        assert "[abc123] Fix the auth bug" in ctx
 
     def test_empty_board_returns_nonempty_append(self, tmp_path):
         """Even with an empty board, _build_board_append returns content (not '') if TASKS.md exists."""
@@ -141,7 +146,120 @@ class TestBuildBoardAppend:
         )
         result = _build_board_append(str(tmp_path))
         # TASKS.md exists → inject protocol block even if no open cards
-        assert "Board protocol" in result or "Board is empty" in result
+        assert result == engine.BOARD_PROTOCOL
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# L1 — _board_turn_context: the cards (full list, then deltas) travel with the turn
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _write_board(path, backlog=(), in_progress=(), review=()):
+    def sect(title, cards):
+        return f"## {title}\n" + "".join(f"- [ ] {t} <!--ops:{i}-->\n" for i, t in cards) + "\n"
+    (Path(path) / "TASKS.md").write_text(
+        "# Tasks\n\n" + sect("Backlog", backlog) + sect("In Progress", in_progress)
+        + sect("Review", review), encoding="utf-8")
+
+
+class TestBoardTurnContext:
+    @pytest.fixture(autouse=True)
+    def _clean_told(self):
+        engine._board_told.clear()
+        yield
+        engine._board_told.clear()
+
+    def test_open_cards_helper_lists_label_and_card_in_board_order(self, tmp_path):
+        _write_board(tmp_path, backlog=[("aaa111", "one")], review=[("ccc333", "three")],
+                     in_progress=[("bbb222", "two")])
+        got = board_module.open_cards(str(tmp_path))
+        assert [(col, c["id"]) for col, c in got] == [
+            ("Backlog", "aaa111"), ("In Progress", "bbb222"), ("Review", "ccc333")]
+        assert board_module.open_cards(str(tmp_path / "nowhere")) is None
+
+    def test_fresh_session_gets_the_full_list(self, tmp_path):
+        _write_board(tmp_path, backlog=[("aaa111", "one")], in_progress=[("bbb222", "two")])
+        out = engine._board_turn_context("k:1", str(tmp_path), fresh=True)
+        assert out.startswith("Open cards on this project's board")
+        assert out.endswith(board_summary(str(tmp_path)))
+        assert "- [aaa111] one" in out and "- [bbb222] two" in out
+
+    def test_session_not_told_yet_gets_the_full_list_even_when_not_fresh(self, tmp_path):
+        _write_board(tmp_path, backlog=[("aaa111", "one")])
+        out = engine._board_turn_context("k:1", str(tmp_path), fresh=False)
+        assert out.startswith("Open cards on this project's board")
+        assert "[aaa111] one" in out
+
+    def test_nothing_changed_returns_empty(self, tmp_path):
+        _write_board(tmp_path, backlog=[("aaa111", "one")])
+        engine._board_turn_context("k:1", str(tmp_path), fresh=True)
+        assert engine._board_turn_context("k:1", str(tmp_path), fresh=False) == ""
+
+    def test_new_card_is_a_plus_line_with_its_column(self, tmp_path):
+        _write_board(tmp_path, backlog=[("aaa111", "one")])
+        engine._board_turn_context("k:1", str(tmp_path), fresh=True)
+        _write_board(tmp_path, backlog=[("aaa111", "one"), ("bbb222", "two")])
+        out = engine._board_turn_context("k:1", str(tmp_path), fresh=False)
+        assert out.startswith("Board changes since your last turn here")
+        assert "+ [bbb222] two (Backlog)" in out
+        assert "aaa111" not in out
+        # and it is told once
+        assert engine._board_turn_context("k:1", str(tmp_path), fresh=False) == ""
+
+    def test_moved_card_names_the_new_column(self, tmp_path):
+        _write_board(tmp_path, backlog=[("aaa111", "one")])
+        engine._board_turn_context("k:1", str(tmp_path), fresh=True)
+        _write_board(tmp_path, review=[("aaa111", "one")])
+        out = engine._board_turn_context("k:1", str(tmp_path), fresh=False)
+        assert "[aaa111] moved to Review" in out
+        assert "+ [" not in out
+
+    def test_reworded_card_carries_the_new_text(self, tmp_path):
+        _write_board(tmp_path, backlog=[("aaa111", "one")])
+        engine._board_turn_context("k:1", str(tmp_path), fresh=True)
+        _write_board(tmp_path, backlog=[("aaa111", "one, but better")])
+        out = engine._board_turn_context("k:1", str(tmp_path), fresh=False)
+        assert "[aaa111] reworded: one, but better" in out
+
+    def test_closed_card_is_a_minus_line(self, tmp_path):
+        _write_board(tmp_path, backlog=[("aaa111", "one"), ("bbb222", "two")])
+        engine._board_turn_context("k:1", str(tmp_path), fresh=True)
+        _write_board(tmp_path, backlog=[("aaa111", "one")])
+        out = engine._board_turn_context("k:1", str(tmp_path), fresh=False)
+        assert "- [bbb222] closed" in out
+        assert "aaa111" not in out
+
+    def test_no_tasks_md_returns_empty_and_tracks_nothing(self, tmp_path):
+        assert engine._board_turn_context("k:1", str(tmp_path), fresh=True) == ""
+        assert "k:1" not in engine._board_told
+
+    def test_more_than_the_delta_cap_falls_back_to_the_full_list(self, tmp_path):
+        _write_board(tmp_path, backlog=[("aaa111", "one")])
+        engine._board_turn_context("k:1", str(tmp_path), fresh=True)
+        extra = [(f"n{i:05d}", f"new {i}") for i in range(engine._BOARD_DELTA_MAX + 1)]
+        _write_board(tmp_path, backlog=[("aaa111", "one")] + extra)
+        out = engine._board_turn_context("k:1", str(tmp_path), fresh=False)
+        assert out.startswith("Open cards on this project's board")
+        assert "Board changes since" not in out
+        # exactly at the cap it is still a delta
+        engine._board_told.clear()
+        _write_board(tmp_path, backlog=[("aaa111", "one")])
+        engine._board_turn_context("k:2", str(tmp_path), fresh=True)
+        _write_board(tmp_path, backlog=[("aaa111", "one")] + extra[:engine._BOARD_DELTA_MAX])
+        out = engine._board_turn_context("k:2", str(tmp_path), fresh=False)
+        assert out.startswith("Board changes since")
+        assert out.count("\n+ [") == engine._BOARD_DELTA_MAX
+
+    def test_track_false_is_always_full_and_leaves_the_record_alone(self, tmp_path):
+        _write_board(tmp_path, backlog=[("aaa111", "one")])
+        engine._board_turn_context("k:chat", str(tmp_path), fresh=True)
+        before = dict(engine._board_told)
+        for _ in range(2):
+            out = engine._board_turn_context("k:chat", str(tmp_path), fresh=False, track=False)
+            assert out.startswith("Open cards on this project's board")
+        assert engine._board_told == before
+        engine._board_told.clear()
+        engine._board_turn_context("k:card", str(tmp_path), fresh=False, track=False)
+        assert engine._board_told == {}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
