@@ -23,18 +23,31 @@ def _argv(opts: ClaudeAgentOptions) -> list[str]:
     return SubprocessCLITransport(prompt="x", options=opts)._build_command()
 
 
+_ABSENT = object()
+
+
+def _flag(argv: list[str], name: str):
+    """The value the argv gives `name`, or _ABSENT. The SDK wrote `--name value` as two tokens
+    up to 0.2.189 and writes `--name=value` as one since 0.2.190; both mean the same to the CLI."""
+    for i, tok in enumerate(argv):
+        if tok == name:
+            return argv[i + 1] if i + 1 < len(argv) else ""
+        if tok.startswith(name + "="):
+            return tok[len(name) + 1:]
+    return _ABSENT
+
+
 def _assert_zero_tools(argv: list[str]) -> None:
-    i = argv.index("--tools")
-    assert argv[i + 1] == "", argv[i : i + 2]
+    assert _flag(argv, "--tools") == "", argv
     assert "--strict-mcp-config" in argv
-    assert "--allowedTools" not in argv
+    assert _flag(argv, "--allowedTools") is _ABSENT
 
 
 def test_empty_allowed_tools_is_not_a_restriction():
     """Documents the footgun itself: if this starts failing, the SDK changed and the guard
     below may be revisited — but not before."""
     argv = _argv(ClaudeAgentOptions(allowed_tools=[]))
-    assert "--tools" not in argv and "--allowedTools" not in argv
+    assert _flag(argv, "--tools") is _ABSENT and _flag(argv, "--allowedTools") is _ABSENT
 
 
 def test_helper_no_tools_builds_zero_tool_argv():

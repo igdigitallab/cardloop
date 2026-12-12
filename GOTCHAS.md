@@ -90,7 +90,11 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
   compaction: the feed (`_history_line_msg` → a `compact` row), `history_index._is_prompt_line`
   and the rotation digest all skip/label it. The window it fires at is the CLI's
   (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, ~967K on a 1M model when unset); the meter's
-  `CONTEXT_WINDOW` follows it (`webapp._context_window_from_env`).
+  `CONTEXT_WINDOW` follows it (`webapp._context_window_from_env`). A compaction also resets what
+  the session was told with its turns (`engine.reset_turn_context`): the summary need not keep
+  the card list. ⚠️ A smaller window is a cost knob with a price in continuity: at `500k` one
+  instance compacted 52 times in 21 days, each time from ~467K to a 12–29K summary, in the
+  middle of long turns (median 63 tool calls); it was unset there on 2026-12-11.
 - **A project tab mounts its ProjectView the first time it is opened, not at page load (2026-10-20).** `App.tsx` keeps `mountedIds`; a saved tab never opened since the load renders nothing, an opened one stays mounted (streams, scroll, drafts). A cold load of the operator's 12-tab layout made ~280 requests, every tab fetching chat, sessions, board and health at once. Consequence: anything that must happen for EVERY open project — busy/reply-ready badges, run-end chimes and notifications — belongs to App's global `/api/activity-stream` and the `/api/projects` poll, never to a ProjectView or ChatTab effect, or it silently stops for tabs the operator has not opened yet (`tests/e2e/test_lazy_project_tabs.py` lights up a never-opened tab). A layout restored from the server with a different active tab than localStorage mounts both — harmless, do not "fix" it by delaying the first mount until `/api/ui-state` answers (the visible chat would wait on it).
 - **Every live client spawns its OWN copy of every user-scope stdio MCP server.** A server registered
   in `~/.claude.json` → `mcpServers` starts once per CLI subprocess, i.e. once per live chat (and per
@@ -383,3 +387,89 @@ To inspect the profile by hand: `secret get cloak-manager-token`, then
   one-off maintenance window, write the script with the Write tool, `install` it, and run it as a transient unit
   (`systemd-run --on-calendar=…`), which lives outside the cockpit cgroup. Also: `pkill -f <pattern>` inside a Bash
   call matches the call's own `bash -c` line and kills it (exit 144) — use the PID from `pgrep -af`.
+
+## spec-100: what the model is told, and where (2026-12-11)
+
+- **The system prompt is recorded once per session.** `SystemPromptPreset.snapshot` is on by default
+  (CLI ≥ 2.1.265): the CLI stores the prompt of a session's first request and re-sends it on every later
+  request, resume included, until the session is compacted. Whatever `run_engine` appends on a later
+  turn is ignored. Two consequences that were live bugs: the open-card list that used to sit in the
+  append under "the live state" was frozen at session start, and the ultracode complement never
+  followed its toggle. Rule: the append holds only what stays true for a session's life (`DEFAULT_NUDGE`,
+  the delegation paragraph, `BOARD_PROTOCOL`, the browser/images/files hints). Anything that changes
+  goes with the turn: queue a block in `engine._turn_context[session_key]` before `client.query()`, and
+  the `UserPromptSubmit` hook hands it over as `additionalContext`. Do not "fix" this with
+  `snapshot: False` — the frozen prompt is what keeps the cache prefix stable across the ~80 resumes a
+  day a busy instance does; a prompt that changes with the board would re-read the whole context cold.
+  A prompt rewrite reaches an existing session only after its next compaction or rotation.
+- **"Told" means delivered.** `_board_told` and `_ultracode_told` are updated by the hook when it
+  hands the blocks over (`_turn_commit`), not when `run_engine` queues them. A prompt the hook never
+  fires for must leave the context owed. A fake SDK client in a test has to run the
+  `UserPromptSubmit` hooks in its `query()` (as the CLI does) or the state it asserts on never moves.
+- **Hooks outlive the run that created them.** `ClaudeAgentOptions.hooks` are bound when a client
+  connects, and a live client serves many `run_engine` calls. A hook closure may capture the
+  `session_key` and nothing that belongs to one turn — per-turn values are read from module state
+  keyed by the session key at call time.
+- **One contract for every sub-agent, delivered by the CLI.** `engine.SUBAGENT_CONTRACT` goes out as
+  `--append-subagent-system-prompt` (`extra_args`), so the built-in `general-purpose` / `Explore` agents
+  and nested agents get it too (forks do not: they share the parent's context). Role files hold only
+  what is specific to the role. Do not paste the report rule back into a role file, and do not put a
+  line cap or a "every N tool calls" cadence in any of them: the cap made the lead act on five lines and
+  cut the reviewers' own `VERDICT` line; the cadence was choreography for something that has a reason
+  (a run can be cut off), and the reason is what the contract now states.
+- **A sub-agent's last message can be empty.** On the current models the closing words can go into a
+  progress note (a `thinking` block) and the final `text` is empty, so the parent receives nothing.
+  The `SubagentStop` hook (`engine._make_subagent_stop_hook`) sends such an agent back once;
+  `stop_hook_active` on the second stop is what prevents a loop. It judges structure only (empty, or a
+  short message ending on a colon or an ellipsis) — do not add wording heuristics to it.
+- **Text between tool calls is not always `text`.** On Opus 5.5, Sonnet 5.5 and Fable a note longer
+  than a sentence or two is a `thinking` block; the CLI asks for `thinking.display: "updates"`, under
+  which a thinking block WITH text is such a note. The engine yields it as a `text` event flagged
+  `note`. Every consumer that collects "the answer" (reconciler input, card sidecar, deferred result,
+  background-run preview, `_transcript_tail`'s last agent message) must skip `note`; every consumer
+  that renders must not. In the UI a note is a sealed fragment (`lib/progressNotes.ts`) — routing it
+  through `reconcileFinalText` lets the next text block overwrite it. Behind a non-Claude backend a
+  thinking block is the model's raw reasoning, not a note (`backend` gate; the history parser checks
+  the line's `message.model`).
+- **The CLI delivers most task notifications itself now.** `[auto-continue]` was written for a CLI
+  that dropped a notification arriving mid-turn. On 2.1.332, of 478 notifications in eight days of
+  cockpit sessions 186 opened a turn of their own (`type:user`, `origin.kind: "task-notification"`),
+  241 were handed over mid-turn (`queued_command` attachment), 51 left no delivery record. The wake
+  now asks the transcript first (`webapp._delivered_task_notifications`) and fires only for what it
+  does not show as delivered. If wakes ever look missing, check the journal for
+  `already reached the model (transcript)` before suspecting the monitors; if they look redundant
+  again, a CLI bump changed one of the two record shapes — re-count with the snippet in the test
+  module's docstring (`tests/test_wake_delivery.py`) against fresh transcripts.
+- **Ultracode no longer pins effort.** Since CLI 2.1.284 `{"ultracode": true}` is "standing
+  dynamic-workflow orchestration at any effort level". The engine passes `ULTRACODE_EFFORT` itself; with
+  no `--effort` the turn ran at the CLI's default for the model while the cockpit said xhigh.
+- **Stopping a background task does not need the model.** `ClaudeSDKClient.stop_task(task_id)` ends a
+  sub-agent in ~0.1 s and the stream reports `task_updated killed` + a `stopped` notification. The
+  Stop-agents button uses it when the session has a live client and falls back to the old synthetic
+  "call TaskStop" instruction per id the CLI refuses (a Workflow row is registered under the tool's
+  task id, which the CLI may not accept).
+- **How to see what the model actually gets.** Point a throwaway run at a local endpoint that records
+  the request and answers 400: wrap the bundled CLI in a script that exports
+  `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` and set `CLAUDE_CLI_PATH` to it for one
+  `engine.run_engine(..., ephemeral=True)` call (stub `engine.audit` and `append_usage_ledger`). The
+  body has the system blocks, the first user message (CLAUDE.md, memory, git status), the tools and
+  the request parameters; an interactive `claude` under `script(1)` with the same variable gives the
+  terminal's side. Never log the request headers (they carry the OAuth token). Delete the probe
+  sessions from `~/.claude/projects/<slug>/` afterwards.
+- **`showThinkingSummaries` turns reasoning into notes.** The engine treats a thinking block with text
+  as a progress note because under the CLI's default display that is what it is. An operator who
+  switches thinking summaries on (user or project settings) gets the summaries in the chat as notes
+  too — which is what the setting asks for, but it is why a chat can suddenly narrate its reasoning.
+  `PROGRESS_NOTES=0` hides both.
+- **A wake waits for the model to answer.** A delivery line in the transcript does not prove the model
+  acted on it (the process can die right after the hand-over), and a Monitor's progress events travel
+  the same way as its completion. So `_delivered_task_notifications` counts only a notification with a
+  terminal `<status>`, and a completion is "told" only once an assistant line follows the delivery;
+  until then it stays pending and is looked at again every debounce, and after
+  `WAKE_CONFIRM_MAX_SEC` (300) it is woken for. Measured on 918 notifications: delivery lands within
+  0.1 s of the monitor flip, so the slack for "this delivery belongs to this completion" is 15 s, not
+  minutes — a wider one lets a resumed agent's previous stop pass for its next.
+- **A hand-typed card has no id.** `board._parse_tasks` gives a card without an `ops:<id>` marker a new
+  random id on every read and nothing writes it back. Anything that compares two reads of the board
+  must key such a card by its text (`board.open_cards` flags it `stable_id: False`;
+  `engine._board_card_key`), or every turn reports it closed and added again.

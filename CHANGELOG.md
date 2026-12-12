@@ -7,6 +7,58 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Changed — the prompt layer, rebuilt for the current models (spec-100)
+- A request capture of a terminal session and a cockpit session on the same CLI showed the CLI's own
+  system prompt, tools and parameters to be identical; the difference was the text the cockpit adds.
+  That text is rewritten. `DEFAULT_NUDGE` no longer tells the model to "ask at the end of your reply and
+  finish the turn" — it says there is no dialog mid-turn and what the final message is for. The
+  Fable-only "You are an orchestrator. Delegate … via the Task tool" is gone; every model gets one
+  delegation paragraph that says when a hand-off pays and which model each roster role runs on.
+- The CLI records a session's system prompt on its first request, so the "live" board snapshot in it was
+  frozen for the life of a session and the ultracode complement never followed its toggle. Both now
+  travel with the turn (a `UserPromptSubmit` hook): the open cards in full on a session's first turn,
+  then only what changed. An existing chat picks the new prompt up at its next rotation or compaction.
+- Every sub-agent, the CLI's built-in types included, gets one report contract from the CLI
+  (`--append-subagent-system-prompt`) instead of "FINAL ANSWER = path + at most 5 lines" and "PROGRESS ON
+  DISK — every ~15 tool calls" at the end of each role file. Role `maxTurns` are runaway guards (60–150
+  for the reviewer, docs, architect, test and debugger roles), and the three working roles run at `high`
+  effort instead of the session's.
+- A sub-agent that stops on an empty message (its closing words went into a progress note) is sent back
+  once to write its report (`SUBAGENT_REPORT_GUARD`).
+
+### Added — the model's progress notes in the chat
+- On Opus 5.5, Sonnet 5.5 and Fable the notes a model writes between tool calls come back as thinking
+  blocks, and the cockpit dropped them: 233 notes against 246 text blocks in three days of one instance's
+  Opus transcripts. They now show as muted fragments between the tool chips, live and after a reload, in
+  background runs and in the sub-agent lane (`PROGRESS_NOTES=0` turns them off).
+
+### Fixed — the auto-continue wake repeated what the model had just been told
+- The CLI now delivers most background-task notifications itself (a turn of its own, or mid-turn). The
+  wake still fired for every completion: 322 extra turns in 21 days on one instance, a quarter of all
+  context-token volume, and a budget that ran dry 29 times. The cockpit now checks the session
+  transcript and wakes only for a completion that was not delivered and answered.
+
+### Fixed — things the operator could not see
+- A model fallback the CLI performs mid-session (an overloaded primary, a safety-classifier refusal
+  re-run on another model) shows in the chat with its reason and is written to the timeline; it used to
+  end in an "unhandled subtype" log line.
+- The usage ledger records how each turn ended (`terminal_reason`, `stop_reason`, `is_error`,
+  `api_error_status`); a turn that failed before any usage leaves a `turn_failed` timeline row.
+- An ultracode turn passes its effort (xhigh) to the CLI explicitly. Since CLI 2.1.284 the ultracode flag
+  no longer pins it, so such a turn ran at the CLI's default while the pill said xhigh.
+
+### Changed — Stop agents stops them
+- The button uses the SDK's `stop_task` on the session's live client (about 0.1 s, no model turn) and
+  falls back to the "call TaskStop" instruction only for an id the CLI refuses.
+
+### Changed — Agent SDK 0.2.193
+- `claude-agent-sdk` floor 0.2.189 → 0.2.193: the bundled CLI goes from 2.1.332 to 2.1.346. No model
+  moves (all four aliases probed on the new CLI). Upstream fixes that matter here: sub-agents no longer
+  end early without a result after they start a Monitor, a command with a `timeout` over 10 minutes is
+  no longer stopped early in SDK sessions, a changed `CLAUDE.md` no longer fails a long conversation with
+  "Prompt is too long", compaction writes its summary without a draft pass, and memory no longer grows
+  by a gigabyte when one turn edits a large file many times.
+
 ### Changed — Agent SDK 0.2.189
 - `claude-agent-sdk` floor 0.2.180 → 0.2.189: the bundled CLI goes from 2.1.321 to 2.1.332 (the current
   npm `latest`). No model moves: all four aliases (fable, sonnet, opus, haiku) resolve to the same ids on
