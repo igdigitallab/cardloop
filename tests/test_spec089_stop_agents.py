@@ -1,13 +1,16 @@
 """
 Tests for spec-089 §1: POST /api/projects/{id}/agents/stop ("⏹ Stop agents").
 
-There is no server-side kill for a sub-agent/Workflow task — only the model's own TaskStop
-tool reaches it. The endpoint optimistically flips every running agent/workflow monitor row
-to 'stopping', then either steers a synthetic TaskStop instruction into the in-flight turn
-or enqueues+drains it like the auto-continue wake-up. A 60s follow-up resolves any row the
-CLI never confirms, without waking the orchestrator (a stop is not a completion).
+The endpoint flips every running agent/workflow monitor row to 'stopping', then stops the
+tasks by the most direct route there is: the SDK's stop_task control request on the session's
+live client (no model turn involved), and — for ids that route cannot take, or when the client
+has no such method — the older synthetic TaskStop instruction, steered into the in-flight turn
+or enqueued+drained like the auto-continue wake-up. A 60s follow-up resolves any row the CLI
+never confirms, without waking the orchestrator (a stop is not a completion).
 
 Covers:
+- a live client with stop_task -> every id goes through it, via "sdk", nothing is queued or
+  steered; an id it refuses falls back to the instruction ("sdk+queue"), and only that id
 - no running rows -> {"ok": true, "stopped": [], "via": "none"} (second click is a no-op)
 - a running turn on the live client -> rows flip to 'stopping', the steer receives the ids
   and the _AGENT_STOP_PREFIX text
@@ -141,6 +144,61 @@ def _arm_live_turn(fake_ctx, session_key="1001:42"):
 
 
 # ─────────────────────────── POST /api/projects/{id}/agents/stop ──────────────
+
+
+class _SdkClient(_FakeClient):
+    """A live client that has the SDK's stop_task control request."""
+
+    def __init__(self, refuse=()):
+        super().__init__()
+        self.stopped: list = []
+        self._refuse = set(refuse)
+
+    async def stop_task(self, task_id):
+        if task_id in self._refuse:
+            raise RuntimeError(f"unknown task {task_id}")
+        self.stopped.append(task_id)
+
+
+@pytest.mark.asyncio
+async def test_live_client_stops_tasks_directly_without_a_model_turn(aiohttp_client, fake_ctx, stop_app, monkeypatch):
+    monkeypatch.setattr(_webapp, "_spawn_bg", lambda coro: coro.close())
+    client = _SdkClient()
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(client)          # idle live client
+    _webapp._monitors["1001:42"] = {"a1": _row("a1"), "w1": _row("w1", kind="workflow"),
+                                    "b1": _row("b1", kind="bash")}
+    http = await aiohttp_client(stop_app)
+    resp = await http.post("/api/projects/myproject/agents/stop", headers=_auth_headers(fake_ctx))
+    body = await resp.json()
+    assert body == {"ok": True, "stopped": ["a1", "w1"], "via": "sdk"}
+    assert client.stopped == ["a1", "w1"]
+    assert client.queries == [], "no instruction is sent when the SDK stopped everything"
+    assert _webapp._CHAT_QUEUE.get("1001:42", []) == []
+    assert _webapp._monitors["1001:42"]["a1"]["status"] == "stopping"
+    assert _webapp._monitors["1001:42"]["b1"]["status"] == "running", "a bash row is not an agent"
+
+
+@pytest.mark.asyncio
+async def test_an_id_the_cli_refuses_falls_back_to_the_instruction(aiohttp_client, fake_ctx, stop_app, monkeypatch):
+    monkeypatch.setattr(_webapp, "_spawn_bg", lambda coro: coro.close())
+    drained = []
+
+    async def _drain(ctx, sk):
+        drained.append(sk)
+
+    monkeypatch.setattr(_webapp, "_chat_queue_drain_one", _drain)
+    client = _SdkClient(refuse={"w1"})
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(client)
+    _webapp._monitors["1001:42"] = {"a1": _row("a1"), "w1": _row("w1", kind="workflow")}
+    http = await aiohttp_client(stop_app)
+    resp = await http.post("/api/projects/myproject/agents/stop", headers=_auth_headers(fake_ctx))
+    body = await resp.json()
+    assert body["stopped"] == ["a1", "w1"] and body["via"] == "sdk+queue"
+    assert client.stopped == ["a1"]
+    queued = _webapp._CHAT_QUEUE["1001:42"]
+    assert len(queued) == 1 and queued[0]["text"].startswith(_webapp._AGENT_STOP_PREFIX)
+    assert "w1" in queued[0]["text"] and "a1" not in queued[0]["text"]
+    assert drained == ["1001:42"]
 
 
 @pytest.mark.asyncio

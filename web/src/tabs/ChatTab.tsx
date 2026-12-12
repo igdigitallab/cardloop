@@ -5011,7 +5011,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             // isEmpty skip) — but keep them for the bgRun/timestamp aggregation below.
             const visible: { msg: ChatMessage; fidx: number }[] = []
             groupMsgs.forEach((f, i) => {
-              if (f.text || f.tools.length > 0 || f.error) visible.push({ msg: f, fidx: idx + i })
+              // f.metrics: a turn that ends on a progress note stamps its metrics on the empty
+              // bubble the note left open — that fragment has nothing else, but it has the footer.
+              if (f.text || f.tools.length > 0 || f.error || f.metrics) visible.push({ msg: f, fidx: idx + i })
             })
             if (visible.length === 0) return null
             const anyBgRun = groupMsgs.some(f => f.bgRun)

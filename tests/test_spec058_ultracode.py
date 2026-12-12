@@ -3,8 +3,10 @@ Tests for spec-058 v2: Ultracode mode (native Claude Code ultracode via --settin
 
 run_engine(ultracode=True) must:
   - pass settings=ULTRACODE_SETTINGS ({"ultracode": true}) so the CLI activates its NATIVE
-    ultracode machinery (Workflow contract + standing opt-in reminders + internal xhigh pin),
-  - pass NO --effort (opts.effort is None) — a CLI effort flag would override the native pin,
+    ultracode machinery (Workflow contract + standing opt-in reminders),
+  - pass effort=ULTRACODE_EFFORT whatever the per-turn effort arg says. Until CLI 2.1.284 the
+    flag pinned xhigh itself and the engine passed no effort; the flag is now "at any effort
+    level", so a turn with no --effort ran at the CLI's default while the cockpit said xhigh,
   - queue the ULTRACODE_PROMPT complement (plus the roster note) in engine._turn_context for
     the prompt of THIS turn. It is NOT in system_prompt["append"]: the system prompt is recorded
     on a session's first request, so a session that began without ultracode would never see it
@@ -47,8 +49,10 @@ def _fake_client_capturing(captured: dict):
             captured["opts"] = options
 
         async def query(self, prompt):
+            _key = captured.get("key", "c:t")
             captured.setdefault("queued", []).append(
-                list(engine._turn_context.get(captured.get("key", "c:t"), [])))
+                list(engine._turn_context.get(_key, [])
+                     or engine._turn_context.get(f"{_key}#ephemeral", [])))   # a card run's own slot
             # The CLI runs the UserPromptSubmit hooks before a prompt reaches the model; that
             # delivery is what marks the queued context as told.
             for matcher in (captured["opts"].hooks or {}).get("UserPromptSubmit", []):
@@ -142,15 +146,15 @@ def test_skeptic_agent_in_default_roster():
 
 @pytest.mark.asyncio
 async def test_ultracode_on_activates_native_switch(tmp_path):
-    """ultracode=True → settings=ULTRACODE_SETTINGS, NO effort flag; the complement rides with
-    the turn (ULTRACODE_PROMPT + the roster note), not in the system prompt."""
+    """ultracode=True → settings=ULTRACODE_SETTINGS, effort=ULTRACODE_EFFORT; the complement
+    rides with the turn (ULTRACODE_PROMPT + the roster note), not in the system prompt."""
     opts, queued = await _drain_with_queue(tmp_path, ultracode=True)
     assert opts is not None
     assert opts.settings == engine.ULTRACODE_SETTINGS, (
         f"native ultracode settings not passed: {opts.settings!r}"
     )
-    assert opts.effort is None, (
-        f"ultracode must pass NO --effort (native pin wins), got {opts.effort!r}"
+    assert opts.effort == engine.ULTRACODE_EFFORT == "xhigh", (
+        f"ultracode must run at the effort the cockpit shows, got {opts.effort!r}"
     )
     assert engine.ULTRACODE_PROMPT not in _append_text(opts), (
         "ULTRACODE_PROMPT must no longer be part of the system prompt"
@@ -166,12 +170,12 @@ async def test_ultracode_on_activates_native_switch(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ultracode_suppresses_explicit_effort(tmp_path):
-    """ultracode=True must suppress an explicit effort arg (e.g. 'low' → no --effort at all),
-    otherwise the CLI-side effort flag would override the native xhigh pin."""
+async def test_ultracode_overrides_an_explicit_effort(tmp_path):
+    """ultracode=True runs at ULTRACODE_EFFORT even when the turn asked for another level: the
+    think-mode ladder is greyed out while the toggle is on, and the pill shows this value."""
     opts = await _drain_run_engine(tmp_path, ultracode=True, effort="low")
     assert opts is not None
-    assert opts.effort is None, f"effort arg must be suppressed under ultracode, got {opts.effort!r}"
+    assert opts.effort == engine.ULTRACODE_EFFORT, f"got {opts.effort!r}"
     assert opts.settings == engine.ULTRACODE_SETTINGS
 
 
@@ -207,7 +211,7 @@ async def test_ultracode_activates_for_opus_too(tmp_path):
     the Workflow tool is served to claude-opus-4-8 and executes under the settings flag)."""
     opts, queued = await _drain_with_queue(tmp_path, model="opus", ultracode=True)
     assert opts.settings == engine.ULTRACODE_SETTINGS
-    assert opts.effort is None
+    assert opts.effort == engine.ULTRACODE_EFFORT
     assert any(engine.ULTRACODE_PROMPT in b for b in queued[0])
     assert engine.ULTRACODE_PROMPT not in _append_text(opts)
 

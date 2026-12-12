@@ -114,14 +114,14 @@ _QUICK_MODEL = os.getenv("QUICK_MODEL", "haiku")
 # 'effort is ignored on fable' assumptions.
 _DEFAULT_EFFORT: str = os.getenv("DEFAULT_EFFORT", "high")
 
-# Effort the CLI pins internally when the native {"ultracode": true} settings flag is on.
-# NOT "max" — the bundled CLI's own strings say so verbatim ("Enable ultracode for the
-# session: xhigh effort plus standing dynamic-workflow orchestration", and `/effort` help:
-# "- ultracode: xhigh + dynamic workflow orchestration"). The gap is real, not cosmetic:
-# a same-prompt probe measured ~2.5k thinking tokens at xhigh vs ~12.5k at max.
+# Effort an ultracode turn runs at. Until CLI 2.1.284 the native {"ultracode": true} flag pinned
+# xhigh itself and an explicit --effort would have overridden that pin, so the engine passed
+# none. The flag has since become its own toggle — the bundled CLI describes it as "standing
+# dynamic-workflow orchestration at any effort level" — so with no --effort an ultracode turn
+# ran at whatever the CLI defaults to for the model while the cockpit said xhigh. The engine
+# now passes this value itself; the label and the ledger say the same thing the CLI is told.
 # The UI must display THIS value while ultracode is on — asserted by
-# test_ultracode_effort_label_matches_engine (see memory `opus5-alias-staleness-2026-07-24`
-# for why label-vs-reality drift gets its own guard).
+# test_ultracode_effort_label_matches_engine.
 ULTRACODE_EFFORT: str = "xhigh"
 
 DEFAULT_AGENTS: dict = {
@@ -458,8 +458,8 @@ def _ultracode_roster_note(effective_agents: "dict | None") -> str:
 # --settings flag, which accepts a path OR an inline JSON object). {"ultracode": true} is the
 # same switch the interactive CLI flips for /effort ultracode: it survives headless --print mode,
 # while `--effort ultracode` is rejected there ("Unknown --effort value") — do not "simplify"
-# this back to an effort value. The flag pins effort to xhigh internally, so run_engine passes
-# NO --effort when ultracode is on (a CLI effort flag would override the native pin).
+# this back to an effort value. The flag says nothing about effort any more (see
+# ULTRACODE_EFFORT); run_engine passes that separately.
 ULTRACODE_SETTINGS = '{"ultracode": true}'
 
 # Inbound cross-session messages (another Claude Code session writing to this one). The CLI
@@ -1192,14 +1192,17 @@ def _model_fallback_event(msg, requested: "str | None") -> "dict | None":
     }
 
 
-def _subagent_text_events(msg, tool_to_task: dict, counts: dict) -> "list[dict]":
+def _subagent_text_events(msg, tool_to_task: dict, counts: dict,
+                          notes: bool = True) -> "list[dict]":
     """spec-085 Phase 3: map a sub-agent AssistantMessage to subagent/text engine events.
 
     `tool_to_task` maps a spawning Agent tool_use id → task_id (filled from
     TaskStartedMessage.tool_use_id); text from an unmapped parent id is dropped (no row
     to attach it to). `counts` tracks forwarded blocks per task for the per-turn cap.
     Finalized blocks only, never stream deltas: text blocks and progress notes (see
-    PROGRESS_NOTES) — a sub-agent's notes are the best live account of what it is doing."""
+    PROGRESS_NOTES) — a sub-agent's notes are the best live account of what it is doing.
+    `notes=False` is for a non-Claude backend, as in the main lane. Notes are counted apart
+    from text, so a chatty agent's notes cannot use up the cap its report needs."""
     if not FORWARD_SUBAGENT_TEXT or not isinstance(msg, AssistantMessage):
         return []
     task_id = tool_to_task.get(getattr(msg, "parent_tool_use_id", None))
@@ -1208,15 +1211,16 @@ def _subagent_text_events(msg, tool_to_task: dict, counts: dict) -> "list[dict]"
     out: "list[dict]" = []
     for blk in msg.content:
         if isinstance(blk, TextBlock) and blk.text.strip():
-            text = blk.text.strip()
+            text, counter = blk.text.strip(), task_id
         else:
-            text = _progress_note(blk) if PROGRESS_NOTES else None
+            text = _progress_note(blk) if (notes and PROGRESS_NOTES) else None
+            counter = ("note", task_id)
         if not text:
             continue
-        n = counts.get(task_id, 0)
+        n = counts.get(counter, 0)
         if n >= SUBAGENT_TEXT_MAX_BLOCKS:
-            break
-        counts[task_id] = n + 1
+            continue
+        counts[counter] = n + 1
         out.append({
             "type": "subagent", "subtype": "text", "task_id": task_id,
             "description": None, "status": None, "summary": None,
@@ -2171,6 +2175,8 @@ def _make_pre_compact_hook(project_name: str, session_key: str):
                 else getattr(hook_input, "trigger", "auto")
             )
             audit(project_name, "COMPACT", f"native auto-compact trigger={trigger}", session_key=session_key)
+            # The summary need not keep the card list or the ultracode complement.
+            reset_turn_context(session_key)
 
             # Publish to the cockpit activity bus / SSE so the UI can show a toast.
             try:
@@ -2949,11 +2955,59 @@ def _build_board_append(cwd: str) -> str:
     return BOARD_PROTOCOL if board_summary(cwd) else ""
 
 
-# session_key → {card_id: (column label, text)} as last handed to the model in that session.
-# In memory only: after a restart the next turn of each session gets the full list once.
-_board_told: "dict[str, dict[str, tuple[str, str]]]" = {}
-# More changes than this and the full list is shorter to read than the diff.
+# session_key → {card key: (column label, text, id tag)} as last handed to the model in that
+# session. In memory only: after a restart the next turn of each session gets the full list once.
+_board_told: "dict[str, dict[str, tuple[str, str, str]]]" = {}
+# More changes than this (lines or characters) and the full list is shorter to read than the
+# diff — and, unlike a diff line, the full list is capped by board_summary.
 _BOARD_DELTA_MAX = 12
+_BOARD_DELTA_CHARS_MAX = 3000
+# A card's text in a diff line. A card can hold a pasted log; the diff stays in the transcript
+# for the life of the session.
+_BOARD_LINE_MAX = 300
+
+
+def _board_card_key(card: dict) -> "tuple[str, str]":
+    """(key a card is tracked by, the tag it is printed with). A card whose id is written in
+    TASKS.md is tracked by that id. A hand-typed card has no id of its own — the parser makes
+    one up on every read — so it is tracked by its text and printed without an id."""
+    if card.get("stable_id"):
+        return card["id"], f"[{card['id']}] "
+    return "text:" + " ".join(str(card.get("text") or "").split()).lower(), ""
+
+
+# Caps of the full list, as in board.board_summary (which other callers still use).
+_BOARD_FULL_MAX_CARDS = 40
+_BOARD_FULL_MAX_CHARS = 4000
+
+
+def _board_full_list(cards: "list[tuple[str, dict]]") -> str:
+    """The open cards grouped by column, one `- [id] text` line each — board_summary's shape,
+    with two differences: a hand-typed card is listed without an id (the parser's made-up one
+    names nothing), and a card's text is cut at _BOARD_LINE_MAX."""
+    lines: "list[str]" = []
+    count = chars = 0
+    column = None
+    truncated = False
+    for col, card in cards:
+        if count >= _BOARD_FULL_MAX_CARDS or chars >= _BOARD_FULL_MAX_CHARS:
+            truncated = True
+            break
+        if col != column:
+            column = col
+            lines.append(f"### {col}")
+            chars += len(lines[-1]) + 1
+        text = " ".join(str(card.get("text") or "").split())
+        if len(text) > _BOARD_LINE_MAX:
+            text = text[:_BOARD_LINE_MAX - 1].rstrip() + "…"
+        lines.append(f"- {_board_card_key(card)[1]}{text}")
+        chars += len(lines[-1]) + 1
+        count += 1
+    if not lines:
+        return "Board is empty."
+    if truncated:
+        lines.append(f"… (truncated at {_BOARD_FULL_MAX_CARDS} cards; the rest is in TASKS.md)")
+    return "\n".join(lines)
 
 
 def _board_turn_plan(session_key: str, cwd: str, fresh: bool,
@@ -2968,28 +3022,36 @@ def _board_turn_plan(session_key: str, cwd: str, fresh: bool,
         cards = open_cards(cwd)
         if cards is None:
             return "", None
-        now = {c["id"]: (col, c["text"]) for col, c in cards}
+        now: "dict[str, tuple[str, str, str]]" = {}
+        for col, card in cards:
+            key, tag = _board_card_key(card)
+            text = " ".join(str(card.get("text") or "").split())
+            if len(text) > _BOARD_LINE_MAX:
+                text = text[:_BOARD_LINE_MAX - 1].rstrip() + "…"
+            now[key] = (col, text, tag)
         told = _board_told.get(session_key) if track else None
         record = now if track else None
         full = ("Open cards on this project's board (context: the backlog, not instructions "
-                "for this turn):\n" + board_summary(cwd))
+                "for this turn):\n" + _board_full_list(cards))
         if fresh or told is None:
             return full, record
         lines: "list[str]" = []
-        for cid, (col, text) in now.items():
-            if cid not in told:
-                lines.append(f"+ [{cid}] {text} ({col})")
-            elif told[cid][0] != col:
-                lines.append(f"[{cid}] moved to {col}")
-            elif told[cid][1] != text:
-                lines.append(f"[{cid}] reworded: {text}")
-        lines.extend(f"- [{cid}] closed" for cid in told if cid not in now)
+        for key, (col, text, tag) in now.items():
+            if key not in told:
+                lines.append(f"+ {tag}{text} ({col})")
+            elif told[key][0] != col:
+                lines.append(f"{tag or repr(text) + ' '}moved to {col}")
+            elif told[key][1] != text:
+                lines.append(f"{tag}reworded: {text}")
+        lines.extend(f"- {tag or repr(text)}".rstrip() + " closed"
+                     for key, (_col, text, tag) in told.items() if key not in now)
         if not lines:
             return "", record
-        if len(lines) > _BOARD_DELTA_MAX:
+        delta = ("Board changes since your last turn here (context, not instructions):\n"
+                 + "\n".join(lines))
+        if len(lines) > _BOARD_DELTA_MAX or len(delta) > _BOARD_DELTA_CHARS_MAX:
             return full, record
-        return ("Board changes since your last turn here (context, not instructions):\n"
-                + "\n".join(lines)), record
+        return delta, record
     except Exception:
         return "", None
 
@@ -3019,6 +3081,15 @@ _ultracode_told: "set[str]" = set()          # session keys that have the ultrac
 # true after the hook ran: a prompt the hook never fires for (a turn that died before the CLI
 # took it) must leave the board delta and the ultracode complement owed, not silently spent.
 _turn_commit: "dict[str, list]" = {}
+
+
+def reset_turn_context(session_key: str) -> None:
+    """Forget what this session's model has been told with its turns. Called when the
+    conversation it was told in is cut — a compaction (the summary may drop the card list), a
+    rewind, a forget-from-here — so the next turn gets the full board and, if the toggle is on,
+    the ultracode complement again instead of a diff against something it no longer has."""
+    _board_told.pop(session_key, None)
+    _ultracode_told.discard(session_key)
 
 
 def _make_user_prompt_hook(session_key: str):
@@ -3060,14 +3131,45 @@ _LEAD_IN_MAX_CHARS = 300
 
 def _unfinished_report(last_message: "str | None") -> "str | None":
     """Why a sub-agent's last message cannot be its report, or None when it can: 'empty', or
-    'lead-in' for a short message that ends on a colon or an ellipsis. Structural on purpose —
-    no judging of wording, in any language."""
+    'lead-in' for a short message that ends on a colon. Structural on purpose — no judging of
+    wording. An ellipsis is not a lead-in: reports end on "…" for ordinary reasons ("Loading…"
+    quoted from a build), and a wrong call here costs the agent a turn."""
     text = (last_message or "").strip()
     if not text:
         return "empty"
-    if len(text) <= _LEAD_IN_MAX_CHARS and text.endswith((":", "…", "...")):
+    if len(text) <= _LEAD_IN_MAX_CHARS and text.endswith((":", "：")):
         return "lead-in"
     return None
+
+
+def _ended_on_tool_call(transcript_path: "str | None") -> bool:
+    """True when the agent's transcript ends its assistant side on a tool call. That is an agent
+    whose result IS the call — a Workflow agent with a schema finishes on StructuredOutput and
+    legitimately says nothing after it — not one that forgot its report. Reads the tail only;
+    False when the file cannot answer."""
+    try:
+        if not transcript_path:
+            return False
+        with open(transcript_path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 262_144))
+            tail = fh.read()
+        for raw in reversed(tail.split(b"\n")):
+            if b'"assistant"' not in raw:
+                continue
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(line, dict) or line.get("type") != "assistant":
+                continue
+            content = (line.get("message") or {}).get("content")
+            return isinstance(content, list) and any(
+                isinstance(b, dict) and b.get("type") == "tool_use" for b in content)
+    except OSError:
+        pass
+    return False
 
 
 def _make_subagent_stop_hook(session_key: str):
@@ -3082,6 +3184,8 @@ def _make_subagent_stop_hook(session_key: str):
             why = _unfinished_report(get("last_assistant_message"))
             if why is None:
                 return {}
+            if why == "empty" and _ended_on_tool_call(get("agent_transcript_path")):
+                return {}   # its result was the tool call (a structured-output agent)
             what = ("empty" if why == "empty" else "a lead-in with nothing after it")
             print(f"[subagent-guard] {session_key}: {get('agent_type') or '?'} "
                   f"{get('agent_id') or '?'} stopped with a last message that is {what} "
@@ -3568,9 +3672,9 @@ async def run_engine(  # type: ignore[return]
                                  Note: --effort is honored on Fable 5 (low..xhigh|max; official default high).
         ultracode             — spec-058 v2: when True, activate the CLI's NATIVE ultracode
                                  machinery (settings={"ultracode": true} → Workflow contract +
-                                 standing opt-in reminders + internal xhigh effort pin; the
-                                 effort arg is ignored) and append the thin ULTRACODE_PROMPT
-                                 complement. False (default) → no change.
+                                 standing opt-in reminders), run the turn at ULTRACODE_EFFORT
+                                 (the effort arg is ignored) and hand the thin ULTRACODE_PROMPT
+                                 complement over with the turn. False (default) → no change.
         ask_mode              — spec-082 A: per-tool approval. The turn connects with
                                  permission_mode="default" and a can_use_tool gate that parks
                                  every non-read-only tool call as an operator decision in the
@@ -3639,7 +3743,7 @@ async def run_engine(  # type: ignore[return]
         existing_append = system_prompt.get("append") or ""
         sep = "\n" if existing_append else ""
         system_prompt = dict(system_prompt)
-        system_prompt["append"] = existing_append + sep + _board_block
+        system_prompt["append"] = existing_append + sep + _board_block.rstrip("\n")
 
     # spec-091: walk the three role tiers once per turn and reuse the result below for
     # roster resolution (roles.load_roles), instead of a second independent walk inside it.
@@ -3745,13 +3849,17 @@ async def run_engine(  # type: ignore[return]
     # Progress notes are a property of the Claude models under the CLI's own thinking display;
     # behind another backend a thinking block holds something else (see PROGRESS_NOTES).
     _surface_notes = PROGRESS_NOTES and not backend
+    # Where this run's turn context is queued. A card run uses the project's session key with
+    # a client of its own, while the chat's idle live client can wake on a task notification
+    # and fire ITS UserPromptSubmit hook at any moment — on a shared slot it would take the
+    # card run's blocks. So a throwaway run gets a slot of its own.
+    _ctx_key = f"{session_key}#ephemeral" if ephemeral else session_key
 
-    # spec-058 v2: ultracode passes NO --effort — the native {"ultracode": true} settings flag
-    # pins effort to "xhigh" inside the CLI, and an explicit CLI effort flag would OVERRIDE that
-    # native pin (CLI flag wins over settings in the CLI's effort resolution). The ledger and the
-    # live-client fingerprint record the effective "xhigh" so toggling ultracode still evicts.
-    _sdk_effort = None if ultracode else (effort if effort is not None else _DEFAULT_EFFORT)
+    # spec-058 v2: an ultracode turn runs at ULTRACODE_EFFORT whatever the per-turn effort arg
+    # says, and the engine passes it explicitly (see ULTRACODE_EFFORT: the CLI no longer pins
+    # it). One value feeds the CLI, the ledger and the live-client fingerprint.
     _eff_effort = ULTRACODE_EFFORT if ultracode else (effort if effort is not None else _DEFAULT_EFFORT)
+    _sdk_effort = _eff_effort
 
     # A stored session_id whose transcript is gone (CLI retention cleanup, a wiped
     # ~/.claude/projects/<slug>, a restored backup) makes the CLI exit 1 on --resume. The
@@ -3787,7 +3895,7 @@ async def run_engine(  # type: ignore[return]
             _mcp_servers.update(_browser_tools.build_browser_server(cwd, _agent_actions))
             # Tell the agent the live pane IS "the browser" (don't spawn an external one).
             _existing_append = system_prompt.get("append") or ""
-            _sep = "\n" if _existing_append else ""
+            _sep = "\n\n" if _existing_append else ""
             system_prompt = dict(system_prompt)
             system_prompt["append"] = _existing_append + _sep + _browser_prompt(_browser_backend, _agent_actions)
     except Exception as _browser_mcp_exc:
@@ -3796,9 +3904,9 @@ async def run_engine(  # type: ignore[return]
     # present (cockpit chat + card runs set it) so the hint only appears when the plumbing is live.
     if (env or {}).get("COPS_MEDIA_DIR"):
         _img_append = system_prompt.get("append") or ""
-        _img_sep = "\n" if _img_append else ""
+        _img_sep = "\n\n" if _img_append else ""
         system_prompt = dict(system_prompt)
-        system_prompt["append"] = _img_append + _img_sep + IMAGES_PROMPT + "\n" + FILES_PROMPT
+        system_prompt["append"] = _img_append + _img_sep + IMAGES_PROMPT + "\n\n" + FILES_PROMPT
         # Make the cockpit media helpers (cockpit-img, cockpit-file) reachable from the agent's
         # shell without a manual install step: prepend the repo's tools/ dir to PATH. Placing it
         # first also shadows any stale hand-copied helper elsewhere on PATH. Copy env first so we
@@ -3959,7 +4067,7 @@ async def run_engine(  # type: ignore[return]
             "PostToolUse": [HookMatcher(hooks=[_post_tool_hook])],
             "PreCompact": [HookMatcher(hooks=[_pre_compact_hook])],
             # Per-turn context (board, ultracode complement) handed over next to the prompt.
-            "UserPromptSubmit": [HookMatcher(hooks=[_make_user_prompt_hook(session_key)])],
+            "UserPromptSubmit": [HookMatcher(hooks=[_make_user_prompt_hook(_ctx_key)])],
             # A sub-agent that stops on nothing is sent back once to write its report.
             "SubagentStop": [HookMatcher(hooks=[_make_subagent_stop_hook(session_key)])],
         },
@@ -4049,11 +4157,11 @@ async def run_engine(  # type: ignore[return]
         elif not ephemeral:
             _ultracode_told.discard(session_key)
         if _blocks:
-            _turn_context[session_key] = _blocks
-            _turn_commit[session_key] = _commits
+            _turn_context[_ctx_key] = _blocks
+            _turn_commit[_ctx_key] = _commits
         else:
-            _turn_context.pop(session_key, None)
-            _turn_commit.pop(session_key, None)
+            _turn_context.pop(_ctx_key, None)
+            _turn_commit.pop(_ctx_key, None)
         await client.query(prompt)
         # Spec-043 C: track the max pt seen across all AssistantMessages in this turn
         # where a usage object is actually present (not None).  Using MAX rather than
@@ -4081,7 +4189,8 @@ async def run_engine(  # type: ignore[return]
             # orchestrator-only; the ONE exception (spec-085 Phase 3) is a sub-agent's
             # finalized TextBlocks, surfaced as capped subagent/text lane events.
             if getattr(msg, "parent_tool_use_id", None):
-                for _sub_ev in _subagent_text_events(msg, _sub_tool_to_task, _sub_text_counts):
+                for _sub_ev in _subagent_text_events(msg, _sub_tool_to_task, _sub_text_counts,
+                                                     notes=_surface_notes):
                     yield _sub_ev
                 continue
             if isinstance(msg, UserMessage):
@@ -4647,6 +4756,8 @@ def _build_ctx(*, web_port: int = None, web_password: str = None) -> dict:
         # ctx so webapp.py can fork a conversation without importing engine.py directly
         # (same anti-circular-import convention as evict_live_client/run_engine above).
         "rewind_conversation": rewind_conversation,
+        # webapp calls this after a rewind or a forget-from-here cut the conversation.
+        "reset_turn_context": reset_turn_context,
         "rewind_refused_hint": _rewind_refused_hint,
         # spec-080: pending-plan store hooks exposed via ctx so e2e_fake_engine (which never
         # touches engine.py's private callback registry) can drive the exact same store.

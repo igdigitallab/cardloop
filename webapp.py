@@ -8585,14 +8585,22 @@ async def _agents_stop_followup(session_key: str, ids: list) -> None:
 async def api_project_agents_stop(req: web.Request) -> web.Response:
     """POST /api/projects/{id}/agents/stop — spec-089 §1: stop every running Workflow/sub-agent.
 
-    There is no server-side kill for a sub-agent task — only the model's own TaskStop tool
-    reaches it — so this optimistically flips every running agent/workflow row to 'stopping'
-    (instant operator feedback) and then hands the model a synthetic instruction to call
-    TaskStop for each id: steered into the live turn if one is running, otherwise queued and
-    drained like the auto-continue wake-up (_completion_wake_fire). A 60s follow-up
-    (_agents_stop_followup) resolves any row the CLI never confirms, without waking the
-    orchestrator (see the module-level _AGENT_STOP_PREFIX / _monitor_update docs — a stop is
-    not a completion). Returns {"ok": true, "stopped": [...], "via": "steer"|"queue"|"none"}."""
+    Every running agent/workflow row flips to 'stopping' at once (instant operator feedback).
+    Then the stop itself, by the most direct route available:
+
+    1. `client.stop_task(id)` on the session's live client — the SDK's own control request.
+       The CLI ends the task and reports it (task_updated killed + a stopped notification,
+       measured at ~0.1 s on CLI 2.1.332), which the engine turns into the row's final flip.
+       No model turn is spent and nothing depends on the model obeying.
+    2. For any id that route cannot take (no live client, an id the CLI does not know — a
+       Workflow row is registered under the tool's task id, which may differ): the older path,
+       a synthetic instruction asking the model to call TaskStop — steered into the live turn
+       if one is running, otherwise queued and drained like the auto-continue wake-up.
+
+    A 60s follow-up (_agents_stop_followup) resolves any row the CLI never confirms, without
+    waking the orchestrator (a stop is not a completion — see _AGENT_STOP_PREFIX /
+    _monitor_update). Returns {"ok": true, "stopped": [...],
+    "via": "sdk"|"steer"|"steer-bg"|"queue"|"none"} ("sdk+…" when both routes were needed)."""
     ctx = req.app["ctx"]
     pid = req.match_info["id"]
     project = _find_project_by_id(ctx, pid)
@@ -8613,9 +8621,30 @@ async def api_project_agents_stop(req: web.Request) -> web.Response:
                                       "tail": "⏹ stop requested"}, only_existing=True)
     print(f"[agents-stop] {session_key}: flipped {len(ids)} row(s) to stopping: {', '.join(ids)}")
 
+    # Route 1: ask the CLI directly. Whatever it refuses falls through to the instruction.
+    pending = list(ids)
+    _stop_entry = (ctx.get("live_clients") or {}).get(session_key)
+    _stop_cli = getattr(_stop_entry, "client", None)
+    if _stop_cli is not None and hasattr(_stop_cli, "stop_task"):
+        pending = []
+        for mid in ids:
+            try:
+                await _stop_cli.stop_task(mid)
+            except Exception as exc:
+                print(f"[agents-stop] {session_key}: stop_task({mid}) refused ({exc!r}) "
+                      f"— falling back to the TaskStop instruction")
+                pending.append(mid)
+        _direct = len(ids) - len(pending)
+        if _direct:
+            print(f"[agents-stop] {session_key}: stopped {_direct} task(s) through the SDK")
+        if not pending:
+            _spawn_bg(_agents_stop_followup(session_key, ids))
+            return web.json_response({"ok": True, "stopped": ids, "via": "sdk"})
+    _via_prefix = "sdk+" if len(pending) < len(ids) else ""
+
     # Bounded to 40 ids in the instruction text only — every targeted row still gets flipped
     # and returned above/below regardless of list length.
-    bounded_ids = ids[:40]
+    bounded_ids = pending[:40]
     text = (f"{_AGENT_STOP_PREFIX} The operator pressed Stop agents. Call TaskStop for each "
             f"of these task ids, then stop and answer in one line: {', '.join(bounded_ids)}")
 
@@ -8652,7 +8681,7 @@ async def api_project_agents_stop(req: web.Request) -> web.Response:
         print(f"[agents-stop] {session_key}: enqueued via the idle queue path")
 
     _spawn_bg(_agents_stop_followup(session_key, ids))
-    return web.json_response({"ok": True, "stopped": ids, "via": via})
+    return web.json_response({"ok": True, "stopped": ids, "via": _via_prefix + via})
 
 
 # spec-089 §7: bounded path cache for resolved agent transcripts, keyed by (session_key, mid).
@@ -13666,6 +13695,7 @@ async def api_chat_forget(req: web.Request) -> web.Response:
         whole = plan.mode != "cut"
         chat_ids = [b["chat_id"] for b in plan.bound if b.get("chat_id")]
         for k in sorted(keys | {plan.session_key}):
+            _reset_turn_context(ctx, k)  # the cut may have removed the turn that carried the board
             if whole:
                 ev = {"kind": "session_deleted", "provider": plan.provider, "session_id": plan.session_id,
                       "project_id": project["id"], "chat_ids": chat_ids}
@@ -14034,6 +14064,19 @@ def _compact_summary_msg(o: dict) -> "dict | None":
             "tools": [], "uuid": o.get("uuid"), "ts": _iso_to_ms(o.get("timestamp"))}
 
 
+# Claude generations whose thinking blocks carried summarized REASONING, not progress notes.
+_REASONING_ERA_MODEL_RE = re.compile(r"^claude-(?:3|(?:opus|sonnet|haiku)-[34](?:-|$))")
+
+
+def _model_writes_notes(model) -> bool:
+    """Whether a transcript line's thinking text is a progress note. Not behind a local backend
+    (the block is the model's raw reasoning), and not for the Claude 3/4 generations, whose
+    transcripts hold reasoning summaries there. Newer Claude models default to yes, so a new
+    generation does not silently lose its notes in history."""
+    name = str(model or "")
+    return name.startswith("claude-") and not _REASONING_ERA_MODEL_RE.match(name)
+
+
 def _history_line_msg_unsafe(o: dict) -> "dict | None":
     t = o.get("type")
     m = o.get("message")
@@ -14100,9 +14143,9 @@ def _history_line_msg_unsafe(o: dict) -> "dict | None":
             return None
         text_parts, tools, notes = [], [], 0
         # A thinking block with text is a progress note (see engine.PROGRESS_NOTES) — the same
-        # rule the live feed uses, so a reload shows what the operator watched. Only for a
-        # Claude model: behind a local backend the block holds the model's raw reasoning.
-        _notes_on = _PROGRESS_NOTES and str(m.get("model") or "").startswith("claude-")
+        # rule the live feed uses, so a reload shows what the operator watched. Only for the
+        # models that write notes there (_model_writes_notes).
+        _notes_on = _PROGRESS_NOTES and _model_writes_notes(m.get("model"))
         for b in c:
             if not isinstance(b, dict):
                 return None
@@ -16044,25 +16087,42 @@ def _schedule_completion_wake(session_key: str, rec: dict) -> None:
 # about a quarter of all context-token volume — and the per-episode budget below ran dry on
 # them (29 times in three bursts), which is the moment a real completion goes unanswered.
 #
-# The transcript says which case a completion is. A wake is sent only for the ones it does not
-# show as delivered. Every doubt resolves toward waking: no transcript, an unreadable one, a
-# status the cockpit derived itself (a crash-recovery or staleness flip — nothing was "delivered"
-# there by definition), a delivery line older than the completion it would have to answer.
+# The transcript says which case a completion is, and a wake is sent only for the ones it does
+# not show as delivered AND answered. Three things a line in the transcript does not prove:
+#   - that it is the COMPLETION. A Monitor's progress events travel the same way under the same
+#     task id, with no <status>; only a notification with a terminal status counts.
+#   - that it is THIS completion. A resumed agent stops again under the same id; a delivery
+#     counts only if it is not older than the flip it would answer (a few seconds of slack: the
+#     CLI writes a native wake's line as it emits the notification the flip is made from).
+#   - that the model did anything with it. If the process died right after the hand-over, the
+#     line is there and nobody acted. A delivery counts once an assistant line follows it;
+#     until then the completion stays pending and is looked at again, and after
+#     _WAKE_CONFIRM_MAX_SEC without a reply it is treated as undelivered.
+# Every other doubt resolves toward waking: no transcript, an unreadable one, a status the
+# cockpit derived itself (a crash-recovery or staleness flip — no notification stands behind it).
 _WAKE_DELIVERY_TAIL_BYTES = int(os.getenv("WAKE_DELIVERY_TAIL_BYTES", str(24 * 1024 * 1024)))
-# A delivery line may be stamped a little before the monitor flip it belongs to (the CLI writes
-# the native wake's user line as it emits the notification the flip is made from). Anything
-# older than this before the flip belongs to an earlier stop of the same task.
-_WAKE_DELIVERY_SLACK_SEC = 120.0
+_WAKE_DELIVERY_SLACK_SEC = 15.0
+_WAKE_CONFIRM_MAX_SEC = float(os.getenv("WAKE_CONFIRM_MAX_SEC", "300"))
+_TASK_NOTIFICATION_BLOCK_RE = re.compile(r"<task-notification>(.*?)</task-notification>", re.S)
 _TASK_ID_RE = re.compile(r"<task-id>([^<\s]+)</task-id>")
 _TOOL_USE_ID_RE = re.compile(r"<tool-use-id>([^<\s]+)</tool-use-id>")
+_TASK_STATUS_RE = re.compile(r"<status>\s*([a-z_]+)\s*</status>")
+_TERMINAL_NOTIFICATION_STATUSES = frozenset({
+    "completed", "failed", "stopped", "killed", "cancelled", "canceled",
+    "error", "timeout", "timed_out"})
+# An assistant line larger than this is not decoded just to read its timestamp.
+_WAKE_ASSISTANT_LINE_MAX = 4 * 1024 * 1024
 
 
-def _delivered_task_notifications(jsonl_path: "Path") -> "dict[str, float]":
-    """{task id or tool-use id → epoch seconds of its latest delivery} for the task
-    notifications the transcript tail shows as handed to the model: as a turn of their own or
-    as a mid-turn attachment. A notification that was only enqueued (a queue-operation row) is
-    not a delivery. Blocking IO — call from an executor. Never raises; {} when unreadable."""
-    out: "dict[str, float]" = {}
+def _delivered_task_notifications(jsonl_path: "Path") -> "tuple[dict[str, float], float]":
+    """({task id or tool-use id → epoch seconds of its latest delivered COMPLETION}, epoch
+    seconds of the last assistant line) from the transcript tail. A completion is delivered
+    when a notification with a terminal <status> reached the model as a turn of its own or as a
+    mid-turn attachment; one that was only enqueued (a queue-operation row) is not, and neither
+    is a Monitor's status-less progress event. Blocking IO — call from an executor. Never
+    raises; ({}, 0.0) when unreadable."""
+    delivered: "dict[str, float]" = {}
+    last_assistant = 0.0
     try:
         with open(jsonl_path, "rb") as fh:
             fh.seek(0, 2)
@@ -16071,16 +16131,17 @@ def _delivered_task_notifications(jsonl_path: "Path") -> "dict[str, float]":
             fh.seek(start)
             raw = fh.read()
     except OSError:
-        return out
+        return delivered, last_assistant
     lines = raw.split(b"\n")
     if start > 0 and lines:
         lines = lines[1:]  # the first piece may begin mid-line
     for line in lines:
-        # Cheap screen first: transcripts also hold whole API requests (megabytes per line) that
-        # quote earlier notifications; only the two delivery shapes are worth decoding.
-        if b"<task-id>" not in line:
-            continue
-        if b'"queued_command"' not in line and b'"task-notification"' not in line:
+        # Cheap screens first: transcripts also hold whole API requests (megabytes per line)
+        # that quote earlier notifications; only three shapes are worth decoding.
+        is_assistant = b'"type":"assistant"' in line and len(line) <= _WAKE_ASSISTANT_LINE_MAX
+        is_delivery = b"<task-id>" in line and (
+            b'"queued_command"' in line or b'"task-notification"' in line)
+        if not (is_assistant or is_delivery):
             continue
         try:
             o = json.loads(line)
@@ -16089,6 +16150,14 @@ def _delivered_task_notifications(jsonl_path: "Path") -> "dict[str, float]":
         if not isinstance(o, dict):
             continue
         kind = o.get("type")
+        ts_ms = _iso_to_ms(o.get("timestamp"))
+        if ts_ms is None:
+            continue
+        at = ts_ms / 1000.0
+        if kind == "assistant":
+            if not o.get("isSidechain") and at > last_assistant:
+                last_assistant = at
+            continue
         if kind == "attachment":
             att = o.get("attachment") or {}
             if att.get("type") != "queued_command":
@@ -16100,51 +16169,74 @@ def _delivered_task_notifications(jsonl_path: "Path") -> "dict[str, float]":
             xml = (o.get("message") or {}).get("content")
         else:
             continue
-        if not isinstance(xml, str) or "<task-notification>" not in xml:
+        if not isinstance(xml, str):
             continue
-        ts_ms = _iso_to_ms(o.get("timestamp"))
-        if ts_ms is None:
-            continue
-        for ident in _TASK_ID_RE.findall(xml) + _TOOL_USE_ID_RE.findall(xml):
-            if ts_ms / 1000.0 > out.get(ident, 0.0):
-                out[ident] = ts_ms / 1000.0
-    return out
+        for block in _TASK_NOTIFICATION_BLOCK_RE.findall(xml):
+            status = _TASK_STATUS_RE.search(block)
+            if status is None or status.group(1) not in _TERMINAL_NOTIFICATION_STATUSES:
+                continue  # a progress event, not a completion
+            for ident in _TASK_ID_RE.findall(block) + _TOOL_USE_ID_RE.findall(block):
+                if at > delivered.get(ident, 0.0):
+                    delivered[ident] = at
+    return delivered, last_assistant
 
 
-def _wake_rec_delivered(rec: dict, delivered: "dict[str, float]") -> bool:
-    """True when the transcript shows this completion reached the model. Never for a status the
-    cockpit derived on its own (crash recovery, staleness): no notification stands behind it."""
+def _wake_rec_delivery(rec: dict, delivered: "dict[str, float]",
+                       last_assistant: float) -> "tuple[str, float]":
+    """How the transcript accounts for one completion: ("no", 0) — nothing shows it reached the
+    model; ("unconfirmed", t) — handed over at t, no assistant line since; ("yes", t) — handed
+    over and answered. Always "no" for a status the cockpit derived on its own (crash recovery,
+    staleness): no notification stands behind it."""
     if rec.get("crash_recovery") or rec.get("stale"):
-        return False
+        return "no", 0.0
     flipped = rec.get("ts")
     if not isinstance(flipped, (int, float)):
-        return False
-    for ident in (rec.get("id"), rec.get("tool_use_id")):
-        at = delivered.get(ident) if ident else None
-        if at is not None and at >= flipped - _WAKE_DELIVERY_SLACK_SEC:
-            return True
-    return False
+        return "no", 0.0
+    at = max((delivered.get(ident, 0.0) for ident in (rec.get("id"), rec.get("tool_use_id"))
+              if ident), default=0.0)
+    if at <= 0.0 or at < flipped - _WAKE_DELIVERY_SLACK_SEC:
+        return "no", 0.0
+    return ("yes" if last_assistant > at else "unconfirmed"), at
 
 
-async def _undelivered_wake_recs(ctx: dict, session_key: str, project_id: "str | None",
-                                 project_cwd: "str | None", recs: "list[dict]") -> "list[dict]":
-    """The completions a wake still has to announce. Returns `recs` unchanged whenever the
-    transcript cannot answer (unknown project or session, unreadable file)."""
+def _wake_rec_delivered(rec: dict, delivered: "dict[str, float]",
+                        last_assistant: float = float("inf")) -> bool:
+    """True when this completion reached the model and (given `last_assistant`) was answered."""
+    return _wake_rec_delivery(rec, delivered, last_assistant)[0] == "yes"
+
+
+async def _split_wake_recs(ctx: dict, session_key: str, project_id: "str | None",
+                           project_cwd: "str | None",
+                           recs: "list[dict]") -> "tuple[list[dict], list[dict], int]":
+    """(completions to wake for now, completions handed over but not answered yet, how many
+    were delivered and answered). The first list is `recs` unchanged whenever the transcript
+    cannot answer (unknown project or session, unreadable file). An unanswered hand-over older
+    than _WAKE_CONFIRM_MAX_SEC goes to the first list: nobody is going to act on it."""
     try:
         if not recs or not project_id or not project_cwd:
-            return recs
+            return recs, [], 0
         session_id = _active_chat_session_id(ctx, project_id) or ctx.get("sessions", {}).get(session_key)
         if not session_id:
-            return recs
+            return recs, [], 0
         jsonl = _sdk_sessions_dir(project_cwd) / f"{session_id}.jsonl"
         if not jsonl.exists():
-            return recs
-        delivered = await asyncio.get_running_loop().run_in_executor(
+            return recs, [], 0
+        delivered, last_assistant = await asyncio.get_running_loop().run_in_executor(
             None, _delivered_task_notifications, jsonl)
-        return [r for r in recs if not _wake_rec_delivered(r, delivered)]
+        wake, waiting, done = [], [], 0
+        now = time.time()
+        for r in recs:
+            state, at = _wake_rec_delivery(r, delivered, last_assistant)
+            if state == "yes":
+                done += 1
+            elif state == "unconfirmed" and now - at < _WAKE_CONFIRM_MAX_SEC:
+                waiting.append(r)
+            else:
+                wake.append(r)
+        return wake, waiting, done
     except Exception as exc:
         print(f"[auto-continue] {session_key}: delivery check failed ({exc!r}) — waking as before")
-        return recs
+        return recs, [], 0
 
 
 def _completion_wake_records_block(recs: "list[dict]", cwd: "str | None",
@@ -16246,11 +16338,21 @@ async def _completion_wake_fire(ctx: dict, session_key: str) -> None:
         # Only what the model has not been told (see _delivered_task_notifications). Checked
         # before the budget: a completion that needs no wake must not spend one.
         _all = len(recs)
-        recs = await _undelivered_wake_recs(ctx, session_key, project_id, project_cwd, recs)
-        if len(recs) < _all:
-            print(f"[auto-continue] {session_key}: {_all - len(recs)} of {_all} completion(s) "
-                  f"already reached the model (transcript) — "
-                  + ("no wake" if not recs else f"waking for the other {len(recs)}"))
+        recs, _waiting, _done = await _split_wake_recs(ctx, session_key, project_id, project_cwd, recs)
+        if _waiting:
+            # Handed to the model, no reply to it yet (a native wake still thinking — or a turn
+            # that died right after the hand-over). Keep them pending and look again.
+            _pend = _completion_wake_pending.get(session_key)
+            if _pend is None:
+                _completion_wake_pending[session_key] = list(_waiting)
+                _spawn_bg(_completion_wake_fire(ctx, session_key))
+            else:
+                _pend.extend(_waiting)  # a newer completion already opened a window
+            _crash_state_mark_dirty()
+        if _done or _waiting:
+            print(f"[auto-continue] {session_key}: of {_all} completion(s) — {_done} already "
+                  f"reached the model (transcript), {len(_waiting)} handed over and not answered "
+                  f"yet (checking again), {len(recs)} to wake for")
         if not recs:
             return
         labels = ", ".join(
@@ -16784,11 +16886,15 @@ async def api_project_chat(req: web.Request) -> web.Response:
             try:
                 if (_get_global_setting("context_pack_enabled", True)
                         and _project_context_pack_enabled(project)):
-                    _pack = _context_pack.assemble(
-                        cwd, session_key, prompt,
-                        data_dir=str(ctx["DATA"]),
-                        project_id=project.get("id"),
-                    )
+                    # Off the event loop: assemble() shells out to git (2 s timeout), queries
+                    # the search index and reads memory files — all blocking, on every fresh
+                    # session, while every other chat's stream waits on this loop.
+                    _pack = await asyncio.get_running_loop().run_in_executor(
+                        None, lambda: _context_pack.assemble(
+                            cwd, session_key, prompt,
+                            data_dir=str(ctx["DATA"]),
+                            project_id=project.get("id"),
+                        ))
                     if _pack:
                         effective_prompt = _pack + "\n\n" + effective_prompt
                         _timeline_append(session_key, {"type": "context_pack", "chars": len(_pack)})
@@ -17283,6 +17389,16 @@ def _rewind_resolve_prev_uuid(cwd: str, session_id: str, message_uuid: str) -> "
     return prev_uuid, None
 
 
+def _reset_turn_context(ctx: dict, session_key: str) -> None:
+    """engine.reset_turn_context through ctx (webapp does not import engine). Never raises."""
+    try:
+        fn = ctx.get("reset_turn_context")
+        if fn is not None and session_key:
+            fn(session_key)
+    except Exception:
+        pass
+
+
 async def api_project_rewind_conversation(req: web.Request) -> web.Response:
     """POST /api/projects/{id}/rewind-conversation — body {"message_uuid": "..."}.
 
@@ -17385,6 +17501,10 @@ async def api_project_rewind_conversation(req: web.Request) -> web.Response:
             print(f"[rewind-conversation] {session_key}: failed: {exc!r}")
             return web.json_response(
                 {"error": f"rewind failed: {exc}", "drained_queue": drained_texts}, status=502)
+
+        # The model's context was cut: what it had been told with its turns (the board, the
+        # ultracode complement) may be gone, so the next turn says it in full again.
+        _reset_turn_context(ctx, session_key)
 
         # Write the forked session id back — same shape as api_project_chat's per-turn
         # write-back (webapp.py ~12810), scoped to this chat since rewind is chat-only.
@@ -18202,7 +18322,9 @@ async def _build_handoff_inner(ctx: dict, session_key: str, cwd: str, session_id
     narrative = ""
     history: list[dict] = []
     try:
-        history = _session_history(jsonl_path, limit=1000)  # no UI limit — full transcript
+        # Progress notes are feed rows too (about a fifth of the rows of a busy session), so
+        # the window is wider than it was when it covered text and tool rows only.
+        history = _session_history(jsonl_path, limit=1300)
         rendered_parts: list[str] = []
         for entry in history:
             role = entry.get("role", "?")

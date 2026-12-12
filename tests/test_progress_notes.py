@@ -164,6 +164,26 @@ def test_subagent_notes_respect_the_switch(monkeypatch):
     assert [e["text"] for e in events] == ["report"]
 
 
+def test_subagent_notes_are_off_behind_a_local_backend():
+    msg = _asst(ThinkingBlock(thinking="raw reasoning", signature="s"), TextBlock(text="report"),
+                model="qwen3.8:27b", parent="tu-1")
+    events = _engine._subagent_text_events(msg, {"tu-1": "task-A"}, {}, notes=False)
+    assert [e["text"] for e in events] == ["report"]
+
+
+def test_a_chatty_agents_notes_cannot_use_up_the_cap_its_report_needs():
+    tool_to_task, counts = {"tu-1": "task-A"}, {}
+    for i in range(_engine.SUBAGENT_TEXT_MAX_BLOCKS + 10):
+        _engine._subagent_text_events(
+            _asst(ThinkingBlock(thinking=f"note {i}", signature="s"), model="claude-sonnet-5-5",
+                  parent="tu-1"), tool_to_task, counts)
+    final = _engine._subagent_text_events(
+        _asst(TextBlock(text="the report"), model="claude-sonnet-5-5", parent="tu-1"),
+        tool_to_task, counts)
+    assert [e["text"] for e in final] == ["the report"]
+    assert counts[("note", "task-A")] == _engine.SUBAGENT_TEXT_MAX_BLOCKS
+
+
 # ─────────────────────────── engine: autonomous (between-turns) runs ───────────────────────────
 
 class _DrainClient:
@@ -248,6 +268,17 @@ def test_history_thinking_of_a_local_model_is_not_a_note():
     assert _webapp._history_line_msg(_line(
         {"type": "thinking", "thinking": "raw chain of thought", "signature": "s"},
         model="qwen3.8:27b-q4_K_M")) is None
+
+
+@pytest.mark.parametrize("model,is_note", [
+    ("claude-opus-5-5", True), ("claude-sonnet-5-5", True), ("claude-fable-5-2", True),
+    ("claude-haiku-5-5", True), ("claude-opus-6", True),          # a newer generation keeps its notes
+    ("claude-opus-4-6", False), ("claude-sonnet-4-6", False),     # summarized reasoning lived there
+    ("claude-haiku-4-5", False), ("claude-3-7-sonnet", False),
+    ("", False), (None, False),
+])
+def test_only_note_writing_generations_have_their_thinking_text_shown(model, is_note):
+    assert _webapp._model_writes_notes(model) is is_note
 
 
 def test_history_switch_off(monkeypatch):

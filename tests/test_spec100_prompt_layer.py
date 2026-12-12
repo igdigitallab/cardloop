@@ -226,8 +226,9 @@ async def test_hooks_are_registered_for_the_turn_context_and_the_report_guard(tm
     ("", "empty"),
     ("  \n ", "empty"),
     ("Here is what I found:", "lead-in"),
-    ("Now let me check one more thing…", "lead-in"),
-    ("Checking the remaining call sites...", "lead-in"),
+    ("Findings so far：", "lead-in"),                 # fullwidth colon
+    ("The build says: Loading…", None),              # an ellipsis ends ordinary reports too
+    ("Result: 3 files changed...", None),
     ("42", None),
     ("VERDICT: SHIP — the diff only renames a variable.", None),
     ("Done. Three files changed; tests pass (pytest: 41 passed).", None),
@@ -301,3 +302,127 @@ async def test_context_that_was_never_delivered_is_still_owed(tmp_path):
 
     quiet = await run(_HookedClient, ultracode=True, resume_session_id="sid-1")
     assert quiet.context == [None]
+
+
+# ─────────────────────────── fixes from the hostile review ───────────────────────────
+
+@pytest.mark.asyncio
+async def test_hand_typed_cards_do_not_churn_between_turns(tmp_path):
+    """A card without an ops marker gets a new random id on every read of TASKS.md. Tracked by
+    id it would be "closed" and "added" again on every turn."""
+    _board(tmp_path, "## Backlog\n- [ ] hand written card\n- plain dash card\n")
+    first = await _run(tmp_path)
+    assert "hand written card" in first.context[0]
+    again = await _run(tmp_path, resume_session_id="sid-1")
+    assert again.context == [None], f"an unchanged board produced a delta: {again.context!r}"
+
+    _board(tmp_path, "## Backlog\n- plain dash card\n\n## Review\n- [ ] hand written card\n")
+    moved = await _run(tmp_path, resume_session_id="sid-1")
+    assert "'hand written card' moved to Review" in moved.context[0]
+    assert "closed" not in moved.context[0] and "+ " not in moved.context[0]
+
+
+def test_a_delta_line_is_capped_and_a_huge_delta_falls_back_to_the_capped_list(tmp_path):
+    _board(tmp_path, "## Backlog\n- [ ] first <!--ops:aaa111-->\n")
+    _engine._board_turn_context(SK, str(tmp_path), fresh=True)
+    _board(tmp_path, "## Backlog\n- [ ] first <!--ops:aaa111-->\n"
+                     f"- [ ] {'log line ' * 6000} <!--ops:bbb222-->\n")
+    out = _engine._board_turn_context(SK, str(tmp_path), fresh=False)
+    assert "bbb222" in out
+    assert len(out) < _engine._BOARD_DELTA_CHARS_MAX, len(out)
+    line = next(l for l in out.splitlines() if "bbb222" in l)
+    assert len(line) < _engine._BOARD_LINE_MAX + 40
+
+
+@pytest.mark.asyncio
+async def test_a_cut_conversation_is_told_the_board_and_the_mode_again(tmp_path):
+    """After a compaction, a rewind or a forget-from-here the model may no longer have what it
+    was told with earlier turns; a diff against it would point at cards it does not know."""
+    _board(tmp_path, "## Backlog\n- [ ] Fix the auth bug <!--ops:abc123-->\n")
+    await _run(tmp_path, ultracode=True)
+    quiet = await _run(tmp_path, ultracode=True, resume_session_id="sid-1")
+    assert quiet.context == [None]
+
+    _engine.reset_turn_context(SK)
+    told_again = await _run(tmp_path, ultracode=True, resume_session_id="sid-1")
+    assert "abc123" in told_again.context[0] and _engine.ULTRACODE_PROMPT in told_again.context[0]
+
+
+@pytest.mark.asyncio
+async def test_compaction_resets_what_the_session_was_told(tmp_path):
+    _engine._board_told[SK] = {"abc123": ("Backlog", "x", "[abc123] ")}
+    _engine._ultracode_told.add(SK)
+    hook = _engine._make_pre_compact_hook("t", SK)
+    with patch.object(_engine, "audit", lambda *a, **k: None):
+        assert await hook({"hook_event_name": "PreCompact", "trigger": "auto"}, None, None) == {}
+    assert SK not in _engine._board_told and SK not in _engine._ultracode_told
+
+
+@pytest.mark.asyncio
+async def test_a_card_run_queues_its_context_apart_from_the_chat(tmp_path):
+    """The chat's idle live client can fire its own UserPromptSubmit hook (a native wake) while
+    a card run on the same session key is between queueing and sending."""
+    _board(tmp_path, "## Backlog\n- [ ] Fix the auth bug <!--ops:abc123-->\n")
+    seen = {}
+
+    class _Peek(_HookedClient):
+        async def query(self, prompt):
+            seen["keys"] = sorted(_engine._turn_context)
+            await super().query(prompt)
+
+    with patch.object(_engine, "ClaudeSDKClient", _Peek), \
+         patch.object(_engine, "audit", lambda *a, **k: None):
+        async for _ in _engine.run_engine(project_name="t", cwd=str(tmp_path), prompt="hi",
+                                          session_key=SK, model="opus", ctx=None, ephemeral=True):
+            pass
+    assert seen["keys"] == [f"{SK}#ephemeral"]
+    chat_hook = _engine._make_user_prompt_hook(SK)
+    assert await chat_hook({"prompt": "native wake"}, None, None) == {}
+
+
+@pytest.mark.asyncio
+async def test_guard_leaves_an_agent_that_finished_on_a_tool_call_alone(tmp_path):
+    """A Workflow agent with a schema ends on its StructuredOutput call and says nothing after
+    it. Its empty last message is not an unwritten report."""
+    import json as _json
+    hook = _engine._make_subagent_stop_hook(SK)
+
+    def transcript(*blocks):
+        p = tmp_path / f"agent-{len(blocks)}-{blocks[-1]['type']}.jsonl"
+        rows = [{"type": "user", "message": {"role": "user", "content": "do it"}}]
+        rows += [{"type": "assistant", "message": {"role": "assistant", "content": [b]}} for b in blocks]
+        p.write_text("".join(_json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return str(p)
+
+    structured = transcript({"type": "thinking", "thinking": "", "signature": "s"},
+                            {"type": "tool_use", "id": "t", "name": "StructuredOutput", "input": {}})
+    stop = {"stop_hook_active": False, "last_assistant_message": "", "agent_type": "workflow"}
+    assert await hook({**stop, "agent_transcript_path": structured}, None, None) == {}
+
+    ended_on_a_note = transcript({"type": "tool_use", "id": "t", "name": "Bash", "input": {}},
+                                 {"type": "thinking", "thinking": "All checks pass.", "signature": "s"})
+    out = await hook({**stop, "agent_transcript_path": ended_on_a_note}, None, None)
+    assert "Write your report" in out["hookSpecificOutput"]["additionalContext"]
+
+    assert await hook({**stop, "agent_transcript_path": str(tmp_path / "missing.jsonl")}, None, None) != {}
+
+
+def test_full_list_shows_no_made_up_id_and_cuts_a_huge_card(tmp_path):
+    _board(tmp_path, "## Backlog\n- [ ] Fix the auth bug <!--ops:abc123-->\n- [ ] hand typed card\n"
+                     f"- [ ] {'pasted log ' * 3000} <!--ops:big999-->\n\n"
+                     "## Review\n- [ ] Rotate the keys <!--ops:def456-->\n")
+    out = _engine._board_turn_context(SK, str(tmp_path), fresh=True)
+    lines = out.splitlines()
+    assert "- [abc123] Fix the auth bug" in lines
+    assert "- hand typed card" in lines, "a hand-typed card has no id of its own to show"
+    assert "### Review" in lines and "- [def456] Rotate the keys" in lines
+    big = next(l for l in lines if "big999" in l)
+    assert len(big) < _engine._BOARD_LINE_MAX + 20 and big.endswith("…")
+
+
+def test_full_list_is_capped_like_the_board_summary(tmp_path):
+    cards = "\n".join(f"- [ ] Card number {i:03d} <!--ops:{i:06x}-->" for i in range(60))
+    _board(tmp_path, f"## Backlog\n{cards}\n")
+    out = _engine._board_turn_context(SK, str(tmp_path), fresh=True)
+    assert out.count("\n- [") == _engine._BOARD_FULL_MAX_CARDS
+    assert "truncated at 40 cards" in out

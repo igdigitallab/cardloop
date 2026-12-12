@@ -392,11 +392,15 @@ _COLUMN_LABEL = {key: label for key, label, _ in BOARD_COLUMNS}
 
 def open_cards(cwd: str) -> "list[tuple[str, dict]] | None":
     """Every open card (backlog / in progress / review) as (column label, card), in board
-    order and without the caps board_summary applies. None when the project has no TASKS.md."""
+    order and without the caps board_summary applies. None when the project has no TASKS.md.
+
+    Each card carries `stable_id`: whether its id is written in TASKS.md (an `ops:<id>` marker).
+    A card typed by hand has no marker, and the parser gives it a new random id on every read —
+    such an id identifies nothing across two reads."""
     if not _tasks_path(cwd).exists():
         return None
-    _, _, cols = _load_board(cwd)
-    return [(_COLUMN_LABEL[col_key], card)
+    raw, _, cols = _load_board(cwd)
+    return [(_COLUMN_LABEL[col_key], {**card, "stable_id": f"ops:{card['id']}" in raw})
             for col_key in ("backlog", "in_progress", "review")
             for card in cols.get(col_key, [])]
 
