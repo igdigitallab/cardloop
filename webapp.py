@@ -7702,15 +7702,19 @@ async def _run_card(
     # Board card: the cockpit ITSELF moves it to Review on success (_move_card_after_run).
     # We tell the agent about the lifecycle so it finishes cleanly and gives a summary for review.
     # The agent must NOT edit TASKS.md manually — that would break canonicalisation/ops-markers.
+    # Nobody is on the other end of a card run: it is a fresh session that ends when the turn
+    # does, and its last message is what the reviewer reads. The wrapper says so, because the
+    # cockpit prompt's "put the question at the end of your reply" assumes a chat.
     prompt = (
-        f"{prompt}\n\n[This is board card '{card_id}' in project '{name}'. Complete the task. "
-        f"When done — the card will automatically move to Review for human inspection: "
-        f"finish the work and end with a BRIEF summary of what was done (it will appear in Review). "
-        f"Do NOT edit TASKS.md manually — the cockpit handles the move. "
-        f"Do NOT restart the service (restart-self.sh / systemctl restart) during this run — it runs "
-        f"inside the service process and a restart would abort this card run mid-work (exit 143 → Failed). "
-        f"If your changes require a service restart to take effect, finish the work and say so in your "
-        f"summary; the operator will restart afterwards.]"
+        f"{prompt}\n\n[This is board card '{card_id}' in project '{name}', run unattended: nobody "
+        f"can answer a question during this run, so make the judgment calls yourself and state "
+        f"them. When the turn ends the card moves to Review, and your final message is what the "
+        f"reviewer reads there: what was done, what was checked and how, and anything left open. "
+        f"Leave TASKS.md alone — the cockpit moves the card itself. "
+        f"Do not restart the service (restart-self.sh / systemctl restart) during this run: the run "
+        f"lives inside the service process, and a restart aborts it mid-work (exit 143 → Failed). "
+        f"If your changes need a restart to take effect, finish the work and say so in the final "
+        f"message; the operator restarts afterwards.]"
     )
     DATA: Path = ctx["DATA"]
 
@@ -16026,6 +16030,123 @@ def _schedule_completion_wake(session_key: str, rec: dict) -> None:
         print(f"[auto-continue] wake schedule error for {session_key}: {exc!r}")
 
 
+# ── Did the model already hear about this completion? ─────────────────────────────────────────
+#
+# The wake exists because a finished background child can go unnoticed: v2's own comment (the
+# busy branch below) recorded 27 of 29 mid-turn notifications removed from the CLI's input
+# queue with nothing delivered. On the CLI this cockpit runs today that is no longer the usual
+# case. Counted over 8 days of Cardloop sessions on CLI 2.1.332 (478 task notifications):
+#   186 opened a turn of their own   — a `type:user` line, `origin.kind: "task-notification"`
+#   241 were handed over mid-turn    — a `queued_command` attachment, `commandMode: "task-notification"`
+#    51 left no delivery record at all
+# So nine wakes in ten told the model something it had just been told, each re-reading the whole
+# context to do it: 322 auto-continue turns in 21 days, 38 % of them without a single tool call,
+# about a quarter of all context-token volume — and the per-episode budget below ran dry on
+# them (29 times in three bursts), which is the moment a real completion goes unanswered.
+#
+# The transcript says which case a completion is. A wake is sent only for the ones it does not
+# show as delivered. Every doubt resolves toward waking: no transcript, an unreadable one, a
+# status the cockpit derived itself (a crash-recovery or staleness flip — nothing was "delivered"
+# there by definition), a delivery line older than the completion it would have to answer.
+_WAKE_DELIVERY_TAIL_BYTES = int(os.getenv("WAKE_DELIVERY_TAIL_BYTES", str(24 * 1024 * 1024)))
+# A delivery line may be stamped a little before the monitor flip it belongs to (the CLI writes
+# the native wake's user line as it emits the notification the flip is made from). Anything
+# older than this before the flip belongs to an earlier stop of the same task.
+_WAKE_DELIVERY_SLACK_SEC = 120.0
+_TASK_ID_RE = re.compile(r"<task-id>([^<\s]+)</task-id>")
+_TOOL_USE_ID_RE = re.compile(r"<tool-use-id>([^<\s]+)</tool-use-id>")
+
+
+def _delivered_task_notifications(jsonl_path: "Path") -> "dict[str, float]":
+    """{task id or tool-use id → epoch seconds of its latest delivery} for the task
+    notifications the transcript tail shows as handed to the model: as a turn of their own or
+    as a mid-turn attachment. A notification that was only enqueued (a queue-operation row) is
+    not a delivery. Blocking IO — call from an executor. Never raises; {} when unreadable."""
+    out: "dict[str, float]" = {}
+    try:
+        with open(jsonl_path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            start = max(0, size - _WAKE_DELIVERY_TAIL_BYTES)
+            fh.seek(start)
+            raw = fh.read()
+    except OSError:
+        return out
+    lines = raw.split(b"\n")
+    if start > 0 and lines:
+        lines = lines[1:]  # the first piece may begin mid-line
+    for line in lines:
+        # Cheap screen first: transcripts also hold whole API requests (megabytes per line) that
+        # quote earlier notifications; only the two delivery shapes are worth decoding.
+        if b"<task-id>" not in line:
+            continue
+        if b'"queued_command"' not in line and b'"task-notification"' not in line:
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        kind = o.get("type")
+        if kind == "attachment":
+            att = o.get("attachment") or {}
+            if att.get("type") != "queued_command":
+                continue
+            xml = att.get("prompt")
+        elif kind == "user":
+            if ((o.get("origin") or {}).get("kind")) != "task-notification":
+                continue
+            xml = (o.get("message") or {}).get("content")
+        else:
+            continue
+        if not isinstance(xml, str) or "<task-notification>" not in xml:
+            continue
+        ts_ms = _iso_to_ms(o.get("timestamp"))
+        if ts_ms is None:
+            continue
+        for ident in _TASK_ID_RE.findall(xml) + _TOOL_USE_ID_RE.findall(xml):
+            if ts_ms / 1000.0 > out.get(ident, 0.0):
+                out[ident] = ts_ms / 1000.0
+    return out
+
+
+def _wake_rec_delivered(rec: dict, delivered: "dict[str, float]") -> bool:
+    """True when the transcript shows this completion reached the model. Never for a status the
+    cockpit derived on its own (crash recovery, staleness): no notification stands behind it."""
+    if rec.get("crash_recovery") or rec.get("stale"):
+        return False
+    flipped = rec.get("ts")
+    if not isinstance(flipped, (int, float)):
+        return False
+    for ident in (rec.get("id"), rec.get("tool_use_id")):
+        at = delivered.get(ident) if ident else None
+        if at is not None and at >= flipped - _WAKE_DELIVERY_SLACK_SEC:
+            return True
+    return False
+
+
+async def _undelivered_wake_recs(ctx: dict, session_key: str, project_id: "str | None",
+                                 project_cwd: "str | None", recs: "list[dict]") -> "list[dict]":
+    """The completions a wake still has to announce. Returns `recs` unchanged whenever the
+    transcript cannot answer (unknown project or session, unreadable file)."""
+    try:
+        if not recs or not project_id or not project_cwd:
+            return recs
+        session_id = _active_chat_session_id(ctx, project_id) or ctx.get("sessions", {}).get(session_key)
+        if not session_id:
+            return recs
+        jsonl = _sdk_sessions_dir(project_cwd) / f"{session_id}.jsonl"
+        if not jsonl.exists():
+            return recs
+        delivered = await asyncio.get_running_loop().run_in_executor(
+            None, _delivered_task_notifications, jsonl)
+        return [r for r in recs if not _wake_rec_delivered(r, delivered)]
+    except Exception as exc:
+        print(f"[auto-continue] {session_key}: delivery check failed ({exc!r}) — waking as before")
+        return recs
+
+
 def _completion_wake_records_block(recs: "list[dict]", cwd: "str | None",
                                     include_tails: bool = True,
                                     include_summaries: bool = True) -> str:
@@ -16080,15 +16201,13 @@ async def _completion_wake_fire(ctx: dict, session_key: str) -> None:
             return
         if ctx["running"].get(session_key) is not None:
             # The old code returned here on the premise that "an active turn sees completions
-            # natively". Transcript evidence says otherwise: when a background child finishes
-            # mid-turn, the CLI enqueues its <task-notification> and then REMOVES it from the
-            # input queue un-delivered, surfacing it only as a TaskNotificationMessage on the
-            # SDK stream — which engine._process_messages turns into a monitor flip and a UI
-            # badge. The model is never told. Measured on one 7 h session: 27 of 29
-            # notifications were enqueued while a turn was in flight and all 27 were removed;
-            # the only 2 ever delivered had arrived while the session was idle. So the
-            # native path and the wake used to drop the SAME completions, which is exactly the
-            # "I launched an agent and it never came back" hang.
+            # natively". On the CLI of that time it did not: a <task-notification> enqueued
+            # mid-turn was removed from the input queue with nothing delivered (27 of 29 on one
+            # 7 h session), so the native path and the wake dropped the SAME completions — the
+            # "I launched an agent and it never came back" hang. CLI 2.1.332 hands most of them
+            # over mid-turn as a queued_command attachment, but not all (see the count above
+            # _delivered_task_notifications), so the wake still waits for the turn to end and
+            # then asks the transcript which ones are left.
             #
             # Re-arm instead. Pending recs are kept (a later completion appends to the same
             # list via _schedule_completion_wake, so the batch stays one wake), and this chain
@@ -16114,6 +16233,26 @@ async def _completion_wake_fire(ctx: dict, session_key: str) -> None:
         _crash_state_mark_dirty()
         if not recs:
             return
+        project_id = None
+        project_cwd = None
+        try:
+            for proj in _collect_projects(ctx):
+                if (proj.get("session_key") or proj.get("tg_thread", "")) == session_key:
+                    project_id = proj.get("id")
+                    project_cwd = proj.get("cwd")
+                    break
+        except Exception:
+            pass  # best-effort — enqueue falls back to the legacy flat-session path
+        # Only what the model has not been told (see _delivered_task_notifications). Checked
+        # before the budget: a completion that needs no wake must not spend one.
+        _all = len(recs)
+        recs = await _undelivered_wake_recs(ctx, session_key, project_id, project_cwd, recs)
+        if len(recs) < _all:
+            print(f"[auto-continue] {session_key}: {_all - len(recs)} of {_all} completion(s) "
+                  f"already reached the model (transcript) — "
+                  + ("no wake" if not recs else f"waking for the other {len(recs)}"))
+        if not recs:
+            return
         labels = ", ".join(
             f"\"{str(r.get('label') or r.get('id') or '?')[:80]}\" → {r.get('status')}"
             for r in recs[:5]
@@ -16130,16 +16269,6 @@ async def _completion_wake_fire(ctx: dict, session_key: str) -> None:
         # Don't stack: skip when a continuation is already queued for this session.
         if any((it.get("text") or "").startswith(_BG_CONTINUE_PREFIX) for it in _chat_queue_get(session_key)):
             return
-        project_id = None
-        project_cwd = None
-        try:
-            for proj in _collect_projects(ctx):
-                if (proj.get("session_key") or proj.get("tg_thread", "")) == session_key:
-                    project_id = proj.get("id")
-                    project_cwd = proj.get("cwd")
-                    break
-        except Exception:
-            pass  # best-effort — enqueue falls back to the legacy flat-session path
         # spec-089 §2: the prompt used to name only the labels, forcing the orchestrator to
         # spend 3-5 Bash calls grepping journal.jsonl / agent-*.jsonl to find out WHAT
         # finished. Now it carries the paths and a tail straight off the monitor records, so
@@ -16148,12 +16277,13 @@ async def _completion_wake_fire(ctx: dict, session_key: str) -> None:
         def _build_prompt(include_tails: bool, include_summaries: bool) -> str:
             block = _completion_wake_records_block(recs, project_cwd, include_tails, include_summaries)
             text = (
-                f"{_BG_CONTINUE_PREFIX} Background task(s) just finished:\n"
+                f"{_BG_CONTINUE_PREFIX} Background task(s) finished and their results have "
+                f"not reached you yet:\n"
                 f"{block}\n\n"
-                "The paths above are authoritative — Read an output file only when you need "
-                "more detail than the summary/tail already gives you. Collect their results "
-                "now and continue the work. If other background tasks are still running, say "
-                "so in one line and stop."
+                "The paths above are where the results are; the summary and last lines may "
+                "already be enough, and the output file has the rest. Pick the work up from "
+                "here. If nothing can move until other background tasks finish, a one-line "
+                "status is the whole reply."
             )
             # Root-fix B1: a crash-recovery flip is a transcript-derived verdict, not a live
             # completion — the model must verify, not confidently report second-hand state.
@@ -16986,6 +17116,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
                     "requested": event.get("requested"),
                     "served": event.get("served"),
                     "fallback": event.get("fallback", False),
+                    # set when the CLI itself switched models mid-session (engine._model_fallback_event)
+                    **({"reason": event["reason"]} if event.get("reason") else {}),
                 })
             # other types — ignore
 

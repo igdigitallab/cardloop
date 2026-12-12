@@ -2887,7 +2887,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       } else if (rec.type === 'model_info') {
         const mi = rec as unknown as {
           requested: string; served: string; fallback?: boolean
-          generation?: boolean; expected?: string | null
+          generation?: boolean; expected?: string | null; reason?: string | null
         }
         if (mi.fallback) {
           const strip: ChatMessage = {
@@ -2895,6 +2895,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             modelFallback: {
               requested: mi.requested, served: mi.served,
               expected: mi.expected ?? null, generation: !!mi.generation,
+              reason: mi.reason ?? null,
             },
           }
           setMessages(prev => [...prev, strip])
@@ -4864,7 +4865,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                   .replace('{requested}', mf.requested)
                   .replace('{served}', mf.served)
                   .replace('{expected}', mf.expected)
-              : t['chat.model_fallback']
+              : (mf.reason ? t['chat.model_fallback_reason'].replace('{reason}', mf.reason) : t['chat.model_fallback'])
                   .replace('{requested}', mf.requested)
                   .replace('{served}', mf.served)
             return (

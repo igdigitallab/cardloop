@@ -7,7 +7,7 @@ Covers:
   Includes a byte-for-byte proof that the rich path is untouched by the F1 mechanism itself
   (the only delta vs. the pre-fix baseline is the deliberate, separate F2 wording change).
 - F2 (high): the onboarding prompt no longer flatly contradicts the card wrapper's
-  "Do NOT edit TASKS.md manually" guard (webapp.py _run_card).
+  "Leave TASKS.md alone" guard (webapp.py _run_card).
 - F4 (high): POST /api/projects/{id}/settings {"type": ...} validates against the four
   archetypes instead of falling into the diagnostic-command validator.
 - F5 (high): _intent_to_slug transliterates Cyrillic instead of dropping it to "".
@@ -142,8 +142,8 @@ def test_f1_plus_f2_rich_prompt_diff_is_exactly_the_f2_line():
 
 
 def test_f2_rich_prompt_no_longer_bare_edit_tasks_md_instruction():
-    """F2: the wrapper appended by _run_card says 'Do NOT edit TASKS.md manually — the
-    cockpit handles the move.' The onboarding prompt must not read as a flat contradiction
+    """F2: the wrapper appended by _run_card says 'Leave TASKS.md alone — the cockpit moves
+    the card itself.' The onboarding prompt must not read as a flat contradiction
     of that — it must scope its own TASKS.md edit to Backlog and explicitly say not to
     touch the running card / its move."""
     prompt = _build_onboarding_prompt("software", _RICH_CWD, _RICH_INTENT, thin=False)

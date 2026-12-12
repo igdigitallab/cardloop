@@ -742,6 +742,8 @@ export interface ChatEventModelInfo {
   generation?: boolean
   /** Newest id of the requested family, per the live /v1/models listing. */
   expected?: string | null
+  /** Why the CLI switched models mid-session ("overloaded", "refusal: bio", …), when it said. */
+  reason?: string | null
 }
 
 export type ChatSSEEvent =
@@ -868,7 +870,7 @@ export interface ChatMessage {
   /** True while this user message is sitting in the server-side send queue, not yet run. */
   queued?: boolean
   /** Model fallback payload — present only when role === 'model_fallback' */
-  modelFallback?: { requested: string; served: string; expected?: string | null; generation?: boolean }
+  modelFallback?: { requested: string; served: string; expected?: string | null; generation?: boolean; reason?: string | null }
   /** spec-092: runtime-switch marker — present only when role === 'runtime'.
    *  A provider crossing starts a NEW conversation thread on the other engine: the handoff
    *  summary (spec-092 P2) does not exist yet, so the strip must say out loud that the
