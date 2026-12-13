@@ -750,12 +750,9 @@
   background: none;
 }
 
-/* A progress note: what the agent said it was doing between tool calls. Quieter than an answer by
-   colour only - a smaller size made one reply read as two fonts (12px notes against 15px text on a
-   phone). */
-.chat-msg-body.chat-msg-note {
-  color: var(--text3);
-}
+/* A progress note (`.chat-msg-note`, what the agent said between tool calls) looks exactly like the
+   answer, as it does in the terminal: a smaller size read as a second font and a muted colour as a
+   second kind of text in the middle of one reply (operator, 2026-12-13). */
 
 .chat-msg-error {
   font-size: 12px;
@@ -2467,13 +2464,10 @@
 }
 
 
-/* ─── spec-063: autonomous background runs (🌙 "while you were away") ─── */
-.chat-msg-bgrun .chat-msg-body {
-  border-left: 3px solid var(--accent, #7c6df2);
-  background: color-mix(in srgb, var(--accent, #7c6df2) 6%, transparent);
-  border-radius: 6px;
-  padding-left: 10px;
-}
+/* ─── spec-063: autonomous background runs (🌙 "while you were away") ───
+   Marked by the tag line only. The history a reload repaints from does not know which turns
+   ran in the background, so a boxed body (accent stripe + tint) turned into plain text on the
+   next hydrate: the operator saw the same reply change its look (2026-12-13). */
 .chat-msg-bgrun-tag {
   font-size: 11px;
   color: var(--text2);

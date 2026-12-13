@@ -243,6 +243,18 @@ Projects are registered in `data/registry.json` (gitignored) or auto-scanned fro
   terminated process (exit code: 143)", message lost. `_live_client_gone` (exit code, or the
   drain's `gone` mark on `ProcessError`/`CLIConnectionError` only — any other reader error
   leaves a live CLI whose sub-agents a reconnect would kill) makes the next turn reconnect.
+- **The first turn after a resume can start with an idle result that is not the operator's.**
+  When the resumed session had a background task that died with the old process, the CLI
+  reports it stopped and closes a turn of its own for that notification — `ResultMessage` with
+  `origin={'kind':'task-notification'}`, `num_turns=0`, empty `result` — and only then runs the
+  prompt. `receive_response()` stops at that first result, so the turn used to end empty and
+  the drain showed the real answer as a background run (2026-12-13). The foreground loop reads
+  through `engine._turn_messages`, which skips exactly that signature before any model output;
+  never loop on `client.receive_response()` directly. Test: `tests/test_idle_notification_turn.py`.
+- **Live `seq` must survive a restart.** The page drops every event at or below the last seq it
+  applied, so the per-session counter starts at `webapp._LIVE_SEQ_BASE` (boot time in µs), not
+  0 — a counter that restarts at 0 leaves every open page silent until reload (2026-12-13).
+  e2e: `tests/e2e/test_restart_live_stream.py`.
 
 ## spec-088: background work visibility (2026-09-01 incident)
 

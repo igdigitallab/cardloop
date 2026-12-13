@@ -405,7 +405,7 @@ async def test_live_snapshot_no_turn(aiohttp_client, tmp_path, project_dir):
 
     assert data["turn_id"] is None
     assert data["started_at"] is None
-    assert data["cursor"] == _webapp._live_seq.get("1001:42", 0) - 1
+    assert data["cursor"] == _webapp._live_seq.get("1001:42", _webapp._LIVE_SEQ_BASE) - 1
     assert data["events"] == []
     assert data["running"] is False
 

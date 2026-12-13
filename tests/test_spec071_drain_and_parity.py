@@ -210,11 +210,41 @@ def test_live_seq_survives_turn_boundaries_and_drop():
     webapp._live_turn_finish(sk, "done")
     webapp._live_turn_drop(sk)  # retention cleanup — used to reset seq to 0
     turn2 = webapp._live_turn_create(sk, "opus", "two")
-    assert turn2["seq"] == 5, "seq must continue across turns (grow-only client cursor)"
+    base = webapp._LIVE_SEQ_BASE
+    assert turn2["seq"] == base + 5, "seq must continue across turns (grow-only client cursor)"
     tagged = webapp._live_turn_append(sk, {"type": "text", "text": "x"})
-    assert tagged["seq"] == 5
+    assert tagged["seq"] == base + 5
     webapp._live_turns.pop(sk, None)
     webapp._live_seq.pop(sk, None)
+
+
+def test_a_restarted_process_numbers_above_the_one_before_it():
+    """An open page drops every event numbered at or below the last it applied, so a restarted
+    cockpit that numbered from 0 again went silent until a reload (2026-12-13). A new process
+    starts at its boot time in microseconds: above anything an earlier one handed out, and
+    exact in a JS number."""
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+    probe = "import webapp; print(webapp._LIVE_SEQ_BASE)"
+    root = str(Path(webapp.__file__).parent)
+    first = int(subprocess.run([sys.executable, "-c", probe], cwd=root, capture_output=True,
+                               text=True, check=True).stdout.strip().splitlines()[-1])
+    time.sleep(0.01)
+    second = int(subprocess.run([sys.executable, "-c", probe], cwd=root, capture_output=True,
+                                text=True, check=True).stdout.strip().splitlines()[-1])
+    assert second > first + 1000          # the later boot is far above the earlier one
+    assert second < 2 ** 53               # still exact once it is a JS number
+    sk = "seq-base-test"
+    webapp._live_turns.pop(sk, None)
+    webapp._live_seq.pop(sk, None)
+    try:
+        turn = webapp._live_turn_create(sk, "opus", "one")
+        assert turn["seq"] == webapp._LIVE_SEQ_BASE   # a fresh session starts at the base, not 0
+    finally:
+        webapp._live_turns.pop(sk, None)
+        webapp._live_seq.pop(sk, None)
 
 
 # ─────────────────────────── widened eviction guard ──────────────────────────────────────────────

@@ -16,10 +16,13 @@ dir) and checks, against what the CLI wrote to its own transcript:
                     through the SDK, and the stop does not make the cockpit wake the model
   4. wake           a sub-agent that finishes while the chat is idle is delivered by the CLI
                     itself, and the cockpit sees that and does not wake the model a second time
+  5. resume         after a restart that killed a background shell, the first message is
+                    answered in its own turn (the CLI closes an idle turn for the dead task
+                    first; taken as the end, it showed the answer as a background run)
 
 It never touches the real cockpit's data or service. What it shares with it is the
-subscription login the CLI uses, so it spends a few model turns (four requests of ~40K
-context, about 4 minutes). The scratch session's own transcripts are removed at the end.
+subscription login the CLI uses, so it spends a few model turns (six requests of ~40K
+context, about 5 minutes). The scratch session's own transcripts are removed at the end.
 
 Exit codes: 0 all checks passed (a check the run could not exercise is reported as SKIP),
             1 a check failed, 2 the private cockpit did not start.
@@ -193,7 +196,7 @@ def _transcript_facts(path: Path) -> "tuple[list[str], bool]":
     return notes, board
 
 
-async def _checks(c: Cockpit, proj: Path) -> "list[tuple[str, str, str]]":
+async def _checks(c: Cockpit, proj: Path, restart) -> "list[tuple[str, str, str]]":
     out: "list[tuple[str, str, str]]" = []
 
     def add(name: str, ok: "bool | None", detail: str = "") -> None:
@@ -265,6 +268,20 @@ async def _checks(c: Cockpit, proj: Path) -> "list[tuple[str, str, str]]":
         any("already reached the model" in l and " 0 to wake for" in l for l in verdict),
         (verdict[-1].split(": ", 1)[-1][:160] if verdict else "no auto-continue decision was logged in 120s"))
     add("wake: no second wake from the cockpit", len(c.logged("completion wake enqueued")) == wakes)
+
+    # 5: the first message after a restart that killed a background shell of the session
+    ev = await c.turn("Use the Bash tool with run_in_background set to true to run exactly: sleep 300. "
+                      "Do not wait for it and do not check on it. Then reply with the single word STARTED.")
+    why = _failed(ev)
+    add("the turn that starts a background shell ends in a result", not why, why)
+    if not await restart():
+        add("resume", False, "the private cockpit did not come back after the restart")
+        return out
+    ev = await c.turn("Reply with the single word PONG.")
+    why = _failed(ev)
+    said = " ".join((e.get("text") or "") for e in ev if e.get("type") == "text" and not e.get("note"))
+    add("resume: the first message after a restart is answered in its own turn",
+        not why and "PONG" in said.upper(), why or f"the turn's own text: {said[:80]!r}")
     return out
 
 
@@ -278,35 +295,56 @@ async def _run(args) -> int:
     py = REPO / "venv" / "bin" / "python"
     log_path = app / "server.log"
     log_f = open(log_path, "w")
-    proc = subprocess.Popen([str(py if py.exists() else sys.executable), str(app / "bot.py")], cwd=str(app),
-                            env=_child_env(port, password, work), stdout=log_f, stderr=subprocess.STDOUT)
-    base = f"http://127.0.0.1:{port}"
-    results: "list[tuple[str, str, str]]" = []
-    code = 0
-    try:
-        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
-            for _ in range(80):
-                try:
-                    async with http.get(f"{base}/api/health", timeout=aiohttp.ClientTimeout(total=2)) as r:
-                        if r.status == 200:
-                            break
-                except (aiohttp.ClientError, asyncio.TimeoutError):
-                    pass
-                await asyncio.sleep(0.5)
-            else:
-                print("The private cockpit did not start. Its log:\n" + log_path.read_text(errors="replace")[-3000:])
-                return 2
-            async with http.post(f"{base}/api/login", json={"password": password}) as r:
-                if r.status != 200:
-                    print(f"Login to the private cockpit failed (HTTP {r.status}).")
-                    return 2
-            results = await _checks(Cockpit(http, base, log_path, args.effort), proj)
-    finally:
+    procs: "list[subprocess.Popen]" = []
+
+    def start() -> None:
+        procs.append(subprocess.Popen([str(py if py.exists() else sys.executable), str(app / "bot.py")],
+                                      cwd=str(app), env=_child_env(port, password, work),
+                                      stdout=log_f, stderr=subprocess.STDOUT))
+
+    def stop() -> None:
+        proc = procs[-1]
         proc.terminate()
         try:
             proc.wait(timeout=20)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+    base = f"http://127.0.0.1:{port}"
+    results: "list[tuple[str, str, str]]" = []
+    code = 0
+    start()
+    try:
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
+            async def up() -> str:
+                """'' once the cockpit answers and the login worked, else why not."""
+                for _ in range(80):
+                    try:
+                        async with http.get(f"{base}/api/health", timeout=aiohttp.ClientTimeout(total=2)) as r:
+                            if r.status == 200:
+                                break
+                    except (aiohttp.ClientError, asyncio.TimeoutError):
+                        pass
+                    await asyncio.sleep(0.5)
+                else:
+                    return "The private cockpit did not start. Its log:\n" + log_path.read_text(errors="replace")[-3000:]
+                async with http.post(f"{base}/api/login", json={"password": password}) as r:
+                    if r.status != 200:
+                        return f"Login to the private cockpit failed (HTTP {r.status})."
+                return ""
+
+            async def restart() -> bool:
+                stop()
+                start()
+                return not await up()
+
+            why = await up()
+            if why:
+                print(why)
+                return 2
+            results = await _checks(Cockpit(http, base, log_path, args.effort), proj, restart)
+    finally:
+        stop()
         log_f.close()
         tracebacks = sum(1 for l in log_path.read_text(errors="replace").splitlines() if "Traceback" in l)
         if tracebacks:

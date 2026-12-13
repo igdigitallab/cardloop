@@ -2661,6 +2661,63 @@ LIVE_CLIENT_DRAIN: bool = os.getenv("LIVE_CLIENT_DRAIN", "1") not in ("0", "fals
 # background work.
 LIVE_CLIENT_MAX_PIN_SEC: int = int(os.getenv("LIVE_CLIENT_MAX_PIN_SEC", str(4 * 3600)))
 
+def _is_idle_notification_result(msg) -> bool:
+    """A ResultMessage for a background-task notification turn that never reached the model.
+
+    Resuming a session whose background task died with the old process (a restart, an evicted
+    client), the CLI first reports the task stopped, then closes a turn of its own for that
+    notification - origin `task-notification`, zero turns, no text - and only then runs the
+    operator's prompt. Measured on CLI 2.1.346 (2026-12-13):
+        TaskNotification(stopped) -> init -> Result(origin=task-notification, num_turns=0,
+        result='') -> init -> Assistant('PONG') -> Result(num_turns=1, result='PONG')
+    """
+    origin = getattr(msg, "origin", None)
+    # Narrow on purpose: an interrupted notification turn (terminal_reason aborted_*) or one
+    # with any text is a real end - skipping it could leave the turn waiting for nothing.
+    return (isinstance(msg, ResultMessage)
+            and isinstance(origin, dict) and origin.get("kind") == "task-notification"
+            and getattr(msg, "num_turns", None) == 0
+            and not getattr(msg, "is_error", False)
+            and getattr(msg, "terminal_reason", None) in (None, "completed")
+            and not (getattr(msg, "result", None) or "").strip())
+
+
+async def _turn_messages(client, session_key: str = ""):
+    """`client.receive_response()` for one operator turn, without the idle notification turns
+    the CLI may close in front of it.
+
+    `receive_response()` stops at the first ResultMessage. Taken as the turn's end, the idle
+    result above ended the operator's turn at once with no answer, and the real answer arrived
+    later through the between-turns drain as a background run - the operator saw an empty turn
+    and a "while you were away" block (2026-12-13, the first message after a restart).
+
+    Only a result that matches `_is_idle_notification_result` is skipped, and only before any
+    model output of this turn, so a turn that answered always ends on its own result. Reading
+    resumes only when the skipped result was the last message, and a stream that closes right
+    after it gets the held result back, so the turn still ends instead of waiting forever.
+    """
+    answered = False
+    held = None
+    while True:
+        got_any = False
+        async for msg in client.receive_response():
+            got_any = True
+            if not answered and _is_idle_notification_result(msg):
+                held = msg
+                print(f"[engine] {session_key}: skipped an idle task-notification turn "
+                      f"in front of the operator's turn")
+                continue
+            held = None
+            if isinstance(msg, AssistantMessage) and not getattr(msg, "parent_tool_use_id", None):
+                answered = True
+            yield msg
+        if held is None:
+            return
+        if not got_any:
+            yield held
+            return
+
+
 # Terminal statuses a task-notification may carry → monitor status. Superset map shared by the
 # in-turn handler and the drain (the old in-turn map lacked killed/cancelled — flips were lost).
 _NOTIFICATION_STATUS_MAP: dict = {
@@ -4180,7 +4237,10 @@ async def run_engine(  # type: ignore[return]
         # sub-agent's own tool executions as tasks too — without this the cockpit could not tell
         # "an agent" from "a bash call inside an agent" and drew a lane row for each.
         _sub_task_types: dict = {}
-        async for msg in client.receive_response():
+        # A resumed turn can carry two init messages (see _turn_messages); say a model
+        # mismatch once per turn, not once per init.
+        _mismatch_told = False
+        async for msg in _turn_messages(client, session_key):
             # Background sub-agent traffic: the CLI forwards sub-agents' AssistantMessages
             # (and their stream events) on the SAME stdout with parent_tool_use_id set.
             # Without this guard their tool/text blocks interleave with the orchestrator's
@@ -4489,7 +4549,8 @@ async def run_engine(  # type: ignore[return]
                         # Normalise: strip "claude-" prefix to get the family token (fable, opus, sonnet…)
                         _req_alias = (resolved_model or "").replace("claude-", "").split("-")[0]
                         _mismatch = _req_alias not in served_model.lower()
-                        if _mismatch:
+                        if _mismatch and not _mismatch_told:
+                            _mismatch_told = True
                             yield {
                                 "type": "model_info",
                                 "requested": resolved_model,

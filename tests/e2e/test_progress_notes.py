@@ -4,7 +4,7 @@ spec-100 — the notes a model writes between tool calls, in a real browser.
 On the current models that text arrives as a thinking block, and the cockpit used to drop it:
 the operator saw tool chips and then an answer, with the model's running commentary missing.
 The fake engine's `e2e:notes` turn is tool, note, tool, a pause, reply. The note has to render
-muted (`.chat-msg-note`), exactly once, between the two tool calls and never as the reply —
+as a note (`.chat-msg-note`), exactly once, between the two tool calls and never as the reply —
 while the turn is running (the stream alone), when it has finished, and again after a reload,
 where it comes from the transcript instead of the stream.
 
@@ -45,7 +45,7 @@ def _assert_feed(page, where: str, replied: bool) -> None:
         assert order[3] == -1, f"{where}: the reply is already there — this is not the running turn"
         order = order[:3]
     assert all(i >= 0 for i in order) and order == sorted(order) and len(set(order)) == len(order), (
-        f"{where}: expected command, muted note, command{', reply' if replied else ''} in that order — "
+        f"{where}: expected command, note, command{', reply' if replied else ''} in that order — "
         f"positions {feed['order']} (-1 = absent)")
     assert feed["bubblesWithNoteText"] == 1, (
         f"{where}: the note's text is in {feed['bubblesWithNoteText']} bubbles, expected exactly one")
@@ -65,16 +65,19 @@ def test_note_between_tool_calls_live_and_after_reload(logged_in_page):
     page.wait_for_selector(f".chat-msg-assistant .chat-msg-body:has-text('{REPLY}')", timeout=20_000)
     expect(page.locator(".chat-msg-body.chat-msg-note", has_text=NOTE)).to_be_visible()
     _assert_feed(page, "finished turn", replied=True)
-    # Quieter by colour, never by size: a 12px note under 15px phone text read as a second font.
-    sizes = page.evaluate("""([note, reply]) => {
-      const size = (sel, text) => {
+    # A note looks exactly like the reply: a 12px note under 15px phone text read as a second
+    # font, and a muted colour as a second kind of text (operator, 2026-12-13).
+    looks = page.evaluate("""([note, reply]) => {
+      const look = (sel, text) => {
         const el = Array.from(document.querySelectorAll(sel)).find(e => e.textContent.includes(text));
-        return el ? getComputedStyle(el.querySelector('p') || el).fontSize : null;
+        if (!el) return null;
+        const cs = getComputedStyle(el.querySelector('p') || el);
+        return [cs.fontSize, cs.fontFamily, cs.color].join(' | ');
       };
-      return [size('.chat-msg-body.chat-msg-note', note),
-              size('.chat-msg-assistant .chat-msg-body:not(.chat-msg-note)', reply)];
+      return [look('.chat-msg-body.chat-msg-note', note),
+              look('.chat-msg-assistant .chat-msg-body:not(.chat-msg-note)', reply)];
     }""", [NOTE, REPLY])
-    assert sizes[0] and sizes[0] == sizes[1], f"note {sizes[0]} vs reply {sizes[1]}"
+    assert looks[0] and looks[0] == looks[1], f"note {looks[0]} vs reply {looks[1]}"
 
     # The same picture from the transcript: the stream is gone after a reload.
     page.reload()

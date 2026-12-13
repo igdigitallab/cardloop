@@ -2060,6 +2060,12 @@ _LIVE_TURN_RETAIN_SEC = 300  # seconds to keep a completed turn in memory
 # skipped EVERY event of any later shorter turn. The counter now survives turn boundaries
 # (and _live_turn_drop) for the process lifetime.
 _live_seq: dict[str, int] = {}
+# ...and across a restart. An open page drops every event numbered at or below the last one it
+# applied, so a restarted process that numbered from 0 again left the page silent until it was
+# reloaded (2026-12-13: after restart-self.sh the operator saw only his own messages). Each
+# process starts at the boot time in microseconds - above anything an earlier process can have
+# handed out, and exact in a JS number (< 2**53).
+_LIVE_SEQ_BASE = int(time.time() * 1_000_000)
 
 # spec-052 Phase 7: board strips are otherwise ephemeral (live SSE only) and vanish on
 # reload / inactive tab / mid-stream. Keep a small per-session ring of recent actionable
@@ -2105,7 +2111,7 @@ def _live_turn_create(session_key: str, model: str, prompt: str = "") -> dict:
         "prompt": _display_prompt(prompt or ""),
         # spec-071: seq continues across turns (session-monotonic) so the client's
         # grow-only reconnect cursor keeps working after long turns / between turns.
-        "seq": _live_seq.get(session_key, 0),
+        "seq": _live_seq.get(session_key, _LIVE_SEQ_BASE),
         "events": deque(maxlen=_LIVE_TURN_MAXLEN),
         "cost_usd": None,
     }
@@ -8801,7 +8807,7 @@ async def api_project_live(req: web.Request) -> web.Response:
             # Cursor means "last event already included", not "next event id".
             # A fresh session's first event is seq=0, so the empty snapshot must
             # return -1 or clients will incorrectly dedupe that first delta.
-            "cursor": _live_seq.get(session_key, 0) - 1,
+            "cursor": _live_seq.get(session_key, _LIVE_SEQ_BASE) - 1,
             "events": [],
             "board_events": board_events,
             "pending_handoff": pending_handoff,
