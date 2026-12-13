@@ -123,9 +123,9 @@ def test_a_mount_over_a_unix_socket_stops_a_connect_through_either_spelling_of_i
     try:
         assert connect() == ("CONNECTED", "CONNECTED")                               # positive control
         # build_deny hands over the CANONICAL path (test_a_deny_entry_under_a_symlinked_parent_is_handed_over_
-        # canonical): the real CLI refuses a symlinked spelling, and so does bubblewrap 0.9 (Ubuntu 24.04, the CI
-        # runner: "Can't create file at .../var-run/d.sock"). So the mask goes on the real path, and connect()
-        # through either spelling must fail.
+        # canonical): the real CLI refuses a symlinked spelling, and so does the bubblewrap of the CI runner (red on
+        # every run until 2026-12-13; measured with Ubuntu 24.04's 0.9.0: "Can't create file at .../var-run/d.sock").
+        # So the mask goes on the real path, and connect() through either spelling must fail.
         masked = connect("--ro-bind", "/dev/null", str(sock_path))
         assert masked[0].startswith("DENIED") and masked[1].startswith("DENIED"), masked
     finally:

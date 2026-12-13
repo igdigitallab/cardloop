@@ -90,8 +90,12 @@ jobs:
           venv/bin/pip install --upgrade pip
           venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 
+      # The runner image ships a Microsoft apt source this job never uses; when it answers 403
+      # (2026-12-13) `apt-get update` fails and takes `--with-deps` down with it.
       - name: Install Chromium
-        run: venv/bin/python -m playwright install --with-deps chromium
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*
+          venv/bin/python -m playwright install --with-deps chromium
 
       - name: Run e2e
         run: venv/bin/python -m pytest tests/e2e -m e2e -q
