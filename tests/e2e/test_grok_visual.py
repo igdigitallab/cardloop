@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import expect
 
-from .conftest import GROK_PROJECTS  # noqa: F401  (documents which projects exist)
+from .conftest import GROK_PROJECTS, wait_composer_ready  # noqa: F401  (documents which projects exist)
 
 pytestmark = pytest.mark.e2e
 
@@ -89,6 +89,7 @@ def send(view, text: str) -> None:
     """Enter sends on a desktop; on a phone Enter is a newline, so the Send button does it."""
     ta = view.page.locator(".chat-textarea").first
     ta.fill(text)
+    wait_composer_ready(view.page)
     if view.phone:
         view.page.locator(".chat-send-btn").first.click()
     else:

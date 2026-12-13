@@ -398,8 +398,21 @@ def open_project(page, project_id: str) -> None:
     page.wait_for_selector(".chat-textarea", timeout=10_000)
 
 
+def wait_composer_ready(page, timeout: int = 15_000) -> None:
+    """Waits until a send would be taken: the composer is visible before the chat has loaded its
+    history, and until then Enter is ignored (`composerReady` in ChatTab) — the Send button stays
+    disabled, which is the operator's own cue. Busy, the primary button is Queue, enabled."""
+    # locator(), not wait_for_selector(): send_chat also gets a FrameLocator (test_ext_open's embed frame)
+    page.locator(".chat-send-btn.btn-primary:not([disabled])").first.wait_for(timeout=timeout)
+
+
 def send_chat(page, text: str) -> None:
-    """Fills the composer and sends via Enter (handleKeyDown: Enter w/o Shift sends)."""
+    """Fills the composer and sends via Enter (handleKeyDown: Enter w/o Shift sends).
+
+    Waits for the composer to be ready first: a test that pressed Enter while the chat was still
+    hydrating sent nothing and timed out waiting for the turn — on a slow CI runner that was the
+    most frequent e2e failure (test_bus_lag_no_duplicate, 12 of 25 red runs, Nov-Dec 2026)."""
     ta = page.locator(".chat-textarea")
     ta.fill(text)
+    wait_composer_ready(page)
     ta.press("Enter")
