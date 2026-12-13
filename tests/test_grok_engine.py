@@ -965,11 +965,23 @@ async def test_a_turn_that_fails_before_the_model_ran_writes_no_usage_row(env):
 
 def _fixture_without_the_prompt_response(env) -> str:
     """synthetic_text minus the answer to session/prompt: the model ran (usage notifications) and the process
-    then goes silent - the test ends it (the fake stays alive after its fixture, like the real agent)."""
+    then goes silent - the test ends it (the fake stays alive after its fixture, like the real agent).
+
+    The usage notification is moved in front of the first text: the test ends the process at the first
+    text_delta, and with the recorded order (text, then usage) the kill raced the fake's write of the usage
+    line - about 1 run in 20 recorded nothing (card 190fc2, red in CI). Usage first is a turn whose first
+    model call completed and whose next call was streaming text when the process died."""
     lines = (FIXTURES / "synthetic_text.jsonl").read_text().splitlines()
     kept = [line for line in lines if not (json.loads(line)["dir"] == "a2c"
                                            and json.loads(line)["msg"].get("id") == 4)]
     assert len(kept) == len(lines) - 1
+    usage = [line for line in kept
+             if json.loads(line)["msg"].get("method") == "_x.ai/session_notification"
+             and json.loads(line)["msg"]["params"]["update"].get("sessionUpdate") == "response_completed"]
+    assert len(usage) == 1
+    kept.remove(usage[0])
+    prompt_at = next(i for i, line in enumerate(kept) if json.loads(line)["msg"].get("method") == "session/prompt")
+    kept.insert(prompt_at + 1, usage[0])
     out = env.tmp / "silent_after_work.jsonl"
     out.write_text("\n".join(kept) + "\n")
     return str(out)
