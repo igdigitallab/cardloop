@@ -65,6 +65,16 @@ def test_note_between_tool_calls_live_and_after_reload(logged_in_page):
     page.wait_for_selector(f".chat-msg-assistant .chat-msg-body:has-text('{REPLY}')", timeout=20_000)
     expect(page.locator(".chat-msg-body.chat-msg-note", has_text=NOTE)).to_be_visible()
     _assert_feed(page, "finished turn", replied=True)
+    # Quieter by colour, never by size: a 12px note under 15px phone text read as a second font.
+    sizes = page.evaluate("""([note, reply]) => {
+      const size = (sel, text) => {
+        const el = Array.from(document.querySelectorAll(sel)).find(e => e.textContent.includes(text));
+        return el ? getComputedStyle(el.querySelector('p') || el).fontSize : null;
+      };
+      return [size('.chat-msg-body.chat-msg-note', note),
+              size('.chat-msg-assistant .chat-msg-body:not(.chat-msg-note)', reply)];
+    }""", [NOTE, REPLY])
+    assert sizes[0] and sizes[0] == sizes[1], f"note {sizes[0]} vs reply {sizes[1]}"
 
     # The same picture from the transcript: the stream is gone after a reload.
     page.reload()

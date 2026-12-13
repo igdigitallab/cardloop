@@ -608,17 +608,22 @@ def _ts_serves_default_model():
                                  re.DOTALL | re.MULTILINE)}
 
 
-def test_every_adapter_the_server_fills_a_default_model_for_is_marked_so_in_the_ui_table():
-    """`_project_settings_view` hands EVERY registered adapter's default model to EVERY project,
-    whether or not that adapter is switched on. The UI table's `servesDefaultModel` is the mirror
-    of that fact (it keeps the board-model row off Settings when the provider is off); Codex was
-    marked false, so a Codex-less cockpit showed a "Codex board model" row on every project."""
-    view = _webapp._project_settings_view({})
+def test_the_settings_view_serves_only_a_projects_own_model_pin_and_the_ui_table_agrees(monkeypatch):
+    """Settings posts the whole record back on Save, so a default model served to an unpinned project
+    became that project's pin on the next unrelated save - which is how a hardcoded Codex default
+    (gpt-5.6-sol, retired 2026-12-23) would have spread into projects. The view serves the project's
+    own pin or "", even with a warm registry; the UI table's `servesDefaultModel` mirrors that (false),
+    so a non-empty value there is a real pin and keeps its Settings row."""
+    import codex_engine
+    import time
+    monkeypatch.setattr(codex_engine, "_registry_cache", {"ts": time.time(), "data": {"models": [
+        {"value": "gpt-registry-default", "default": True}]}})
     flags = _ts_serves_default_model()
     assert set(flags) == set(providers.names())
+    unpinned = _webapp._project_settings_view({})
+    pinned = _webapp._project_settings_view({a.model_field: "m-pinned" for a in providers.adapters()})
     for spec in providers.adapters():
-        assert view[spec.model_field], f"the server stopped serving a default for {spec.name}"
-        assert flags[spec.name] is True, (
-            f"{spec.name}: the server serves {spec.model_field}={view[spec.model_field]!r} to every "
-            f"project, so web/src/lib/providers.ts must say servesDefaultModel: true")
+        assert unpinned[spec.model_field] == "", f"{spec.name}: a default was served as if pinned"
+        assert pinned[spec.model_field] == "m-pinned"
+        assert flags[spec.name] is False, f"{spec.name}: providers.ts must say servesDefaultModel: false"
     assert flags["claude"] is False

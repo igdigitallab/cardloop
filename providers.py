@@ -260,7 +260,7 @@ register(ProviderSpec(
     continuity_field="codex_thread_id",
     resume_kwarg="resume_thread_id",
     result_key="thread_id",
-    fallback_model=lambda ctx: codex_engine.DEFAULT_CODEX_MODEL,
+    fallback_model=lambda ctx: codex_engine.default_model(),
     enabled=lambda: codex_engine.codex_enabled(),
     capabilities=lambda: codex_engine.capabilities(),
 ))

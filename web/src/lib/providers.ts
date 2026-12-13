@@ -33,9 +33,10 @@ export interface ProviderMeta {
   /** Project-settings field holding this provider's default model. */
   modelField: 'model' | 'codex_model' | 'grok_model'
   /** True when the server hands EVERY project a default value in `modelField` whether or not this
-   *  provider exists on the install, so a value there says nothing about the project. The server
-   *  does that for every registered adapter (`_project_settings_view`), so it is true for each of
-   *  them - a new adapter row says `true` too (tests/test_spec096_p8a_runsites.py checks the pair). */
+   *  provider exists on the install, so a value there says nothing about the project. Since
+   *  2026-12-13 `_project_settings_view` serves only the project's own pin (Settings posts the whole
+   *  record back, so a served default became a pin), so it is false for every adapter - a new
+   *  adapter row says `false` too (tests/test_spec096_p8a_runsites.py checks the pair). */
   servesDefaultModel: boolean
   /** The subscription the provider's turns ride on (Usage tab: "SuperGrok subscription"). */
   subscription: string
@@ -51,11 +52,11 @@ export const PROVIDERS = {
   },
   codex: {
     label: 'Codex', short: 'Codex', tag: 'C', adapter: true,
-    continuityField: 'codex_thread_id', modelField: 'codex_model', subscription: 'ChatGPT', servesDefaultModel: true, reportsLimits: true,
+    continuityField: 'codex_thread_id', modelField: 'codex_model', subscription: 'ChatGPT', servesDefaultModel: false, reportsLimits: true,
   },
   grok: {
     label: 'Grok', short: 'Grok', tag: 'G', adapter: true,
-    continuityField: 'grok_session_id', modelField: 'grok_model', subscription: 'SuperGrok', servesDefaultModel: true, reportsLimits: false,
+    continuityField: 'grok_session_id', modelField: 'grok_model', subscription: 'SuperGrok', servesDefaultModel: false, reportsLimits: false,
   },
 } as const satisfies Record<string, ProviderMeta>
 
@@ -195,16 +196,15 @@ export function providerUnavailableReason(id: Provider, row: ProviderRowLike | u
 /** Providers that get a "<name> board model" row in Settings: adapters the server lists, or
  *  that the project is already set up for — its board default IS that provider, or (for a provider
  *  whose default model the server does not hand to every project) it names a model. A provider that
- *  does `servesDefaultModel` (Codex and Grok today) would otherwise put a row on every Settings
- *  page of a cockpit that has it switched off. */
+ *  did `servesDefaultModel` (Codex and Grok until 2026-12-13) would otherwise put a row on every
+ *  Settings page of a cockpit that has it switched off. */
 export function boardModelProviders(
   registry: readonly { provider: string }[],
   settings: object,
 ): Provider[] {
   const s = settings as Record<string, unknown>
   return PROVIDER_IDS.filter(id => {
-    // Widened to the interface: with every adapter serving its default model today, the literal
-    // type narrows to `never` after the servesDefaultModel check (a 4th provider may not).
+    // Widened to the interface: the literal row types would let tsc narrow on servesDefaultModel.
     const meta: ProviderMeta = PROVIDERS[id]
     if (!meta.adapter) return false
     if (registry.some(r => r.provider === id)) return true

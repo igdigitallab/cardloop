@@ -143,8 +143,9 @@ test('no provider is gated: choosing one in the picker is the consent', () => {
   for (const id of ['claude', 'codex', 'grok'] as const) {
     assert.equal('gate' in PROVIDERS[id], false, id)
   }
-  assert.equal(PROVIDERS.grok.servesDefaultModel, true)
-  assert.equal(PROVIDERS.codex.servesDefaultModel, true)
+  // The server serves only a project's own pin (a served default became a pin on Save).
+  assert.equal(PROVIDERS.grok.servesDefaultModel, false)
+  assert.equal(PROVIDERS.codex.servesDefaultModel, false)
 })
 
 test('settings: a board-model row per listed adapter, or one the project already names a model for', () => {
@@ -154,21 +155,21 @@ test('settings: a board-model row per listed adapter, or one the project already
   assert.deepEqual(boardModelProviders([{ provider: 'claude' }], {}), [])
 })
 
-test('settings: the defaults the server serves to EVERY project are never rows (Codex and Grok both off)', () => {
-  // The exact payload of a cockpit with neither adapter switched on (spec-096 P8a: Codex used to show up here).
-  assert.deepEqual(boardModelProviders([], { codex_model: 'gpt-5.6-sol', grok_model: 'grok-4.7' }), [])
+test('settings: an unpinned project gets no row for a switched-off adapter (Codex and Grok both off)', () => {
+  // The exact payload of a cockpit with neither adapter switched on: the server serves "" for an
+  // unpinned project (spec-096 P8a: Codex used to show up on every project here).
+  assert.deepEqual(boardModelProviders([], { codex_model: '', grok_model: '' }), [])
   assert.deepEqual(boardModelProviders([{ provider: 'claude' }],
-    { codex_model: 'gpt-5.6-sol', grok_model: 'grok-4.7', board_provider: 'claude' }), [])
+    { codex_model: '', grok_model: '', board_provider: 'claude' }), [])
   // A project whose board default IS Codex keeps its row (and so its way back).
-  assert.deepEqual(boardModelProviders([], { codex_model: 'gpt-5.6-sol', board_provider: 'codex' }), ['codex'])
+  assert.deepEqual(boardModelProviders([], { codex_model: '', board_provider: 'codex' }), ['codex'])
 })
 
-test('settings: a default grok_model alone is NOT a Grok row (Grok switched off must leave Settings unchanged)', () => {
-  // The server serves `grok_model: "grok-4.7"` for EVERY project, listed or not.
-  assert.deepEqual(boardModelProviders([], { grok_model: 'grok-4.7' }), [])
-  assert.deepEqual(boardModelProviders([{ provider: 'claude' }], { grok_model: 'grok-4.7', codex_model: '' }), [])
-  // A project whose board default IS Grok keeps its row (and so its way back) even if the server stopped listing it.
-  assert.deepEqual(boardModelProviders([], { grok_model: 'grok-4.7', board_provider: 'grok' }), ['grok'])
-  assert.deepEqual(boardModelProviders([], { grok_model: 'grok-4.7', board_provider: 'codex' }), ['codex'])
+test('settings: a project that pins a model keeps its row even with the adapter switched off', () => {
+  // A non-empty value is the project's own pin now, never a served default: the row is its way to clear it.
+  assert.deepEqual(boardModelProviders([], { grok_model: 'grok-4.7' }), ['grok'])
+  assert.deepEqual(boardModelProviders([{ provider: 'claude' }], { grok_model: 'grok-4.7', codex_model: '' }), ['grok'])
+  assert.deepEqual(boardModelProviders([], { grok_model: '', board_provider: 'grok' }), ['grok'])
+  assert.deepEqual(boardModelProviders([], { grok_model: '', board_provider: 'codex' }), ['codex'])
   assert.deepEqual(boardModelProviders([], { board_provider: 'claude' }), [])
 })

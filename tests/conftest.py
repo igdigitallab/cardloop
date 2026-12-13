@@ -62,6 +62,16 @@ def _isolate_engine_audit(_suite_audit_dir, monkeypatch):
     monkeypatch.setattr(engine, "AUDIT_DIR", _suite_audit_dir)
 
 
+@pytest.fixture(autouse=True)
+def _cold_codex_registry(monkeypatch):
+    """The Codex default model comes from the live registry cache (codex_engine.default_model).
+    With CODEX_ENABLED=true in the shell, a route test that reaches the real provider_info fills
+    that cache with whatever OpenAI serves today, and every later test in the run saw it. Each
+    test starts with an empty cache."""
+    import codex_engine
+    monkeypatch.setattr(codex_engine, "_registry_cache", {"ts": 0.0, "data": None})
+
+
 @pytest.fixture
 def tmp_cwd(tmp_path: Path) -> Path:
     """Temporary directory — simulates a project cwd."""

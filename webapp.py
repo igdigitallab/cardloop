@@ -3296,7 +3296,9 @@ def _collect_projects(ctx: dict) -> list[dict]:
             # spec-075: per-project context-pack override (None = inherit global true)
             "context_pack_enabled": b.get("context_pack_enabled"),
             "board_provider": providers.normalize(b.get("board_provider")),
-            **{a.model_field: b.get(a.model_field) or a.fallback_model(ctx) for a in providers.adapters()},
+            # The project's own pin only ("" = the provider default, resolved at run time by
+            # providers.project_model); Settings posts this record back whole on Save.
+            **{a.model_field: b.get(a.model_field) or "" for a in providers.adapters()},
             # spec-095 D5: per-project privacy opt-ins (strictly true; absent = off)
             **{g: b.get(g) is True for g in providers.gate_fields()},
             # spec-082 A: tools the ask-mode gate auto-approves in this project
@@ -3328,7 +3330,9 @@ def _collect_projects(ctx: dict) -> list[dict]:
             "group": raw_free_group if raw_free_group in valid_groups else None,
             "favorite": fid in fav_set,
             "provider": providers.normalize(b.get("provider")),
-            **{a.model_field: b.get(a.model_field) or a.fallback_model(ctx) for a in providers.adapters()},
+            # The project's own pin only ("" = the provider default, resolved at run time by
+            # providers.project_model); Settings posts this record back whole on Save.
+            **{a.model_field: b.get(a.model_field) or "" for a in providers.adapters()},
             # spec-095 D5: a free chat is its own synthetic project — the opt-in lives on its record
             **{g: b.get(g) is True for g in providers.gate_fields()},
             "account": b.get("account") or None,
@@ -6524,7 +6528,10 @@ def _project_settings_view(project: dict) -> dict:
         # spec-075: per-project context-pack override (None = inherit global)
         "context_pack_enabled": project.get("context_pack_enabled"),
         "board_provider": providers.normalize(project.get("board_provider")),
-        **{a.model_field: project.get(a.model_field) or a.fallback_model({}) for a in providers.adapters()},
+        # Only the project's own pin ("" = follows the provider's default, which the Settings field
+        # shows as its placeholder). Settings posts the whole record back on Save, so a default
+        # served here became a pin on the next unrelated save - and rotted with the model.
+        **{a.model_field: project.get(a.model_field) or "" for a in providers.adapters()},
         # spec-095 D5: privacy opt-ins (strictly true; absent = off)
         **{g: project.get(g) is True for g in providers.gate_fields()},
         # spec-082 A: tools auto-approved by the ask-mode gate in this project.
@@ -6646,10 +6653,11 @@ async def api_project_settings_post(req: web.Request) -> web.Response:
                     {"error": f"backend: must be empty or {runtime.OLLAMA_BACKEND!r}"}, status=400)
             updates[k] = sv or None
         elif k in providers.adapter_model_fields():
-            sv = str(v).strip()
-            if not re.fullmatch(r"[A-Za-z0-9._-]{2,100}", sv):
+            # Empty clears the pin: the project then follows the provider's live default model.
+            sv = str(v or "").strip()
+            if sv and not re.fullmatch(r"[A-Za-z0-9._-]{2,100}", sv):
                 return web.json_response({"error": f"{k}: invalid model id"}, status=400)
-            updates[k] = sv
+            updates[k] = sv or None
         elif k == "rules_trust_tracked":
             # Policy rules: opt in to tracked project rule files. Strictly a bool; off is
             # stored as a reset. Free chats have no topics record to carry it.
@@ -8954,8 +8962,9 @@ async def api_free_create(req: web.Request) -> web.Response:
     if _refusal:
         return web.json_response({"error": _refusal}, status=409)
     if not spec.is_default:
-        model = (body.get("model") or spec.fallback_model(ctx)).strip()
-        if not re.fullmatch(r"[A-Za-z0-9._-]{2,100}", model):
+        # "" = no model named anywhere: the run asks the provider's live registry for its default.
+        model = (body.get("model") or "").strip() or spec.fallback_model(ctx)
+        if model and not re.fullmatch(r"[A-Za-z0-9._-]{2,100}", model):
             return web.json_response({"error": f"invalid {spec.label} model"}, status=400)
     else:
         model = (body.get("model") or _effective_default_model(ctx)).strip().lower()
@@ -12474,7 +12483,7 @@ async def api_project_chats_create(req: web.Request) -> web.Response:
     else:
         if model is None:
             model = spec.fallback_model(ctx)
-        if not re.fullmatch(r"[A-Za-z0-9._-]{2,100}", model or ""):
+        if model and not re.fullmatch(r"[A-Za-z0-9._-]{2,100}", model):
             return web.json_response({"error": f"invalid {spec.label} model"}, status=400)
     session_key = (project.get("session_key") or project.get("tg_thread", ""))
     async with _chats_lock():
@@ -15461,6 +15470,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         _q_backend = ""
         _q_armed: "dict | None" = None
         _chat_seen = False   # the chat record was found (even if a later step then failed)
+        _q_model_own = ""    # the model the pin or the chat itself names ("" = none)
         _chat_now: "tuple[str, str] | None" = None   # the chat's CURRENT (provider, backend)
         if _project_id:
             try:
@@ -15496,6 +15506,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                         if isinstance(_pinned_rt, dict) and _pinned_rt.get("provider"):
                             provider = _pinned_rt["provider"]
                             model = _pinned_rt.get("model") or model
+                            _q_model_own = _pinned_rt.get("model") or ""
                             # The account is pinned by KEY PRESENCE: an item accepted on the
                             # inherited project default carries no "account" key and must keep
                             # inheriting (so changing the project default still reaches it),
@@ -15526,6 +15537,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                                 _q_refusal = _chat_provider_refusal(_lookup)
                             if _tc.get("model"):
                                 model = _tc["model"]
+                            _q_model_own = _tc.get("model") or ""
                             _q_account, _q_account_err = _resolve_run_account(_tc, topic)
                             _q_backend = str(_tc.get("backend") or "")
                             _q_armed = _tc.get("runtime_handoff")
@@ -15554,6 +15566,11 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             raise _QueueRunRefused(
                 f"this message was queued for {spec.label} on chat {_q_chat_id or '(active)'!s}, "
                 f"which can no longer be resolved - it was not run on another engine")
+        if not spec.is_default:
+            # `model` was seeded from the topic, which is Claude's: an adapter run never inherits it.
+            # No model of its own = the project's adapter pin, else the provider default ("" lets
+            # the engine ask its live registry).
+            model = _q_model_own or spec.project_model(topic, ctx)
         if _resolved_entry:
             resume_id = spec.resume_id(_resume_chat)
         elif spec.is_default:
@@ -16618,9 +16635,10 @@ async def api_project_chat(req: web.Request) -> web.Response:
         _run_capabilities = (
             _spec.capabilities()
         )
+        # "" = the provider's live default (resolved by the engine); the probe only needs a name.
         _cap_probe = runtime.RunContext(
             origin_kind="chat", origin_id=project["id"], provider=_provider_for_run,
-            backend="", model=model, account=_accounts.resolve(_run_account),
+            backend="", model=model or "provider-default", account=_accounts.resolve(_run_account),
             revision=0, ask_mode=_ask_mode, plan_mode=_plan_mode, ultracode=_ultracode,
         )
         _conflicts = runtime.capability_conflicts(_cap_probe, _run_capabilities)

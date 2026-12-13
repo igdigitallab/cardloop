@@ -738,6 +738,11 @@
 .chat-msg-body.markdown-wrap h1,
 .chat-msg-body.markdown-wrap h2,
 .chat-msg-body.markdown-wrap h3 { margin: 0.3em 0 0.15em; }
+/* Inline code and tables follow the message's own size. The shared markdown rules pin them in px
+   (code 12px, table 13px), which next to 15px text on a phone read as a second, smaller font
+   in the middle of a sentence. 0.9em: a monospace face looks larger than a sans at the same size. */
+.chat-msg-body.markdown-wrap :not(pre) > code { font-size: 0.9em; }
+.chat-msg-body.markdown-wrap table { font-size: inherit; }
 
 .chat-thinking {
   color: var(--text3);
@@ -745,10 +750,11 @@
   background: none;
 }
 
-/* A progress note: what the agent said it was doing between tool calls. Quieter than an answer. */
+/* A progress note: what the agent said it was doing between tool calls. Quieter than an answer by
+   colour only - a smaller size made one reply read as two fonts (12px notes against 15px text on a
+   phone). */
 .chat-msg-body.chat-msg-note {
   color: var(--text3);
-  font-size: 12px;
 }
 
 .chat-msg-error {

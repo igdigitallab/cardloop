@@ -484,7 +484,7 @@ def test_project_settings_view_normalises_board_provider_and_codex_model():
     assert v["board_provider"] == "codex" and v["codex_model"] == "gpt-x"
     v = _webapp._project_settings_view({"board_provider": "vertex"})
     assert v["board_provider"] == "claude"
-    assert v["codex_model"] == _webapp._codex.DEFAULT_CODEX_MODEL
+    assert v["codex_model"] == ""          # unpinned: follows the provider's default
 
 
 def test_collect_projects_exposes_board_provider_and_codex_model(fake_ctx):
@@ -496,7 +496,7 @@ def test_collect_projects_exposes_board_provider_and_codex_model(fake_ctx):
     fake_ctx["topics"][SESSION_KEY].pop("codex_model")
     proj = next(p for p in _webapp._collect_projects(fake_ctx) if p["id"] == PROJECT_ID)
     assert proj["board_provider"] == "claude"
-    assert proj["codex_model"] == _webapp._codex.DEFAULT_CODEX_MODEL
+    assert proj["codex_model"] == ""          # only the project's own pin; the default is run-time
 
 
 @pytest.mark.parametrize("meta,expected", [
@@ -630,7 +630,7 @@ def test_collect_projects_labels_free_chats_with_their_provider(fake_ctx):
     assert by_id["free-c0dex"]["provider"] == "codex"
     assert by_id["free-claud"]["provider"] == "claude"
     assert by_id["free-vtx"]["provider"] == "claude"
-    assert by_id["free-c0dex"]["codex_model"] == _webapp._codex.DEFAULT_CODEX_MODEL
+    assert by_id["free-c0dex"]["codex_model"] == ""
 
 
 @pytest.mark.asyncio
@@ -988,7 +988,9 @@ async def test_settings_accept_and_validate_a_third_adapters_model_field(
 
 def test_a_third_adapter_flows_through_the_table_driven_views(fake_ctx, third_provider):
     proj = next(p for p in _webapp._collect_projects(fake_ctx) if p["id"] == PROJECT_ID)
-    assert proj["gemini_model"] == "gemini-default"
+    # The listing carries only the project's own pin; the default is resolved at run time.
+    assert proj["gemini_model"] == ""
+    assert _webapp.providers.get("gemini").project_model(proj) == "gemini-default"
     assert _webapp._project_settings_view({"gemini_model": "g-x"})["gemini_model"] == "g-x"
     assert _webapp._effective_card_provider({"provider": "gemini"}, {}) == "gemini"
     assert _webapp._effective_card_provider({}, {"board_provider": "gemini"}) == "gemini"
@@ -1073,3 +1075,61 @@ async def test_chat_post_flat_map_fallback_when_the_chat_write_back_fails(
         await _sse_events(resp)
     assert calls, await resp.text()
     assert fake_ctx["sessions"][SESSION_KEY] == ("NEW-ID" if provider == "claude" else CLAUDE_FLAT)
+
+
+# ── A Codex chat with no model of its own (the Codex default is the live registry's, "" when
+#    unread): the drain must not hand Codex the project's CLAUDE model, the POST must not 500. ──
+
+async def _drain_codex(fake_ctx, calls):
+    _install_engines(fake_ctx, CASES["codex"], calls)
+    with patch.object(_webapp, "_spawn_bg", side_effect=lambda coro: asyncio.ensure_future(coro)), \
+         patch.object(_webapp, "_secrets_read", return_value={}), \
+         patch.object(_webapp, "_build_agents_kwargs", return_value={}):
+        assert await _webapp._chat_queue_drain_one(fake_ctx, SESSION_KEY) is True
+        await asyncio.sleep(0.05)
+
+
+async def test_a_pinned_codex_item_without_a_model_never_runs_the_claude_model(fake_ctx, codex_on, monkeypatch):
+    monkeypatch.setattr(_webapp._codex, "DEFAULT_CODEX_MODEL", "")
+    _seed_chat(fake_ctx, provider="codex", model="", field="codex_thread_id", value="OLD")
+    fake_ctx["topics"][SESSION_KEY]["model"] = "opus"
+    pinned = _webapp._pin_chat_runtime(fake_ctx, {"id": PROJECT_ID}, CHAT_ID)
+    _webapp._chat_queue_enqueue(SESSION_KEY, "x", chat_id=CHAT_ID, project_id=PROJECT_ID, pinned_runtime=pinned)
+    calls = []
+    await _drain_codex(fake_ctx, calls)
+    assert calls and calls[0]["model"] == ""      # the engine asks its live registry
+
+
+async def test_an_unpinned_codex_item_without_a_chat_model_uses_the_projects_codex_pin(
+        fake_ctx, codex_on, monkeypatch):
+    # Plan approve/reject follow-ups, completion wakes and steers enqueue without a runtime pin.
+    monkeypatch.setattr(_webapp._codex, "DEFAULT_CODEX_MODEL", "")
+    _seed_chat(fake_ctx, provider="codex", model="", field="codex_thread_id", value="OLD")
+    fake_ctx["topics"][SESSION_KEY]["model"] = "opus"
+    fake_ctx["topics"][SESSION_KEY]["codex_model"] = "gpt-proj"
+    _webapp._chat_queue_enqueue(SESSION_KEY, "plan approved", chat_id=CHAT_ID, project_id=PROJECT_ID)
+    calls = []
+    await _drain_codex(fake_ctx, calls)
+    assert calls and calls[0]["model"] == "gpt-proj"
+
+
+@pytest.mark.parametrize("plan", [False, True])
+async def test_a_codex_post_with_no_model_anywhere_runs_in_plan_mode_too(
+        aiohttp_client, fake_ctx, app, codex_on, monkeypatch, plan):
+    monkeypatch.setattr(_webapp._codex, "DEFAULT_CODEX_MODEL", "")
+    _seed_chat(fake_ctx, provider="codex", model="", field="codex_thread_id", value="OLD")
+    calls = []
+    _install_engines(fake_ctx, CASES["codex"], calls)
+    client = await aiohttp_client(app)
+    with patch.object(_webapp, "_build_agents_kwargs", return_value={}), \
+         patch.object(_webapp, "_secrets_read", return_value={}):
+        resp = await client.post(f"/api/projects/{PROJECT_ID}/chat",
+                                 json={"prompt": "hello", "chat_id": CHAT_ID, "plan_mode": plan},
+                                 headers=_auth(fake_ctx))
+        await resp.text()
+    assert resp.status == 200
+    for _ in range(20):
+        if calls:
+            break
+        await asyncio.sleep(0.05)
+    assert len(calls) == 1 and calls[0]["model"] == ""

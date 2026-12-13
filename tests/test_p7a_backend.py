@@ -350,3 +350,20 @@ async def test_a_projects_file_listing_and_reader_never_serve_the_grok_home(aioh
     assert r.status == 404
     r = await c.get(f"{URL}/file?path=data-grok-home/auth.json", headers=h)
     assert r.status == 403 and "TOKEN" not in await r.text()
+
+
+
+async def test_an_emptied_adapter_model_clears_the_pin(aiohttp_client, fake_ctx, app):
+    """An emptied "<provider> board model" field drops the project's pin - it then follows the
+    provider's live default model - instead of being refused as an invalid model id."""
+    import providers
+    client = await aiohttp_client(app)
+    for field in providers.adapter_model_fields():
+        status, body = await _post(client, fake_ctx, {field: "m-pinned"})
+        assert status == 200 and _topic(fake_ctx)[field] == "m-pinned", body
+        status, body = await _post(client, fake_ctx, {field: ""})
+        assert status == 200, body
+        assert field not in _topic(fake_ctx)
+        assert (await _get(client, fake_ctx))[field] == ""
+        status, body = await _post(client, fake_ctx, {field: "bad model!"})
+        assert status == 400 and body["error"] == f"{field}: invalid model id"

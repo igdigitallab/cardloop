@@ -69,7 +69,7 @@ def test_resume_and_result_ids():
 def test_project_model_prefers_the_projects_field_then_the_builtin_default():
     c, x = providers.get("claude"), providers.get("codex")
     assert x.project_model({"codex_model": "gpt-p"}) == "gpt-p"
-    assert x.project_model({}) == codex_engine.DEFAULT_CODEX_MODEL
+    assert x.project_model({}) == codex_engine.default_model()
     assert c.project_model({"model": "opus"}, {"DEFAULT_MODEL": "haiku"}) == "opus"
     assert c.project_model({}, {"DEFAULT_MODEL": "haiku"}) == "haiku"
     assert c.project_model({}) == "sonnet"

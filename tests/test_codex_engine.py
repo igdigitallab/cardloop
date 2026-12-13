@@ -260,3 +260,59 @@ async def test_without_a_project_env_the_default_client_is_used(monkeypatch, tmp
             project_name="demo", cwd=str(tmp_path), prompt="go", session_key="chat:demo",
             ctx={"running": {}, "DATA": tmp_path}, env=env)]
     assert _FakeCodexWithConfig.configs == [None, None]
+
+
+# ---------------------------------------------------------------------------
+# The default model is the live registry's, never an id baked into the code. A hardcoded
+# "gpt-5.6-sol" outlived the model itself (retired 2026-12-23) and was stamped into new chats.
+
+def test_no_model_id_is_baked_in_when_codex_model_is_unset():
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if k != "CODEX_MODEL"}
+    out = subprocess.run(
+        [sys.executable, "-c", "import codex_engine; print(repr(codex_engine.DEFAULT_CODEX_MODEL))"],
+        cwd=str(Path(codex_engine.__file__).parent), env=env, capture_output=True, text=True, check=True,
+    )
+    assert out.stdout.strip() == "''"
+
+
+def test_default_model_is_the_override_then_the_cached_registry_default(monkeypatch):
+    import time
+    cached = {"ts": time.time(), "data": {"models": [
+        {"value": "gpt-old", "default": False}, {"value": "gpt-current", "default": True},
+    ]}}
+    monkeypatch.setattr(codex_engine, "_registry_cache", cached)
+    monkeypatch.setattr(codex_engine, "DEFAULT_CODEX_MODEL", "")
+    assert codex_engine.default_model() == "gpt-current"
+    monkeypatch.setattr(codex_engine, "DEFAULT_CODEX_MODEL", "gpt-operator")
+    assert codex_engine.default_model() == "gpt-operator"
+    monkeypatch.setattr(codex_engine, "DEFAULT_CODEX_MODEL", "")
+    monkeypatch.setattr(codex_engine, "_registry_cache", {"ts": 0.0, "data": None})
+    assert codex_engine.default_model() == ""
+    # A read older than the TTL is not believed: the run asks the registry again.
+    cached["ts"] = time.time() - codex_engine._REGISTRY_TTL_SEC - 1
+    monkeypatch.setattr(codex_engine, "_registry_cache", cached)
+    assert codex_engine.default_model() == ""
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_no_model_anywhere_asks_the_live_registry(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_ENABLED", "true")
+    monkeypatch.setattr(codex_engine, "DEFAULT_CODEX_MODEL", "")
+    monkeypatch.setattr(codex_engine, "_registry_cache", {"ts": 0.0, "data": None})
+    _FakeCodex.instances.clear()
+    _FakeCodex.notifications = _adapter_notifications()
+    monkeypatch.setattr(
+        codex_engine, "_sdk",
+        lambda: (_FakeCodex, SimpleNamespace(deny_all="deny_all"), SimpleNamespace(full_access="full", read_only="read")),
+    )
+    events = [event async for event in codex_engine.run_codex_engine(
+        project_name="demo", cwd=str(tmp_path), prompt="go", session_key="chat:demo",
+        ctx={"running": {}, "DATA": tmp_path},
+    )]
+    instance = _FakeCodex.instances[-1]
+    # Not None: the app-server would then fall back to the operator's own ~/.codex/config.toml.
+    assert instance.started["model"] == "gpt-listed"
+    assert instance.thread.turn_kwargs["model"] == "gpt-listed"
+    assert events[-1]["type"] == "result" and events[-1]["model"] == "gpt-listed"

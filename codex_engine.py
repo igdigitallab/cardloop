@@ -16,7 +16,10 @@ import adapter_env
 
 
 PROVIDER = "codex"
-DEFAULT_CODEX_MODEL = os.getenv("CODEX_MODEL", "gpt-5.6-sol")
+# Operator override only. Unset = the model the live Codex registry marks as its default: OpenAI
+# retires Codex models every few months, and a hardcoded id here rotted into a retired one
+# (gpt-5.6-sol, retired 2026-12-23) while new chats kept being stamped with it.
+DEFAULT_CODEX_MODEL = os.getenv("CODEX_MODEL", "").strip()
 CODEX_REASONING_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
 _REGISTRY_TTL_SEC = 300.0
 _registry_cache: dict = {"ts": 0.0, "data": None}
@@ -35,6 +38,27 @@ def _configured_extra_models() -> list[str]:
         if re.fullmatch(r"[A-Za-z0-9._-]{2,100}", model_id) and model_id not in out:
             out.append(model_id)
     return out
+
+
+def _registry_default(raw_models: list) -> str:
+    """The model the app-server's `model/list` marks `isDefault` ("" when it marks none)."""
+    for item in raw_models:
+        if item.get("isDefault") and not item.get("hidden"):
+            return item.get("model") or item.get("id") or ""
+    return ""
+
+
+def default_model() -> str:
+    """The model a Codex run uses when neither the chat, the card nor the project names one:
+    CODEX_MODEL, else the default of a registry read younger than its TTL, else "" - then
+    `run_codex_engine` asks the registry itself (an old read would keep naming a model OpenAI has
+    since retired on a cockpit nobody has opened). Synchronous and never raises (providers.py)."""
+    if DEFAULT_CODEX_MODEL:
+        return DEFAULT_CODEX_MODEL
+    if time.time() - (_registry_cache.get("ts") or 0.0) >= _REGISTRY_TTL_SEC:
+        return ""
+    data = _registry_cache.get("data") or {}
+    return next((m.get("value") or "" for m in data.get("models") or [] if m.get("default")), "")
 
 
 class CodexUnavailableError(RuntimeError):
@@ -431,7 +455,7 @@ async def run_codex_engine(
         yield {"type": "error", "exc": CodexUnavailableError("Codex is disabled by CODEX_ENABLED=false")}
         return
     AsyncCodex, ApprovalMode, Sandbox = _sdk()
-    selected_model = model or DEFAULT_CODEX_MODEL
+    selected_model = model or default_model()
     selected_effort = effort if effort in CODEX_REASONING_LEVELS else None
     sandbox = Sandbox.read_only if plan_mode else Sandbox.full_access
     developer_instructions = _developer_instructions(
@@ -447,6 +471,11 @@ async def run_codex_engine(
             raise CodexUnavailableError(
                 f"Codex requires ChatGPT subscription auth (current auth: {auth_type or 'none'})"
             )
+        if not selected_model:
+            # Cold registry cache and no CODEX_MODEL: ask this session's registry rather than let
+            # the app-server fall back to ~/.codex/config.toml (the operator's own CLI setting).
+            listed = (await codex.models()).model_dump(mode="json", by_alias=True).get("data") or []
+            selected_model = _registry_default(listed) or None
         thread_kwargs = {
             "approval_mode": ApprovalMode.deny_all,
             "cwd": cwd,

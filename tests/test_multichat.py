@@ -293,6 +293,19 @@ async def test_create_codex_chat_has_provider_native_contract(aiohttp_client, ch
     assert data["codex_thread_id"] is None
 
 
+async def test_codex_chat_without_a_model_follows_the_registry_default(aiohttp_client, chats_app, fake_ctx,
+                                                                      monkeypatch):
+    """No model named and no registry read yet: the chat is created with "" (the run asks the
+    live registry), not refused as an invalid model and not stamped with a hardcoded id."""
+    import codex_engine
+    monkeypatch.setattr(codex_engine, "default_model", lambda: "")
+    client = await aiohttp_client(chats_app)
+    resp = await client.post("/api/projects/myproject/chats", json={"provider": "codex"},
+                             headers=_auth(fake_ctx))
+    assert resp.status == 201
+    assert (await resp.json())["model"] == ""
+
+
 async def test_provider_registry_reports_codex_auth_models(aiohttp_client, chats_app, fake_ctx):
     async def provider_info():
         return {
@@ -321,6 +334,13 @@ async def test_chat_provider_cannot_be_changed_in_place(aiohttp_client, chats_ap
     tests/test_spec092_runtime_wiring.py for the case that actually SUCCEEDS with a
     compatible model, and for coverage that distinguishes this from the old hardcoded
     immutability rejection this test predates."""
+    # A stub registry: without it, a shell with CODEX_ENABLED=true started the real Codex
+    # app-server from this unit test and spent a request against the operator's login.
+    async def provider_info():
+        return {"provider": "codex", "enabled": True, "available": True, "authenticated": True,
+                "auth_type": "chatgpt", "models": [{"value": "gpt-x", "label": "GPT X", "default": True}],
+                "reasoning_levels": ["high"], "capabilities": {"chat": True}, "error": None}
+    fake_ctx["codex_provider_info"] = provider_info
     client = await aiohttp_client(chats_app)
     created = await client.post("/api/projects/myproject/chats", json={}, headers=_auth(fake_ctx))
     chat_id = (await created.json())["id"]
