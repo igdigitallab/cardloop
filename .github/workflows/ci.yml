@@ -45,10 +45,13 @@ jobs:
       # A provider-routing test (test_chat_sse.py::test_codex_chat_routes_thread...) assumes the
       # Codex provider flag is on, which a developer's own .env sets; a clean CI runner has no
       # .env, so set it here.
+      # faulthandler_timeout: a test running past 300 s dumps every thread's stack. On 2026-12-13
+      # the 3.11 job hung at 40 % until the 30-min job timeout cancelled it, with no word of which
+      # test or where; the whole suite takes ~4 min.
       - name: Run tests
         env:
           CODEX_ENABLED: "true"
-        run: env -u WEB_COOKIE_SECURE venv/bin/python -m pytest tests/ -q
+        run: env -u WEB_COOKIE_SECURE venv/bin/python -m pytest tests/ -q -o faulthandler_timeout=300
 
       - name: Dependency audit (non-blocking)
         run: |
