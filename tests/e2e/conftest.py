@@ -76,6 +76,9 @@ E2E_PROJECT_IDS.append("e2e-netdrop")
 # The progress-notes scenario (test_progress_notes.py).
 E2E_PROJECT_IDS.append("e2e-notes")
 
+# Text typed before the chat list loads (test_composer_early_typing.py).
+E2E_PROJECT_IDS.append("e2e-draft-early")
+
 
 def _free_port() -> int:
     """Binds to port 0 to let the OS pick a free one, then releases it. Small
@@ -426,6 +429,9 @@ def _trace_report(page) -> str:
         lines.append("send buttons: " + repr(page.evaluate(
             "() => [...document.querySelectorAll('.chat-send-btn')].map(b => b.className + (b.disabled ? ' [disabled]' : ''))")))
         lines.append("composers: %d, url: %s" % (page.locator(".chat-textarea").count(), page.url))
+        # The button also stays disabled with an empty composer: say which of the two it is.
+        lines.append("composer text: " + repr(page.evaluate(
+            "() => [...document.querySelectorAll('.chat-textarea')].map(t => t.value.slice(0, 80))")))
     except Exception as exc:                       # a FrameLocator, or a closed page
         lines.append(f"(no page state: {exc!r})")
     if log:

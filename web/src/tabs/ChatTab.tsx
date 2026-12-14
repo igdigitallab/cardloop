@@ -1641,6 +1641,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   // T1: "+" tools menu open flag (mobile composer).
   const [showToolsMenu, setShowToolsMenu] = useState(false)
   const [input, setInput] = useState('')
+  // The chat whose draft the composer holds: '' while the chat list is loading, null before mount.
+  const draftChatIdRef = useRef<string | null>(null)
+  // The draft restored from the per-project fallback key while no chat id was known.
+  const fallbackDraftRef = useRef('')
   const [streaming, setStreaming] = useState(false)
   const [error, setError] = useState('')
   const [changingModel, setChangingModel] = useState(false)
@@ -2610,11 +2614,22 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // an unrelated bubble in the next chat — clear alongside the message list.
     setExpandedToolGroups(new Set())
     // Restore any saved draft for this project+chat; fall back to empty string.
+    // Text TYPED while the chat list was still loading (no chat id yet) belongs to the chat the
+    // list resolves to: restoring that chat's draft over it erased it — '' for a chat without
+    // one — and Send stayed greyed out (tests/e2e/test_composer_early_typing.py). Only typed
+    // text is carried: the per-project fallback restored at mount may be text an earlier
+    // visit lost this same way, and it must not overwrite the chat's own draft. Once the chat
+    // is known the fallback key has no reader left, so it is dropped.
+    const resolvingChat = draftChatIdRef.current === '' && !!effectiveChatId
+    const typedBeforeChatKnown = resolvingChat && input !== fallbackDraftRef.current ? input : ''
+    draftChatIdRef.current = effectiveChatId
     try {
-      const savedDraft = localStorage.getItem(draftStorageKey(projectId, effectiveChatId || undefined))
-      setInput(savedDraft ?? '')
+      const savedDraft = localStorage.getItem(draftStorageKey(projectId, effectiveChatId || undefined)) ?? ''
+      if (!effectiveChatId) fallbackDraftRef.current = savedDraft
+      setInput(typedBeforeChatKnown || savedDraft)
+      if (resolvingChat) localStorage.removeItem(draftStorageKey(projectId))
     } catch {
-      setInput('')
+      setInput(typedBeforeChatKnown)
     }
     setStreaming(false)
     setError('')
