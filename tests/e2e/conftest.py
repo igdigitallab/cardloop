@@ -385,6 +385,7 @@ def logged_in_page(e2e_server, page):
     ui_state_path = e2e_server["app_dir"] / "data" / "ui_state.json"
     ui_state_path.unlink(missing_ok=True)
 
+    _track(page)
     page.goto(e2e_server["base_url"])
     page.fill("#password", e2e_server["password"])
     page.click("button.btn-primary[type=submit]")
@@ -398,12 +399,54 @@ def open_project(page, project_id: str) -> None:
     page.wait_for_selector(".chat-textarea", timeout=10_000)
 
 
+def _track(page) -> None:
+    """Records the page's requests and console so a timeout can say what the page was waiting
+    for. CI-only failures (the send button never enabled after a reload, Dec 2026) cannot be
+    reproduced locally, so the evidence has to come from the failing run's own log."""
+    t0 = time.monotonic()
+    log = {"pending": {}, "failed": [], "console": [], "errors": []}
+    page._e2e_trace = log
+
+    def _key(r):
+        return id(r)
+
+    page.on("request", lambda r: log["pending"].__setitem__(_key(r), (round(time.monotonic() - t0, 1), r.method, r.url)))
+    page.on("requestfinished", lambda r: log["pending"].pop(_key(r), None))
+    page.on("requestfailed", lambda r: (log["pending"].pop(_key(r), None),
+                                        log["failed"].append((round(time.monotonic() - t0, 1), r.url, r.failure))))
+    page.on("console", lambda m: log["console"].append((round(time.monotonic() - t0, 1), m.type, m.text[:300]))
+            if m.type in ("error", "warning") else None)
+    page.on("pageerror", lambda e: log["errors"].append(str(e)[:500]))
+
+
+def _trace_report(page) -> str:
+    log = getattr(page, "_e2e_trace", None)
+    lines = []
+    try:
+        lines.append("send buttons: " + repr(page.evaluate(
+            "() => [...document.querySelectorAll('.chat-send-btn')].map(b => b.className + (b.disabled ? ' [disabled]' : ''))")))
+        lines.append("composers: %d, url: %s" % (page.locator(".chat-textarea").count(), page.url))
+    except Exception as exc:                       # a FrameLocator, or a closed page
+        lines.append(f"(no page state: {exc!r})")
+    if log:
+        lines.append("still pending (started at s, method, url):")
+        lines += [f"  {t} {m} {u}" for t, m, u in sorted(log["pending"].values())]
+        lines.append("failed: " + repr(log["failed"][-10:]))
+        lines.append("console errors/warnings: " + repr(log["console"][-20:]))
+        lines.append("page errors: " + repr(log["errors"][-5:]))
+    return "\n".join(lines)
+
+
 def wait_composer_ready(page, timeout: int = 15_000) -> None:
     """Waits until a send would be taken: the composer is visible before the chat has loaded its
     history, and until then Enter is ignored (`composerReady` in ChatTab) — the Send button stays
     disabled, which is the operator's own cue. Busy, the primary button is Queue, enabled."""
     # locator(), not wait_for_selector(): send_chat also gets a FrameLocator (test_ext_open's embed frame)
-    page.locator(".chat-send-btn.btn-primary:not([disabled])").first.wait_for(timeout=timeout)
+    try:
+        page.locator(".chat-send-btn.btn-primary:not([disabled])").first.wait_for(timeout=timeout)
+    except Exception as exc:
+        raise AssertionError(f"the composer never became ready ({exc.__class__.__name__})\n"
+                             + _trace_report(page)) from exc
 
 
 def send_chat(page, text: str) -> None:
