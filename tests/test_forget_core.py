@@ -250,8 +250,22 @@ async def test_mutation_disabling_one_step_is_caught(world, monkeypatch, step):
 
 async def test_secure_delete_is_what_removes_the_index_tokens(world, monkeypatch):
     """Without FTS5 secure-delete the sentinel tokens would linger in the index; the engine's
-    purge must leave none even when the table is big enough to have segments."""
-    conn = sqlite3.connect(world.data / "search.db")
+    purge must leave none even when the table is big enough to have segments.
+
+    Every connection here starts with PRAGMA secure_delete OFF, as on a SQLite built without
+    SQLITE_SECURE_DELETE (python.org, macOS, uv builds; Debian's turns it on). With it off, the
+    indexer's own later writes moved cells holding the forgotten text and left stale copies in free
+    space, which the purge's secure-delete never saw: measured on SQLite 3.53.1, 2026-12-18. So
+    every search.db writer (search.get_db) must turn it on itself."""
+    import search as _search
+    real_connect = sqlite3.connect
+
+    def connect_secure_delete_off(*a, **kw):
+        c = real_connect(*a, **kw)
+        c.execute("PRAGMA secure_delete=OFF")
+        return c
+    monkeypatch.setattr(sqlite3, "connect", connect_secure_delete_off)
+    conn = _search.get_db(world.data / "search.db")   # the indexer's own writer, as in production
     for i in range(400):
         conn.execute("INSERT INTO docs (project_id, project_name, source, ts, ref, ref2, path, line, tier, title, body)"
                      " VALUES ('p','p','chat',0,'r','','/x/other.jsonl',0,'','',?)", (f"filler words number {i} alpha beta",))

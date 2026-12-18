@@ -386,6 +386,13 @@ To inspect the profile by hand: `secret get cloak-manager-token`, then
   pass: `DELETE FROM doc_rows/docs WHERE project_id=…` under `_get_search_lock()` with `secure_delete` +
   `wal_checkpoint(TRUNCATE)` + `VACUUM`, and it must run AFTER the files are gone. `search.py` re-indexes
   anything still on disk, so purging the index first only buys one scan cycle.
+- **`secure_delete` must be ON for every writer, not just the purge (2026-12-18).** SQLite's
+  `PRAGMA secure_delete` defaults to ON only where it was built with `SQLITE_SECURE_DELETE` (Debian/Ubuntu
+  system SQLite). python.org, macOS and uv builds (3.14.8 ships SQLite 3.53.1) default it OFF: the indexer's
+  later writes move cells that hold already-indexed text and leave stale copies in free pages, which the
+  purge's own secure-delete never touches, so forgotten text stayed readable in the `search.db` bytes.
+  `search.get_db` now turns it on; `test_secure_delete_is_what_removes_the_index_tokens` forces it OFF by
+  default so it goes red on any build.
 - **"Delete project" is a move, not a delete.** The trash route `shutil.move`s the cwd into `data/trash/`
   (+ sidecar JSON) and unbinds `topics.json`/`sessions.json`. The data survives until the trash entry is
   removed by hand.
