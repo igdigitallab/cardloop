@@ -7,6 +7,14 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Changed — Python dependencies to the latest stable releases (spec-101)
+- `claude-agent-sdk` floor 0.2.193 → 0.2.200: the bundled CLI goes from 2.1.346 to 2.1.353. No model
+  moves (all four aliases probed on the new CLI before the bump). The Codex SDK pin goes 0.177.4 →
+  0.179.0, and the floors of cryptography (51.0.1), multidict (7.3), pytest (9.2), pytest-asyncio (1.5),
+  playwright (1.66.1) and the rest move to their current releases.
+- CI tests Python 3.11 (the declared floor), 3.13 (what production runs) and 3.14; the e2e job runs on
+  3.13. 3.12 is no longer a separate job.
+
 ### Changed — the prompt layer, rebuilt for the current models (spec-100)
 - A request capture of a terminal session and a cockpit session on the same CLI showed the CLI's own
   system prompt, tools and parameters to be identical; the difference was the text the cockpit adds.

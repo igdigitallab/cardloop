@@ -1,5 +1,5 @@
 # Production runtime dependencies for Cardloop.
-# Python >= 3.11 required (developed and tested on 3.12).
+# Python >= 3.11 required (CI covers 3.11, 3.13 and 3.14; production runs 3.13).
 # Dev/test deps live in requirements-dev.txt.
 #
 # Install:  python -m venv venv && venv/bin/pip install -r requirements.txt
@@ -15,14 +15,15 @@
 # 2026-09-28) and new enough to serve Opus 5.5 without the CLAUDE_CLI_PATH override.
 # 0.2.193 bundles CLI 2.1.346 (no model change; the SDK writes option values as one
 # `--flag=value` token since 0.2.190).
-claude-agent-sdk>=0.2.193
+# 0.2.200 bundles CLI 2.1.353 (no model change; verify_model_aliases clean on it, 2026-12-18).
+claude-agent-sdk>=0.2.200
 
 # Codex Python SDK (beta). Exact pin is deliberate: published builds carry a
 # matching pinned Codex app-server/CLI runtime, so the adapter and protocol
 # models cannot drift independently. The import remains lazy and Codex stays
 # disabled unless CODEX_ENABLED=true.
-openai-codex==0.177.4
-openai-codex-cli-bin==0.177.4
+openai-codex==0.179.0
+openai-codex-cli-bin==0.179.0
 
 # aiohttp cockpit (web server + SSE).
 aiohttp==3.14.5
@@ -31,32 +32,32 @@ aiohttp==3.14.5
 APScheduler==3.11.3
 
 # Encrypted secret store (Fernet) + auth crypto.
-cryptography>=50.0.0
+cryptography>=51.0.1
 
 # Web Push (VAPID) — spec-053 Phase B browser push notifications.
-pywebpush>=2.3
+pywebpush>=2.5
 
 # .env loading.
-python-dotenv>=1.2.3
+python-dotenv>=1.2.4
 
 # Structured concurrency primitives used by the SDK and engine.
-anyio>=4.14.2
+anyio>=4.16.0
 
 # Terminal QR codes for --tunnel / LAN onboarding (spec-082 B). Pure Python — ASCII/
 # Unicode rendering only, no Pillow dependency needed.
-qrcode>=8.2
+qrcode>=8.3.1
 
 # Snowball stemmers — query-side morphology for the global search index (spec-090).
 # Pure Python, no C extension. OPTIONAL at runtime: search.py degrades to literal prefix
 # matching when it is absent, so an install that skips it still works, just with the old
 # recall (a Russian query in one grammatical case missing the other cases).
-snowballstemmer>=3
+snowballstemmer>=3.2.1
 
 # Security floors for TRANSITIVE dependencies. A plain `pip install -r requirements.txt`
 # keeps whatever an older venv already has (only-if-needed upgrade strategy), so these
 # lines are what actually upgrades a long-lived venv. Each floor is an OSV-clean
 # release (osv-scanner, 2026-10-07): multidict = aiohttp core, pyjwt = mcp (via the
 # Agent SDK), urllib3 = requests (via pywebpush).
-multidict>=6.9.1
+multidict>=7.3.0
 pyjwt>=2.15.1
-urllib3>=2.8.0
+urllib3>=2.8.1
