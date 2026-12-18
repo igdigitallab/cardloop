@@ -33,7 +33,11 @@ def test_web_ts_unit(rel, tmp_path):
         cwd=WEB, capture_output=True, text=True, timeout=120,
     )
     assert build.returncode == 0, build.stderr
-    run = subprocess.run(["node", "--test", str(tmp_path)], capture_output=True, text=True, timeout=120)
+    # The FILE, not its directory: Node 20 searched a directory argument for test files, Node 22+
+    # loads it as a module and fails with "Cannot find module". TAP named, not defaulted: from
+    # Node 23 the default reporter is "spec", whose summary the counts below cannot read.
+    run = subprocess.run(["node", "--test", "--test-reporter=tap", str(out)],
+                         capture_output=True, text=True, timeout=120)
     summary = run.stdout + run.stderr
     passed = int((re.search(r"^# pass (\d+)", summary, re.M) or [0, 0])[1])
     failed = int((re.search(r"^# fail (\d+)", summary, re.M) or [0, 1])[1])
