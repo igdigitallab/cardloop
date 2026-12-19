@@ -89,8 +89,12 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
   that treats "user line with string content" as "the operator said this" is wrong after a
   compaction: the feed (`_history_line_msg` → a `compact` row), `history_index._is_prompt_line`
   and the rotation digest all skip/label it. The window it fires at is the CLI's
-  (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, ~967K on a 1M model when unset); the meter's
-  `CONTEXT_WINDOW` follows it (`webapp._context_window_from_env`). A compaction also resets what
+  (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); the meter's `CONTEXT_WINDOW` follows it
+  (`webapp._context_window_from_env`). ⚠️ Unset is NOT the model's full window since CLI 2.1.346:
+  the CLI's "auto" default drops an Opus 5.5 session to 400K after its first reply (compaction at
+  ~367K) while the meter still divides by 1M. A fresh client's `get_context_usage()` says 967K —
+  measure AFTER one reply (2026-12-19: every chat from 2026-12-12 compacted at 361–381K, with the
+  window believed unset = 1M). `1M` keeps ~967K. A compaction also resets what
   the session was told with its turns (`engine.reset_turn_context`): the summary need not keep
   the card list. ⚠️ A smaller window is a cost knob with a price in continuity: at `500k` one
   instance compacted 52 times in 21 days, each time from ~467K to a 12–29K summary, in the
