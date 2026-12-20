@@ -27,6 +27,7 @@ function kindIcon(evt: TimelineEvent): string {
     case 'context_pack': return '🧠'
     case 'session_rotated':
     case 'auto_rotated': return '🔄'
+    case 'session_compacted': return '🗜'
     default:          return '•'
   }
 }
@@ -77,6 +78,11 @@ function eventDescription(evt: TimelineEvent): string {
     case 'session_rotated':
     case 'auto_rotated':
       return rotationDescription(evt)
+    case 'session_compacted': {
+      const fmtK = (n?: number | null) => (n ? `${Math.round(n / 1000)}K` : '—')
+      return (evt.trigger === 'manual' ? t['timeline.event_compacted_manual'] : t['timeline.event_compacted_auto'])
+        .replace('{pre}', fmtK(evt.pre_tokens)).replace('{post}', fmtK(evt.post_tokens))
+    }
     default:
       return evt.kind
   }

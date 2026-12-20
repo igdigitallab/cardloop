@@ -15411,8 +15411,10 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
 
         # spec-071: an operator-typed message opens a new auto-continue episode. spec-089 §1:
         # the synthetic Stop-agents turn is cockpit-internal too — not operator-typed, so it
-        # must not open a new episode either.
-        if not prompt.startswith(_BG_CONTINUE_PREFIX) and not prompt.startswith(_AGENT_STOP_PREFIX):
+        # must not open a new episode either; nor does a `/compact`, which says nothing to the
+        # agent (and the auto-compaction one is the cockpit's own).
+        if (not prompt.startswith(_BG_CONTINUE_PREFIX) and not prompt.startswith(_AGENT_STOP_PREFIX)
+                and not _is_compact_command(prompt)):
             _bg_continue_reset(session_key)
 
         # spec-071 env parity with the direct POST /chat path: resolve secret: references and
@@ -15796,6 +15798,8 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                 _buffered_event = event
             _live_ev = _live_turn_append(session_key, _buffered_event)
             _bus_publish(session_key, ({**_live_ev, **_cid} if _cid else _live_ev), persist=False)
+            if etype == "compact":
+                _context_warn_rearm(ctx, session_key)
             if etype == "text":
                 # Preserve the timeline text row the old coarse publish used to persist.
                 _timeline_append(session_key, {"kind": "text", "text": event["text"], "run_id": run_id, **_cid,
@@ -15880,22 +15884,26 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
 
     finally:
         ctx["running"].pop(session_key, None)
-        # Chain: if more items are queued for this session, fire the next one immediately.
-        try:
-            await _chat_queue_drain_one(ctx, session_key)
-        except Exception as _drain_exc:
-            print(f"[chat_queue] chain drain error for {session_key}: {_drain_exc}")
+        if _is_compact_command(item.get("text")):
+            _compact_inflight.pop(session_key, None)
         # Cost control parity with the direct /chat path: a drained turn that pushed context past
-        # the cap also auto-rotates (after the chain drain — skips as busy if another item took
-        # the slot; the bg-children guard inside _maybe_auto_rotate protects live sub-agents).
+        # the opt-in cap also queues a native `/compact` (_maybe_auto_rotate) — BEFORE the chain
+        # drain, so the compaction runs ahead of a message that was already waiting instead of
+        # letting it run on the bloated context first.
         if outcome == "ok" and locals().get("provider", "claude") == "claude" and _q_final_ctx_tokens:
             try:
                 _rot_proj = _find_project_by_id(ctx, _project_id or session_key)
                 if _rot_proj is not None:
                     await _maybe_auto_rotate(ctx, _rot_proj, session_key, _q_final_ctx_tokens,
-                                             opt_in=item.get("auto_rotate", False))
+                                             opt_in=item.get("auto_rotate", False),
+                                             chat_id=_resolved_chat_id, prompt=item.get("text"))
             except Exception as _ar_exc:
                 print(f"[chat_queue] post-turn auto-rotate error for {session_key}: {_ar_exc!r}")
+        # Chain: if more items are queued for this session, fire the next one immediately.
+        try:
+            await _chat_queue_drain_one(ctx, session_key)
+        except Exception as _drain_exc:
+            print(f"[chat_queue] chain drain error for {session_key}: {_drain_exc}")
         # spec-069 P2: a continuation turn that still has bg children running schedules the next one.
         _maybe_schedule_bg_continuation(ctx, session_key, _resolved_chat_id, _project_id)
         # spec-069 P3 (RC#3): after the continuation decision, reconcile stuck monitors from
@@ -17238,6 +17246,10 @@ async def api_project_chat(req: web.Request) -> web.Response:
                     "from_session": event.get("from_session"),
                     "text": event.get("text") or "",
                 })
+            elif etype == "compact":
+                # The session goes on from a summary: the context warning may fire again once it
+                # grows back (the feed and the meter learn of it from the bus record above).
+                _context_warn_rearm(ctx, session_key)
             elif etype == "model_info":
                 # FIX 1(e): forward model_info (fallback alert) to the cockpit client via SSE.
                 # Reuses the existing _send path — no new endpoints needed.
@@ -17307,24 +17319,25 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # spec-069 P3 (RC#3): after the continuation decision, reconcile stuck monitors from
         # the transcript. Placed AFTER _maybe_schedule_bg_continuation (RC#2 non-regression).
         _reconcile_monitors_from_transcript(ctx, session_key, project["id"])
+        # Cost control: if this turn pushed context past the opt-in cap, queue a native `/compact`
+        # so the tail can't keep re-billing a bloated prompt every turn (_maybe_auto_rotate). Runs
+        # after the sentinel is released and BEFORE the queue drain below, so the compaction goes
+        # ahead of a message that was already waiting. Guarded; never breaks teardown.
+        if (_provider_for_run == "claude" and _chat_run_ok
+                and _chat_final_ctx_tokens is not None):
+            try:
+                await _maybe_auto_rotate(ctx, project, session_key, _chat_final_ctx_tokens,
+                                         opt_in=_auto_rotate, chat_id=_active_chat_id_for_run,
+                                         prompt=prompt)
+            except Exception as _ar_exc:
+                print(f"[auto-rotate] post-turn trigger error: {_ar_exc!r}")
+
         # Spec-041 A3: snappy delivery — drain next queued chat item immediately on lock release.
         # Wrap in try/except so a drain failure never breaks the response teardown.
         try:
             await _chat_queue_drain_one(ctx, session_key)
         except Exception as _cqd_exc:
             print(f"[api_project_chat] chat queue drain error: {_cqd_exc}")
-
-        # Cost control: if this turn pushed context past the cap, auto-rotate WITH a handoff so the
-        # tail can't keep re-billing a bloated prompt every turn. Runs after the sentinel is released
-        # (the core re-acquires it) and after the queue drain (skips as busy if a queued item took the
-        # slot — rotate only when the conversation actually pauses). Guarded; never breaks teardown.
-        if (_provider_for_run == "claude" and _chat_run_ok
-                and _chat_final_ctx_tokens is not None):
-            try:
-                await _maybe_auto_rotate(ctx, project, session_key, _chat_final_ctx_tokens,
-                                         opt_in=_auto_rotate)
-            except Exception as _ar_exc:
-                print(f"[auto-rotate] post-turn trigger error: {_ar_exc!r}")
 
     return resp
 
@@ -17979,47 +17992,76 @@ async def _rotate_session_core(ctx: dict, project: dict, session_key: str, do_ha
 
 
 async def _maybe_auto_rotate(ctx: dict, project: dict, session_key: str, ctx_tokens: int,
-                             opt_in: bool = False) -> None:
-    """Post-turn auto-rotation: when a session's context crosses CONTEXT_ROTATE_AT, rotate it WITH
-    a handoff so the tail can't keep re-billing a bloated prompt every turn (the 490K monster the
-    audit found).  Default OFF per chat (opt_in=True enables — composer toggle, per-project);
-    CONTEXT_ROTATION stays the global kill-switch.  Reuses _rotate_session_core
-    so it inherits the dual-layer safety.  Emits a bus event so the cockpit can toast the rotation.
+                             opt_in: bool = False, chat_id: "str | None" = None,
+                             prompt: "str | None" = None) -> None:
+    """Post-turn auto-compaction of a Claude chat: when its context crosses CONTEXT_ROTATE_AT, put a
+    `/compact` at the head of the chat queue so the CLI compacts the SAME session with its own
+    summary. Default OFF per chat (opt_in=True enables — composer toggle); CONTEXT_ROTATION stays
+    the global kill-switch. The name is historical: this used to rotate to a NEW session with our
+    handoff digest, which kept less of what the next turns need (measured 2026-12-19 on five real
+    compaction points: 69% vs 92% of continuation facts recalled; GOTCHAS §Misc). Our handoff
+    stays for switching engines, where a native summary cannot travel.
 
-    Called from api_project_chat's finally AFTER the running sentinel is released, so the core can
-    re-acquire it.  Best-effort: never raises into the caller; skips silently if a new turn already
-    grabbed the slot (busy) or if the handoff/clear path errors."""
+    Called after the turn released its running sentinel. Best-effort: never raises into the
+    caller. Three guards keep it from compacting twice in a row: the turn that just ended was
+    itself a `/compact`; a `/compact` is already queued; the queued item carries
+    auto_rotate=False, so its own end never re-arms this (and the engine reports the
+    post-compaction size for that turn)."""
     try:
         if not (CONTEXT_ROTATION and opt_in):
             return
         if not ctx_tokens or ctx_tokens < CONTEXT_ROTATE_AT:
             return
-        # Never rotate under live background children: _rotate_session_core clears monitors and
-        # evicts the live client, which would SIGTERM a still-working Workflow/agent (the f9d60d
-        # death class). The post-turn hook fires again on the next turn, so rotation just waits
-        # for a quiet turn end.
-        if _has_live_agent_monitors(session_key):
-            print(f"[auto-rotate] skipped {session_key}: background children still running")
+        if _is_compact_command(prompt):
             return
-        result = await _rotate_session_core(ctx, project, session_key, do_handoff=True,
-                                            trigger="auto", context_tokens=ctx_tokens)
-        if result.get("busy"):
-            print(f"[auto-rotate] skipped {session_key}: a turn is already in flight")
+        if time.time() - _compact_inflight.get(session_key, 0.0) < _COMPACT_INFLIGHT_MAX_SEC:
+            return  # queued by an earlier turn and not finished yet (queued OR already running)
+        if any(_is_compact_command(it.get("text")) for it in _chat_queue_get(session_key)):
             return
-        if result.get("reset"):
-            print(f"[auto-rotate] rotated {session_key} at {ctx_tokens} tok "
-                  f"(>= {CONTEXT_ROTATE_AT}), handoff={result.get('handoff')}")
-            # Live toast only — the durable timeline record is emitted by _rotate_session_core
-            # as kind:"session_rotated" (persist=False here avoids a duplicate timeline entry).
-            _bus_publish(session_key, {
-                "kind": "auto_rotated",
-                "source": "chat",
-                "context_tokens": ctx_tokens,
-                "threshold": CONTEXT_ROTATE_AT,
-                "handoff": bool(result.get("handoff")),
-            }, persist=False)
+        item = _chat_queue_enqueue(session_key, "/compact", chat_id=chat_id,
+                                   project_id=project.get("id"), auto_rotate=False, front=True)
+        if item is None:
+            print(f"[auto-compact] skipped {session_key}: chat queue is full")
+            return
+        _compact_inflight[session_key] = time.time()
+        print(f"[auto-compact] queued /compact for {session_key} at {ctx_tokens} tok "
+              f"(>= {CONTEXT_ROTATE_AT})")
+        _bus_publish(session_key, {
+            "kind": "auto_compact",
+            "source": "chat",
+            "context_tokens": ctx_tokens,
+            "threshold": CONTEXT_ROTATE_AT,
+            **({"chat_id": chat_id} if chat_id else {}),
+        }, persist=False)
+        _spawn_bg(_chat_queue_redrain_soon(ctx, session_key))
     except Exception as exc:
-        print(f"[auto-rotate] failed for {session_key} (non-blocking): {exc!r}")
+        print(f"[auto-compact] failed for {session_key} (non-blocking): {exc!r}")
+
+
+# session_key -> when _maybe_auto_rotate queued a `/compact` that has not finished executing. The
+# queue alone cannot say "a compaction is pending": the drain removes the item the moment it starts
+# it, and a turn that ends while it runs (a direct send that slipped in, a message drained ahead of
+# it) would queue a second one — a summary of the summary. Cleared when the queued item's turn
+# ends; the age cap only keeps a lost clear from disabling auto-compaction for good.
+_compact_inflight: "dict[str, float]" = {}
+_COMPACT_INFLIGHT_MAX_SEC = 900
+
+
+def _context_warn_rearm(ctx: dict, session_key: str) -> None:
+    """A compaction shrank the session: its one-shot context warning may fire again later (a reset
+    re-arms it the same way, in _rotate_session_core)."""
+    try:
+        _cw = ctx.get("context_warned")
+        if _cw is not None:
+            _cw.discard(session_key)
+    except Exception:
+        pass
+
+
+def _is_compact_command(text: "str | None") -> bool:
+    """True for a `/compact` prompt (with or without instructions after it)."""
+    first = (text or "").strip().split(maxsplit=1)
+    return bool(first) and first[0] == "/compact"
 
 
 # ─────────────────────────── Session context (session-context) ─────────────

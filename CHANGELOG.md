@@ -7,6 +7,22 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Changed — a Claude chat compacts in place instead of starting over
+- The ↺ button of a Claude chat now offers "Compact this session": a `/compact` that keeps the
+  session and lets the working model summarize the whole context, recent messages kept verbatim.
+  On five real compaction points the CLI's summary kept 92% of the facts the next turns needed,
+  against 69% for a new session seeded with the cockpit's handoff digest (75% vs 54% on what the
+  continuation actually used); the digest lost mostly why things had failed and the operator's own
+  instructions. "New session (blank)" stays, and Codex/Grok chats keep the handoff digest, which is
+  also what an engine switch carries.
+- The opt-in auto-rotate toggle becomes "Auto-compact at 750K": past the threshold it queues a
+  `/compact` after the turn rather than rotating to a new session.
+- A compaction shows the moment it happens — the CLI's own auto-compaction too: the divider in the
+  feed, the context meter dropping to the size after it, and a timeline row with both sizes. A
+  compaction in the middle of a turn no longer leaves the meter at the size before it.
+- `CLAUDE_CODE_AUTO_COMPACT_WINDOW` documentation: since CLI 2.1.346 an unset value is the CLI's
+  "auto" window (400K for Opus 5.5, compaction at ~367K), not the model's 1M; set `1M` for that.
+
 ### Changed — Python dependencies to the latest stable releases (spec-101)
 - `claude-agent-sdk` floor 0.2.193 → 0.2.200: the bundled CLI goes from 2.1.346 to 2.1.353. No model
   moves (all four aliases probed on the new CLI before the bump). The Codex SDK pin goes 0.177.4 →

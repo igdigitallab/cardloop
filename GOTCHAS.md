@@ -94,7 +94,25 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
   the CLI's "auto" default drops an Opus 5.5 session to 400K after its first reply (compaction at
   ~367K) while the meter still divides by 1M. A fresh client's `get_context_usage()` says 967K —
   measure AFTER one reply (2026-12-19: every chat from 2026-12-12 compacted at 361–381K, with the
-  window believed unset = 1M). `1M` keeps ~967K. A compaction also resets what
+  window believed unset = 1M). `1M` keeps ~967K.
+- **A Claude chat compacts in place; our handoff digest is for engine switches (2026-12-19).** The ↺
+  button of a Claude chat runs `/compact` and the opt-in auto-rotate toggle queues one
+  (`_maybe_auto_rotate`, three guards against compacting twice), instead of a new session seeded
+  with `_build_handoff`. Measured on five real compaction points: the CLI's summary kept 92% of
+  the facts the next turns needed (75% of what they actually used) against 69% (54%) for the
+  digest, which loses WHY things failed and the operator's own instructions. The digest and
+  `handoff.py` stay for Codex/Grok chats and runtime switches, where a native summary cannot
+  travel. The engine turns the CLI's `compact_boundary` into a `compact` record (feed divider
+  live, meter to `post_tokens`, `session_compacted` timeline row) and resets the turn's MAX usage
+  — before that a mid-turn compaction kept reporting the pre-compaction peak. ⚠️ Three traps a
+  review found: (1) the queue cannot say "a compaction is pending" — the drain removes the item as
+  it starts it, so a turn ending meanwhile queued a SECOND `/compact` (a summary of the summary);
+  `_compact_inflight` covers it, and auto-compaction is queued BEFORE the post-turn drain so it runs
+  ahead of a waiting message; (2) a `/compact` turn writes no assistant line, so
+  `transcript_stats` must read the `compact_boundary` line's `postTokens`, or the post-turn history
+  read puts the meter back at the pre-compaction size; (3) a `/compact` on a chat with no session
+  gets the context pack / a handoff prepended and stops being a command — the modal disables it
+  there. Eval: `docs/internal/audits/2026-12-19-compaction-vs-rotation/`. A compaction also resets what
   the session was told with its turns (`engine.reset_turn_context`): the summary need not keep
   the card list. ⚠️ A smaller window is a cost knob with a price in continuity: at `500k` one
   instance compacted 52 times in 21 days, each time from ~467K to a 12–29K summary, in the

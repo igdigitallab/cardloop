@@ -258,3 +258,30 @@ async def test_session_history_does_not_block_other_requests(
     assert [m["text"] for m in body["messages"] if m["role"] == "user"] == ["message 0"]
     assert body["context_tokens"] == 1
     assert sdk.is_dir()
+
+
+def _jl(path: Path, rows: list) -> None:
+    with open(path, "a", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+
+
+def test_a_compaction_resets_the_context_to_the_size_after_it(tmp_path):
+    """A `/compact` turn writes no assistant line. Without reading the boundary the size stayed at
+    the last pre-compaction turn, so the post-turn history read put the meter (and the warning
+    banners) back at 612K a second after the live record had dropped it to 14K."""
+    f = tmp_path / "s.jsonl"
+    usage = {"input_tokens": 12, "cache_read_input_tokens": 611_988, "cache_creation_input_tokens": 0}
+    _jl(f, [{"type": "user", "message": {"role": "user", "content": "big work"}},
+            {"type": "assistant", "timestamp": "2026-12-19T10:00:00Z",
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}], "usage": usage}}])
+    assert ts.stats(f)["context_tokens"] == 612_000
+    _jl(f, [{"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted",
+             "compactMetadata": {"trigger": "manual", "preTokens": 612_000, "postTokens": 14_000}},
+            {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "This session…"}}])
+    assert ts.stats(f)["context_tokens"] == 14_000        # read incrementally from the cache
+    ts._CACHE.clear()
+    assert ts.stats(f)["context_tokens"] == 14_000        # and from byte 0
+    usage2 = {"input_tokens": 10, "cache_read_input_tokens": 20_990, "cache_creation_input_tokens": 0}
+    _jl(f, [{"type": "assistant", "message": {"role": "assistant", "content": [], "usage": usage2}}])
+    assert ts.stats(f)["context_tokens"] == 21_000        # the next real turn wins again

@@ -67,6 +67,9 @@ E2E_PROJECT_IDS += ["e2e-reset", "e2e-older-session", "e2e-reset-click"]
 # A native compaction in the feed: a divider, not an operator bubble (test_history_compaction.py).
 E2E_PROJECT_IDS.append("e2e-compact")
 
+# The reset button of a Claude chat runs /compact in place (test_compact_now.py).
+E2E_PROJECT_IDS.append("e2e-compactnow")
+
 # Project tabs mount on first open (test_lazy_project_tabs.py); these get turns sent to them.
 E2E_PROJECT_IDS += ["e2e-lazy-probe", "e2e-lazy-busy"]
 

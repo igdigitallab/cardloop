@@ -874,17 +874,37 @@ async def test_result_frame_carries_cost_thresholds(aiohttp_client, tmp_path, pr
 
 
 async def test_auto_rotate_fires_above_cap(aiohttp_client, tmp_path, project_dir):
-    """Context >= cap + CONTEXT_ROTATION on + chat OPTED IN (auto_rotate) → session cleared, handoff, bus event."""
+    """Context >= cap + CONTEXT_ROTATION on + chat OPTED IN (auto_rotate) → a native `/compact` is
+    queued at the head of the chat queue: the SAME session goes on, no handoff digest is built,
+    and an auto_compact bus event tells the chat. (Before 2026-12-19 this rotated to a new
+    session with our handoff, which recalled 69% of continuation facts against 92% for the
+    CLI's own summary — GOTCHAS §Misc.)"""
+    ran: list = []
+    enqueued: list = []
+    real_enqueue = _webapp._chat_queue_enqueue
+
     async def fake_engine(**kwargs):
+        ran.append(kwargs.get("prompt"))
         yield {"type": "text", "text": "hello"}
         yield {"type": "result", "session_id": "sess-big", "context_tokens": 300000}
 
+    def spy_enqueue(*a, **kw):
+        item = real_enqueue(*a, **kw)
+        enqueued.append(dict(item or {}))
+        return item
+
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     bus_events: list = []
+    queue: dict = {}
+    handoff = AsyncMock(return_value="prior summary")
     with patch.object(_webapp, "CONTEXT_ROTATION", True), \
          patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
          patch.object(_webapp, "_QUEUE", {}), \
-         patch.object(_webapp, "_build_handoff", AsyncMock(return_value="prior summary")), \
+         patch.object(_webapp, "_CHAT_QUEUE", queue), \
+         patch.object(_webapp, "_compact_inflight", {}), \
+         patch.object(_webapp, "_chat_queue_redrain_soon", AsyncMock()), \
+         patch.object(_webapp, "_chat_queue_enqueue", spy_enqueue), \
+         patch.object(_webapp, "_build_handoff", handoff), \
          patch.object(_webapp, "_build_session_title", AsyncMock(return_value="Title")), \
          patch.object(_webapp, "_bus_publish", side_effect=lambda sk, ev, **kw: bus_events.append(ev)):
         app = _make_app(ctx)
@@ -894,17 +914,103 @@ async def test_auto_rotate_fires_above_cap(aiohttp_client, tmp_path, project_dir
                                  headers=_auth_headers(ctx))
         assert resp.status == 200
         await _read_sse(resp)
+        for _ in range(30):
+            if len(ran) >= 2 and not ctx["running"].get(SESSION_KEY):
+                break
+            await asyncio.sleep(0.1)
 
-    assert SESSION_KEY not in ctx["sessions"], "session must be cleared by auto-rotate"
-    assert ctx["pending_handoff"].get(SESSION_KEY) == "prior summary", "handoff must be stored"
-    assert any(e.get("kind") == "auto_rotated" for e in bus_events), (
-        f"an auto_rotated bus event must be published, got: {[e.get('kind') for e in bus_events]}"
-    )
-    # A durable session_rotated record must also reach the timeline, tagged auto + the context size.
-    rotated = [e for e in bus_events if e.get("kind") == "session_rotated"]
-    assert rotated, "a durable session_rotated event must be emitted for the Activity feed"
-    assert rotated[0]["trigger"] == "auto"
-    assert rotated[0]["context_tokens"] == 300000
+    assert ctx["sessions"].get(SESSION_KEY) == "sess-big", "the session must go on — compaction keeps it"
+    handoff.assert_not_awaited()
+    assert SESSION_KEY not in ctx["pending_handoff"]
+    # The /compact goes to the head of the queue and drains at once, as its own turn.
+    assert [(e["text"], e["auto_rotate"]) for e in enqueued] == [("/compact", False)]
+    assert ran == ["do big work", "/compact"], ran
+    compacts = [e for e in bus_events if e.get("kind") == "auto_compact"]
+    assert compacts and compacts[0]["context_tokens"] == 300000
+    assert not any(e.get("kind") in ("auto_rotated", "session_rotated") for e in bus_events)
+
+
+async def test_auto_compact_never_follows_a_compact_or_doubles_one(tmp_path, project_dir):
+    """The turn that just ran WAS the compaction, or one is already queued → nothing is queued."""
+    project = {"id": "myproject", "cwd": str(project_dir)}
+    queue: dict = {}
+    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
+         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
+         patch.object(_webapp, "_CHAT_QUEUE", queue), \
+         patch.object(_webapp, "_compact_inflight", {}), \
+         patch.object(_webapp, "_chat_queue_redrain_soon", AsyncMock()), \
+         patch.object(_webapp, "_bus_publish"):
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 300000, opt_in=True,
+                                         prompt="/compact")
+        assert not queue.get(SESSION_KEY)
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 300000, opt_in=True,
+                                         chat_id="c1", prompt="keep going")
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 310000, opt_in=True,
+                                         chat_id="c1", prompt="and more")
+    assert [(i["text"], i.get("chat_id")) for i in queue[SESSION_KEY]] == [("/compact", "c1")]
+
+
+async def test_auto_compact_runs_once_and_ahead_of_a_waiting_message(aiohttp_client, tmp_path, project_dir):
+    """Review finding (2026-12-19), reproduced: a follow-up queued during a big turn used to drain
+    BEFORE the auto-queued `/compact` (it ran on the bloated context), and its own post-turn check
+    then queued a SECOND `/compact` while the first was running — a summary of the summary. Now the
+    compaction is queued before the drain and an in-flight marker covers a running one."""
+    ran = []
+
+    async def fake_engine(**kw):
+        p = kw["prompt"]
+        ran.append(p)
+        await asyncio.sleep(0.05)
+        if p.strip() == "/compact":
+            yield {"type": "compact", "trigger": "manual", "pre_tokens": 300000, "post_tokens": 14000}
+            yield {"type": "result", "session_id": "sess-big", "context_tokens": 14000}
+        else:
+            # The session is big until it has been compacted, small after.
+            size = 20000 if "/compact" in ran else 300000
+            yield {"type": "text", "text": "hello"}
+            yield {"type": "result", "session_id": "sess-big", "context_tokens": size}
+
+    ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
+    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
+         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
+         patch.object(_webapp, "_QUEUE", {}), \
+         patch.object(_webapp, "_CHAT_QUEUE", {}), \
+         patch.object(_webapp, "_compact_inflight", {}), \
+         patch.object(_webapp, "_bus_publish", lambda *a, **k: None):
+        app = _make_app(ctx)
+        client = await aiohttp_client(app)
+        _webapp._chat_queue_enqueue(SESSION_KEY, "follow-up", project_id="myproject", auto_rotate=True)
+        resp = await client.post("/api/projects/myproject/chat",
+                                 json={"prompt": "turn A", "auto_rotate": True},
+                                 headers=_auth_headers(ctx))
+        await _read_sse(resp)
+        for _ in range(60):
+            if len(ran) >= 3 and not ctx["running"].get(SESSION_KEY):
+                break
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(0.6)  # past _chat_queue_redrain_soon: nothing more may run
+        assert ran == ["turn A", "/compact", "follow-up"], ran
+        assert not _webapp._compact_inflight, "the marker is cleared once the compaction turn ends"
+
+
+async def test_a_running_compaction_blocks_another(tmp_path, project_dir):
+    """The drain takes the item out of the queue the moment it starts it: the queue alone cannot
+    say a compaction is pending."""
+    project = {"id": "myproject", "cwd": str(project_dir)}
+    queue: dict = {}
+    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
+         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
+         patch.object(_webapp, "_CHAT_QUEUE", queue), \
+         patch.object(_webapp, "_compact_inflight", {}), \
+         patch.object(_webapp, "_chat_queue_redrain_soon", AsyncMock()), \
+         patch.object(_webapp, "_bus_publish"):
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 300000, opt_in=True, prompt="a")
+        queue[SESSION_KEY].clear()                      # the drain started it
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 300000, opt_in=True, prompt="b")
+        assert not queue[SESSION_KEY]
+        _webapp._compact_inflight[SESSION_KEY] -= _webapp._COMPACT_INFLIGHT_MAX_SEC + 1  # a lost clear
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 300000, opt_in=True, prompt="c")
+        assert [i["text"] for i in queue[SESSION_KEY]] == ["/compact"]
 
 
 async def test_auto_rotate_default_off_when_field_absent(aiohttp_client, tmp_path, project_dir):
@@ -932,8 +1038,8 @@ async def test_auto_rotate_default_off_when_field_absent(aiohttp_client, tmp_pat
         await _read_sse(resp)
 
     assert SESSION_KEY in ctx["sessions"], "default OFF: session must NOT rotate when the field is absent"
-    assert not any(e.get("kind") == "auto_rotated" for e in bus_events), (
-        "no auto_rotated bus event when the chat did not opt in (default-OFF opt-in semantics)"
+    assert not any(e.get("kind") in ("auto_rotated", "auto_compact") for e in bus_events), (
+        "no auto-compaction when the chat did not opt in (default-OFF opt-in semantics)"
     )
 
 
@@ -960,40 +1066,8 @@ async def test_auto_rotate_explicit_opt_out(aiohttp_client, tmp_path, project_di
         await _read_sse(resp)
 
     assert SESSION_KEY in ctx["sessions"], "session must NOT be cleared when the chat opted out"
-    assert not any(e.get("kind") == "auto_rotated" for e in bus_events), (
-        "no auto_rotated bus event when the chat explicitly opted out"
-    )
-
-
-async def test_auto_rotate_skips_under_live_bg_children(aiohttp_client, tmp_path, project_dir):
-    """Above the cap but background children are still running → rotation must be deferred
-    (rotating would clear monitors and SIGTERM live sub-agents — the f9d60d death class)."""
-    async def fake_engine(**kwargs):
-        yield {"type": "text", "text": "hello"}
-        yield {"type": "result", "session_id": "sess-busy-bg", "context_tokens": 300000}
-
-    ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
-    bus_events: list = []
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
-         patch.object(_webapp, "_QUEUE", {}), \
-         patch.object(_webapp, "_has_live_agent_monitors", return_value=True), \
-         patch.object(_webapp, "_build_handoff", AsyncMock(return_value="prior summary")), \
-         patch.object(_webapp, "_build_session_title", AsyncMock(return_value="Title")), \
-         patch.object(_webapp, "_bus_publish", side_effect=lambda sk, ev, **kw: bus_events.append(ev)):
-        app = _make_app(ctx)
-        client = await aiohttp_client(app)
-        # Opt in explicitly so the ONLY thing blocking rotation is the live-bg-children guard,
-        # not the default-OFF opt-in (which would make this test pass for the wrong reason).
-        resp = await client.post("/api/projects/myproject/chat",
-                                 json={"prompt": "do big work", "auto_rotate": True},
-                                 headers=_auth_headers(ctx))
-        assert resp.status == 200
-        await _read_sse(resp)
-
-    assert SESSION_KEY in ctx["sessions"], "session must survive while bg children are running"
-    assert not any(e.get("kind") == "auto_rotated" for e in bus_events), (
-        "no auto_rotated bus event while background children are still running"
+    assert not any(e.get("kind") in ("auto_rotated", "auto_compact") for e in bus_events), (
+        "no auto-compaction when the chat explicitly opted out"
     )
 
 

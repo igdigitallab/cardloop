@@ -197,9 +197,11 @@ def test_reset_clicked_in_an_open_chat_never_shows_an_older_session(logged_in_pa
         .map(e => e.classList.contains('chat-session-break') ? 'BREAK:' + e.dataset.prevSession
              : ((e.textContent || '').match(/(older|cur)-q-\\d{4}/) || ['?'])[0])"""
     page.click(".chat-session-reset:visible")
-    page.get_by_role("button", name="New session + handoff").click()
+    # A Claude chat offers /compact (same session) or a blank reset; the feed is emptied the same
+    # way for any reset, so the blank one exercises the race this test is about.
+    page.get_by_role("button", name="New session (blank)").click()
     seen = []
-    for _ in range(200):  # the handoff path takes a few seconds; poll through all of it
+    for _ in range(200):  # poll through the whole reset
         page.wait_for_timeout(100)
         seen.append(page.evaluate(order_js))
         if seen[-1] and seen[-1][-1] == f"BREAK:{ended}":

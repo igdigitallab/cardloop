@@ -1192,6 +1192,30 @@ def _model_fallback_event(msg, requested: "str | None") -> "dict | None":
     }
 
 
+def _compact_event(msg) -> "dict | None":
+    """A `compact` engine event for the CLI's `compact_boundary` system message, or None.
+
+    The CLI sends it when it has replaced the conversation with a summary in the SAME session:
+    its own auto-compaction (trigger `auto`, at the CLAUDE_CODE_AUTO_COMPACT_WINDOW threshold,
+    possibly in the middle of a turn) or a `/compact` (trigger `manual`). Field names are the
+    CLI's wire names (`compact_metadata.pre_tokens` / `post_tokens`)."""
+    if getattr(msg, "subtype", None) != "compact_boundary":
+        return None
+    data = msg.data if isinstance(getattr(msg, "data", None), dict) else {}
+    meta = data.get("compact_metadata") if isinstance(data.get("compact_metadata"), dict) else {}
+
+    def _tokens(key: str) -> "int | None":
+        v = meta.get(key)
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+    return {
+        "type": "compact",
+        "trigger": str(meta.get("trigger") or "auto"),
+        "pre_tokens": _tokens("pre_tokens"),
+        "post_tokens": _tokens("post_tokens"),
+    }
+
+
 def _subagent_text_events(msg, tool_to_task: dict, counts: dict,
                           notes: bool = True) -> "list[dict]":
     """spec-085 Phase 3: map a sub-agent AssistantMessage to subagent/text engine events.
@@ -4573,6 +4597,27 @@ async def run_engine(  # type: ignore[return]
                         except Exception:
                             pass
                         yield _fb
+                elif msg.subtype == "compact_boundary":
+                    _cev = _compact_event(msg)
+                    if _cev is not None:
+                        # From here the session goes on from the summary. The turn's size is the
+                        # MAX usage seen, so without this reset a mid-turn auto-compaction kept
+                        # reporting the pre-compaction peak, and a `/compact` turn (no assistant
+                        # message at all) left the meter where it was.
+                        _turn_max_pt = None
+                        if _cev.get("post_tokens") is not None:
+                            last_ctx_tokens = _cev["post_tokens"]
+                        print(f"[compact] {session_key}: {_cev['trigger']} "
+                              f"{_cev.get('pre_tokens')} -> {_cev.get('post_tokens')} tokens")
+                        try:
+                            if _timeline_append_cb:
+                                _timeline_append_cb(session_key, {
+                                    "kind": "session_compacted", "trigger": _cev["trigger"],
+                                    "pre_tokens": _cev.get("pre_tokens"),
+                                    "post_tokens": _cev.get("post_tokens")})
+                        except Exception:
+                            pass
+                        yield _cev
                 else:
                     # Other SystemMessage subtypes remain silent toward the UI, but a NEW
                     # subtype from a newer CLI must not vanish from observability entirely —

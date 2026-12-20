@@ -29,6 +29,10 @@ Script selection is a marker substring in the prompt (checked in order below):
                  flight — e.g. that Stop stays reachable)
   "e2e:text"  -> three text_delta chunks + a final text + result (tests plain
                  streaming: no duplicate/chopped bubbles)
+  "e2e:bigctx" -> one reply whose result reports a 612K context (a session ready to compact)
+  "/compact"  -> what the real engine emits for a native /compact: a `compact` event (612K ->
+                 14K), a silent stretch, then the CLI's transcript lines (boundary, summary,
+                 local-command stdout) and a result that reports the size after it
   anything else -> one short text + result (default ack, e.g. queued busy-path sends)
 
 Event schema mirrors engine.py's real contract exactly (see its "ENGINE" docstring):
@@ -204,6 +208,52 @@ async def run_engine(
             {"type": "text", "text": text},
         ])
         yield {"type": "result", "session_id": sid, "cost_usd": 0.0}
+        return
+
+    if "e2e:bigctx" in prompt:
+        text = "e2e big context reply."
+        yield {"type": "text", "text": text}
+        try:  # the usage the real CLI writes, so a history read also sees the 612K
+            path = _transcript_path(cwd, sid)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            usage = {"input_tokens": 12, "cache_read_input_tokens": 611_988,
+                     "cache_creation_input_tokens": 0, "output_tokens": 5}
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "user", "timestamp": now_iso,
+                                    "message": {"role": "user", "content": prompt}}) + "\n")
+                f.write(json.dumps({"type": "assistant", "timestamp": now_iso,
+                                    "message": {"role": "assistant", "model": "claude-opus-5-5",
+                                                "content": [{"type": "text", "text": text}],
+                                                "usage": usage}}) + "\n")
+        except Exception:
+            pass
+        yield {"type": "result", "session_id": sid, "cost_usd": 0.0, "context_tokens": 612_000}
+        return
+
+    if prompt.strip() == "/compact":
+        await asyncio.sleep(_DELTA_GAP_SEC)
+        yield {"type": "compact", "trigger": "manual", "pre_tokens": 612_000, "post_tokens": 14_000}
+        # The divider has to come from the stream: the transcript is written only after this.
+        await asyncio.sleep(_SLOW_GAP_SEC)
+        try:
+            path = _transcript_path(cwd, sid)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            lines = [
+                {"type": "system", "subtype": "compact_boundary", "timestamp": now_iso,
+                 "compactMetadata": {"trigger": "manual", "preTokens": 612_000, "postTokens": 14_000}},
+                {"type": "user", "isCompactSummary": True, "timestamp": now_iso,
+                 "message": {"content": "This session is being continued from a previous "
+                                        "conversation.\n\nE2E_COMPACT_SUMMARY: the big context work."}},
+                {"type": "user", "timestamp": now_iso,
+                 "message": {"content": "<local-command-stdout>Compacted </local-command-stdout>"}},
+            ]
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("\n".join(json.dumps(x) for x in lines) + "\n")
+        except Exception:
+            pass
+        yield {"type": "result", "session_id": sid, "cost_usd": 0.0, "context_tokens": 14_000}
         return
 
     if "e2e:toolonly" in prompt:

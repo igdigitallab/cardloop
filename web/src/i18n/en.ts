@@ -166,6 +166,8 @@ export const en = {
   'timeline.event_rotated_manual': 'Session rotated manually',
   'timeline.rotated_handoff': ' · handoff saved',
   'timeline.rotated_no_handoff': ' · no handoff',
+  'timeline.event_compacted_auto': 'Context compacted by the CLI — {pre} → {post}, same session',
+  'timeline.event_compacted_manual': 'Context compacted (/compact) — {pre} → {post}, same session',
   'timeline.live_badge': 'live',
 
   // ── Project header / rename ──────────────────────────────────
@@ -675,8 +677,8 @@ export const en = {
 
   // ── Auto-rotate toggle (spec-059 / T3) ──────────────────────────
   'chat.autorotate_label': 'Auto-rotate',
-  'chat.autorotate_toggle': 'Auto-rotate at 280K',
-  'chat.autorotate_hint': 'Caps cost: auto-compacts the session with a handoff once it passes 280K tokens. Off by default — enable it per project when you want to bound spend. The choice is remembered per project.',
+  'chat.autorotate_toggle': 'Auto-compact at {at}',
+  'chat.autorotate_hint': 'Caps cost: once the context passes this size, a /compact runs after the turn and the SAME session goes on from the model\'s own summary. Off by default; the CLI also compacts by itself near its window (CLAUDE_CODE_AUTO_COMPACT_WINDOW). Remembered per chat.',
 
   // ── Composer "+" tools menu ──────────────────────────────────────
   'chat.tools_menu_aria': 'Open tools menu',
@@ -819,7 +821,7 @@ export const en = {
   'chat.session_bar_tip': 'Actual session context size: {tokens} tokens (full prompt sent each turn). There is an incompressible base floor — Claude Code system prompt + tools + CLAUDE.md + memory — that stays even after /reset. Amber from 75% of window · Red from 90% of window. The session is NEVER auto-reset; native auto-compact fires near the limit and compacts in place keeping the session.',
   // Reset button label + tooltip (Spec-040: button is icon-only; this stays as aria-label)
   'chat.reset_session_btn': '↺ Reset session',
-  'chat.reset_session_tip': 'Reset session — start a fresh context (a brief handoff summary is saved). Use when context is full or a clean slate is needed.',
+  'chat.reset_session_tip': 'Compact this session or start a fresh one. Use when the context is large or a clean slate is needed.',
   // Spec-040: secondary stats folded into the token-count tooltip (one line each)
   'chat.session_bar_messages': '💬 {n} messages in this session',
   'chat.session_bar_delta': '↕ {delta} tokens since last turn',
@@ -839,6 +841,11 @@ export const en = {
   'chat.ctx_warn_approaching': '⚠ Context ~{nK}K — getting expensive (every turn re-bills it). Consider resetting.',
   'chat.ctx_warn_critical': '⚠ Context {nK}K — at the cost cap; the session auto-rotates soon (a handoff is kept). Reset now to control it.',
   'chat.auto_rotate_toast': 'Session auto-rotated to control cost — context carried via handoff',
+  'chat.auto_compact_toast': 'Context passed the auto-compact size — compacting this session next',
+  'chat.reset_modal_title_claude': 'Compact or start over',
+  'chat.reset_modal_lead_claude': 'Compacting keeps this session: the agent replaces the earlier conversation with its own summary and goes on.',
+  'chat.compact_now': 'Compact this session',
+  'chat.compact_now_hint': 'Runs /compact: same session, the model summarizes the whole context and keeps the recent messages verbatim. Keeps more of what the next turns need than a new session with a handoff.',
   // context-limit error card
   'chat.wall_error_msg': 'Session hit the context limit — window overflow.',
   'chat.wall_reset_btn': 'Reset session',

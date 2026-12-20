@@ -53,6 +53,9 @@ def _ts_ms(raw) -> "int | None":
 def _apply(state: dict, raw: bytes) -> None:
     """Fold one transcript line into `state` (in place)."""
     line = raw.strip()
+    if b'"compact_boundary"' in line:
+        _apply_compact(state, line)
+        return
     if not line or (b'"message"' not in line and b'"assistant"' not in line):
         return
     try:
@@ -77,6 +80,23 @@ def _apply(state: dict, raw: bytes) -> None:
     state["ts_ms"] = _ts_ms(o.get("timestamp"))
     # Hit ratio counts the read side only; cache_creation is the write side.
     state["pct"] = round(read / (read + fresh) * 100) if read + fresh > 0 else None
+
+
+def _apply_compact(state: dict, line: bytes) -> None:
+    """A native compaction's boundary line: from here the session goes on from the summary, so its
+    context is the size the CLI reported after compacting. A `/compact` turn writes no assistant
+    line at all, and without this the size stayed at the last pre-compaction turn — the meter and
+    the warning banners came back a second after every compaction (the post-turn history read)."""
+    try:
+        o = _loads(line.decode("utf-8", "replace"))
+    except ValueError:
+        return
+    if not isinstance(o, dict) or o.get("subtype") != "compact_boundary":
+        return
+    meta = o.get("compactMetadata")
+    post = meta.get("postTokens") if isinstance(meta, dict) else None
+    if isinstance(post, int) and not isinstance(post, bool) and post >= 0:
+        state["context_tokens"] = post
 
 
 def _result(state: dict, mtime: float) -> dict:

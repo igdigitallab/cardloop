@@ -34,6 +34,7 @@ import {
   TurnMetrics,
   ActivityEventSubagent,
   ActivityEventCompact,
+  ChatEventCompact,
   ActivityEventBoard,
   AgentProviderInfo,
   Provider,
@@ -1629,8 +1630,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const CONTEXT_WARN_RED_DEFAULT    = 700_000
   const [contextWarnAt, setContextWarnAt] = useState<number>(CONTEXT_WARN_YELLOW_DEFAULT)
   const [contextWarnRed, setContextWarnRed] = useState<number>(CONTEXT_WARN_RED_DEFAULT)
-  // Rotate threshold (280K auto-rotate, opt-in) — tracked for the setter; not shown directly.
-  const [, setContextRotateAt] = useState<number>(280_000)
+  // Auto-compaction threshold (CONTEXT_ROTATE_AT, opt-in per chat) — named on the composer toggle.
+  const [contextRotateAt, setContextRotateAt] = useState<number>(750_000)
   // Narrow-viewport flag: on mobile the context/model/think cluster is rendered inside
   // the composer bar (.composer-meta); on desktop it stays in the top session bar.
   const [isMobile, setIsMobile] = useState<boolean>(
@@ -2899,6 +2900,24 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         const who = (rec.sender as string) || 'another session'
         const body = (rec.text as string) || ''
         if (body) setMessages(prev => [...finalizeStreaming(prev), makeUserMsg(`↔ ${who} · ${body}`)])
+      } else if (rec.type === 'compact') {
+        // The CLI finished a native compaction — its own auto-compaction (possibly mid-turn) or a
+        // `/compact`: the SAME session goes on from the model's summary. Draw the divider now (the
+        // summary itself arrives with the next history read) and drop the meter to the size after.
+        const c = rec as unknown as ChatEventCompact
+        setMessages(prev => [...finalizeStreaming(prev),
+          { id: nextId(), role: 'compact', text: '', tools: [], streaming: false, ts: now }])
+        if (typeof c.post_tokens === 'number') {
+          const after = c.post_tokens
+          setContextTokens(prev => { setPrevContextTokens(prev); return after })
+          setContextWarnFromBackend(false)
+        }
+        if (isCompactingRef.current) {
+          if (compactFallbackTimerRef.current !== null) { clearTimeout(compactFallbackTimerRef.current); compactFallbackTimerRef.current = null }
+          isCompactingRef.current = false
+          setIsCompacting(false)
+          setTimeout(() => setCompactToast(false), 4000)
+        }
       } else if (rec.type === 'model_info') {
         const mi = rec as unknown as {
           requested: string; served: string; fallback?: boolean
@@ -3079,6 +3098,12 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         setIsCompacting(false)
         setTimeout(() => setCompactToast(false), 4000)
       }
+
+    } else if (evt.kind === 'auto_compact') {
+      // An opted-in chat crossed the threshold: a `/compact` now sits at the head of the queue
+      // and runs as its own turn in the SAME session (the queue strip shows it).
+      setRotateToast(t['chat.auto_compact_toast'])
+      setTimeout(() => setRotateToast(null), 6000)
 
     } else if (evt.kind === 'auto_rotated') {
       // Session crossed the cost cap and was auto-rotated WITH a handoff. The session_id is
@@ -3304,7 +3329,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       .catch(() => {/* non-critical — stale display is acceptable */})
   }, [])
 
-  const sendMessage = useCallback(async (overrideText?: string) => {
+  // `bare`: a cockpit-issued command (the reset modal's /compact) — sent without the composer's
+  // per-turn modes, which belong to the operator's next real message (plan/ask mode would gate or
+  // hold the command; ultracode would arm a complement for a turn that has no model reply).
+  const sendMessage = useCallback(async (overrideText?: string, opts?: { bare?: boolean }) => {
     if (!composerReady) return
     hydratedCompletedTurnRef.current = false
     // spec-087: one id per send, carried to whichever lane takes it (direct / steer / queue).
@@ -3451,7 +3479,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         // Spec-037: pass active chat_id so the backend writes session_id to the right chat entry
-        body: JSON.stringify({ prompt: fullPrompt, msg_id: msgId, think_mode: thinkMode, ...(ultracode ? { ultracode: true } : {}), ...(planMode ? { plan_mode: true } : {}), ...(askMode && !planMode && askModeSupportedRef.current ? { ask_mode: true } : {}), auto_rotate: activeProvider === 'claude' ? autoRotate : false, ...(effectiveChatId ? { chat_id: effectiveChatId } : {}) }),
+        body: JSON.stringify({ prompt: fullPrompt, msg_id: msgId, think_mode: thinkMode, ...(ultracode && !opts?.bare ? { ultracode: true } : {}), ...(planMode && !opts?.bare ? { plan_mode: true } : {}), ...(askMode && !planMode && !opts?.bare && askModeSupportedRef.current ? { ask_mode: true } : {}), auto_rotate: activeProvider === 'claude' ? autoRotate : false, ...(effectiveChatId ? { chat_id: effectiveChatId } : {}) }),
         signal: ac.signal,
       })
 
@@ -4204,6 +4232,15 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     } catch {
       setError(t['chat.send_failed'])
     }
+  }
+
+  // A Claude chat compacts IN PLACE: the CLI's own `/compact` keeps the session and writes the
+  // summary with the working model over the whole context. Measured 2026-12-19 on five real
+  // compaction points, it kept 92% of the facts the next turns needed against 69% for a new
+  // session seeded with our handoff digest — the digest stays for switching engines.
+  function handleCompactNow() {
+    setResetModalOpen(false)
+    void sendMessage('/compact', { bare: true })
   }
 
   // Shared reset handler — called after the unified confirm modal resolves.
@@ -5742,7 +5779,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                       onClick={() => { handleAutoRotateChange(!autoRotate) }}
                       title={t['chat.autorotate_hint']}
                     >
-                      <span style={{ flex: '1 1 auto', textAlign: 'left' }}>{t['chat.autorotate_toggle']}</span>
+                      <span style={{ flex: '1 1 auto', textAlign: 'left' }}>{t['chat.autorotate_toggle'].replace('{at}', formatTokens(contextRotateAt))}</span>
                       <span className="composer-tools-toggle-state">{autoRotate ? 'ON' : 'OFF'}</span>
                     </button>
                     <div className="composer-tools-menu-hint">{t['chat.autorotate_hint']}</div>
@@ -6128,23 +6165,40 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           Opened by every ↺ entry point (toolbar, wall-error button, context banner). */}
       {resetModalOpen && (
         <Modal onClose={() => setResetModalOpen(false)}>
-          <ModalHead title="New session" onClose={() => setResetModalOpen(false)} />
+          <ModalHead title={activeProvider === 'claude' ? t['chat.reset_modal_title_claude'] : 'New session'} onClose={() => setResetModalOpen(false)} />
           <div className="run-modal-body">
             <p style={{ margin: '0 0 16px', fontSize: 13, color: 'var(--text2)', lineHeight: 1.5 }}>
-              Choose how to start the next session:
+              {activeProvider === 'claude' ? t['chat.reset_modal_lead_claude'] : 'Choose how to start the next session:'}
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 20 }}>
-              <button
-                className="btn btn-primary"
-                style={{ justifyContent: 'flex-start', textAlign: 'left', padding: '10px 14px' }}
-                onClick={() => handleRotate(true)}
-                disabled={rotating}
-              >
-                <strong>New session + handoff</strong>
-                <span style={{ display: 'block', fontWeight: 400, fontSize: 11, marginTop: 2, opacity: 0.8 }}>
-                  A compact summary of the prior session is built by a cheap model and seeded into the new one — no context is lost.
-                </span>
-              </button>
+              {activeProvider === 'claude' ? (
+                <button
+                  className="btn btn-primary"
+                  style={{ justifyContent: 'flex-start', textAlign: 'left', padding: '10px 14px' }}
+                  onClick={handleCompactNow}
+                  // Nothing to compact in a chat with no session yet — and its first prompt gets the
+                  // context pack / a handoff prepended, which would turn /compact into plain text.
+                  disabled={rotating || streaming || run != null || !activeChat?.session_id}
+                  data-testid="reset-modal-compact"
+                >
+                  <strong>{t['chat.compact_now']}</strong>
+                  <span style={{ display: 'block', fontWeight: 400, fontSize: 11, marginTop: 2, opacity: 0.8 }}>
+                    {t['chat.compact_now_hint']}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  className="btn btn-primary"
+                  style={{ justifyContent: 'flex-start', textAlign: 'left', padding: '10px 14px' }}
+                  onClick={() => handleRotate(true)}
+                  disabled={rotating}
+                >
+                  <strong>New session + handoff</strong>
+                  <span style={{ display: 'block', fontWeight: 400, fontSize: 11, marginTop: 2, opacity: 0.8 }}>
+                    A summary of the prior session is seeded into the new one.
+                  </span>
+                </button>
+              )}
               <button
                 className="btn btn-secondary"
                 style={{ justifyContent: 'flex-start', textAlign: 'left', padding: '10px 14px' }}

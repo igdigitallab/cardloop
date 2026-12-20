@@ -470,6 +470,9 @@ export interface TimelineEvent {
   context_tokens?: number
   threshold?: number
   handoff?: boolean
+  /** session_compacted: the context size the CLI reported before and after the compaction */
+  pre_tokens?: number | null
+  post_tokens?: number | null
 }
 
 // ─── Project Secrets (Spec 007) ───────────────────────────────────────────────
@@ -1040,8 +1043,30 @@ export interface ActivityEventMonitor {
   monitor: Monitor
 }
 
-// Emitted by _maybe_auto_rotate when a session crosses CONTEXT_ROTATE_AT and is rotated
-// WITH a handoff to cap re-bill cost. The session is reset; the next turn injects the handoff.
+// Emitted by _maybe_auto_rotate when an opted-in Claude chat crosses CONTEXT_ROTATE_AT: a native
+// `/compact` was queued at the head of the chat queue — the SAME session goes on from the CLI's
+// own summary. (It used to rotate to a new session with a handoff — the auto_rotated event below,
+// kept for older servers and timeline rows.)
+export interface ActivityEventAutoCompact {
+  kind: 'auto_compact'
+  source: string
+  context_tokens: number
+  threshold: number
+  chat_id?: string
+}
+
+/** A live turn record: the CLI finished a native compaction (its own auto-compaction, possibly
+ *  mid-turn, or a `/compact`). Sizes are the CLI's own, null when it did not report them. */
+export interface ChatEventCompact {
+  type: 'compact'
+  trigger: 'auto' | 'manual' | string
+  pre_tokens: number | null
+  post_tokens: number | null
+  seq?: number
+}
+
+// Emitted by _maybe_auto_rotate (before 2026-12-19) when a session crossed CONTEXT_ROTATE_AT and
+// was rotated WITH a handoff to cap re-bill cost.
 export interface ActivityEventAutoRotated {
   kind: 'auto_rotated'
   source: string
@@ -1144,6 +1169,7 @@ export type ActivityEvent =
   | ActivityEventRateLimitPrompt
   | ActivityEventBoard
   | ActivityEventAutoRotated
+  | ActivityEventAutoCompact
   | ActivityEventSessionRotated
   | ActivityEventSessionDeleted
   | ActivityEventForgetResidue
