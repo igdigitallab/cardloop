@@ -4,8 +4,8 @@
  */
 export const MODELS = [
   { value: 'fable',  label: 'Fable 5.2'  },
-  { value: 'sonnet', label: 'Sonnet 5.5' },
-  { value: 'opus',   label: 'Opus 5.5'   },
+  { value: 'sonnet', label: 'Sonnet 5.6' },
+  { value: 'opus',   label: 'Opus 5.6'   },
   { value: 'haiku',  label: 'Haiku 5.5'  },
 ] as const
 

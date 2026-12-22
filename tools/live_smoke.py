@@ -19,15 +19,23 @@ dir) and checks, against what the CLI wrote to its own transcript:
   5. resume         after a restart that killed a background shell, the first message is
                     answered in its own turn (the CLI closes an idle turn for the dead task
                     first; taken as the end, it showed the answer as a background run)
+  6. compact        `/compact` keeps the session, and the turn's result and the reloaded
+                    history both report the size AFTER the compaction, the one the CLI wrote
+                    to its transcript (an old cockpit kept showing the size before it until
+                    the next message)
 
 It never touches the real cockpit's data or service. What it shares with it is the
 subscription login the CLI uses, so it spends a few model turns (six requests of ~40K
-context, about 5 minutes). The scratch session's own transcripts are removed at the end.
+context, one compaction and one small turn after it, about 6 minutes). The scratch session's own transcripts are removed at the end.
 
 Exit codes: 0 all checks passed (a check the run could not exercise is reported as SKIP),
             1 a check failed, 2 the private cockpit did not start.
 
 Run:  venv/bin/python tools/live_smoke.py [--model opus] [--effort high] [--keep]
+      The private cockpit runs on the interpreter that runs this script when that is a
+      virtualenv (so a candidate venv can be smoked before it replaces venv/), else on venv/.
+      Opus 5.6 writes its progress notes as plain text, so check 2 is a SKIP on it; pass
+      --model fable to exercise the thinking-note path.
 When: after every claude-agent-sdk bump, and after a change to what the engine tells the
       model, to the completion wake, or to the stop route.
 """
@@ -173,6 +181,23 @@ def _sessions_dir(proj: Path) -> Path:
     return cfg / "projects" / "".join(c if c.isalnum() else "-" for c in str(proj))
 
 
+def _compact_boundaries(path: Path) -> "list[dict]":
+    """The compactMetadata of every compact_boundary line of a transcript."""
+    out: "list[dict]" = []
+    if not path.exists():
+        return out
+    for line in path.read_text(errors="replace").splitlines():
+        if "compact_boundary" not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("subtype") == "compact_boundary":
+            out.append(row.get("compactMetadata") or {})
+    return out
+
+
 def _transcript_facts(path: Path) -> "tuple[list[str], bool]":
     """(the main thread's thinking blocks that carry text, whether a UserPromptSubmit hook
     handed the board to the model)."""
@@ -282,7 +307,50 @@ async def _checks(c: Cockpit, proj: Path, restart) -> "list[tuple[str, str, str]
     said = " ".join((e.get("text") or "") for e in ev if e.get("type") == "text" and not e.get("note"))
     add("resume: the first message after a restart is answered in its own turn",
         not why and "PONG" in said.upper(), why or f"the turn's own text: {said[:80]!r}")
+
+    # 6: compact in place
+    before = await c.get(f"/api/projects/{PROJECT_ID}/session-history?limit=1")
+    sid, size_before = before.get("session_id"), before.get("context_tokens")
+    transcript = _sessions_dir(proj) / f"{sid}.jsonl"
+    marks_before = len(_compact_boundaries(transcript))
+    logged = len(c.logged("[compact] "))
+    ev = await c.turn("/compact")
+    why = _failed(ev)
+    add("compact: the /compact turn ends in a result", not why, why)
+    after = await c.get(f"/api/projects/{PROJECT_ID}/session-history?limit=1")
+    add("compact: the session is kept", after.get("session_id") == sid and _session_of(ev) == sid,
+        f"{sid} -> history {after.get('session_id')}, result {_session_of(ev)}")
+    marks = _compact_boundaries(transcript)[marks_before:]
+    post = (marks[-1] if marks else {}).get("postTokens")
+    if not isinstance(post, int):
+        add("compact", False, f"no new compact_boundary with postTokens in {transcript.name}")
+        return out
+    add(f"compact: it made the context smaller ({size_before} -> {post})",
+        isinstance(size_before, int) and post < size_before)
+    lines = c.logged("[compact] ")[logged:]
+    add("compact: the engine saw the boundary", any(f"-> {post} tokens" in l for l in lines),
+        (lines[-1][-120:] if lines else "no [compact] line in the server log"))
+    add("compact: the turn's result reports the size after it",
+        res_tokens(ev) == post, f"result says {res_tokens(ev)}, the transcript {post}")
+    add("compact: the reloaded history reports the same size", after.get("context_tokens") == post,
+        f"history says {after.get('context_tokens')}")
+    ev = await c.turn("Reply with the single word PONG.")
+    why = _failed(ev)
+    said = " ".join((e.get("text") or "") for e in ev if e.get("type") == "text" and not e.get("note"))
+    add("compact: the next message is answered in the same session",
+        not why and "PONG" in said.upper() and _session_of(ev) == sid,
+        why or f"session {_session_of(ev)}, text {said[:80]!r}")
     return out
+
+
+def res_tokens(events: "list[dict]") -> "int | None":
+    res = next((e for e in events if e.get("type") == "result"), {})
+    return res.get("context_tokens")
+
+
+def _session_of(events: "list[dict]") -> "str | None":
+    res = next((e for e in events if e.get("type") == "result"), {})
+    return res.get("session_id")
 
 
 async def _run(args) -> int:
@@ -292,7 +360,9 @@ async def _run(args) -> int:
         {PROJECT_ID: {"project": PROJECT_ID, "cwd": str(proj), "model": args.model, "git_enabled": False}}))
     (app / "data" / "sessions.json").write_text("{}")
     port, password = _free_port(), "smoke-" + os.urandom(8).hex()
-    py = REPO / "venv" / "bin" / "python"
+    # A venv interpreter runs the private cockpit (a candidate venv is smoked before it replaces
+    # venv/); a system python has no SDK, so it falls back to venv/.
+    py = Path(sys.executable) if sys.prefix != sys.base_prefix else REPO / "venv" / "bin" / "python"
     log_path = app / "server.log"
     log_f = open(log_path, "w")
     procs: "list[subprocess.Popen]" = []

@@ -4,7 +4,7 @@ description: Hostile logic reviewer, read-only. THE DEFAULT review pass. Use thi
 enabled: true
 tools: [Read, Grep, Glob, Bash]
 disallowedTools: [Write, Edit, NotebookEdit]
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: high
 maxTurns: 60
 skills: [code-review]

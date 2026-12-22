@@ -47,8 +47,8 @@ def test_build_registry_static_fallback_when_none():
     assert reg["source"] == "static"
     assert reg["models"] == [
         {"value": "fable", "label": "Fable 5.2"},
-        {"value": "sonnet", "label": "Sonnet 5.5"},
-        {"value": "opus", "label": "Opus 5.5"},
+        {"value": "sonnet", "label": "Sonnet 5.6"},
+        {"value": "opus", "label": "Opus 5.6"},
         {"value": "haiku", "label": "Haiku 5.5"},
     ]
 
@@ -72,7 +72,7 @@ async def test_api_models_live_path(monkeypatch):
     assert by_value["haiku"] == "Haiku 4.5"
     # Families without a live match still present via static fallback.
     assert by_value["fable"] == "Fable 5.2"
-    assert by_value["sonnet"] == "Sonnet 5.5"
+    assert by_value["sonnet"] == "Sonnet 5.6"
     _reset_cache()
 
 
@@ -203,3 +203,16 @@ def test_ultracode_effort_label_matches_engine():
     assert "ultracode ? ULTRACODE_EFFORT" in src, (
         "the ultracode pill no longer renders ULTRACODE_EFFORT — it can drift from engine again"
     )
+
+
+def test_the_newest_model_of_every_family_has_its_own_price_row():
+    """A new id with no row of its own falls to its family's bare prefix row: Opus 5.6 was costed as
+    Opus 5 (25% more) and Sonnet 5.6 as Sonnet 5 (twice the cache read) until rows were added. The
+    static lineup is bumped on every release, so tie the price table to it."""
+    import usage_pricing
+
+    for alias, label in _webapp._MODEL_FAMILIES:
+        newest = "claude-" + re.sub(r"[ .]", "-", label.lower())
+        assert newest in usage_pricing.PRICING, f"{alias}: no price row for {newest}"
+        assert usage_pricing.get_pricing(newest) is usage_pricing.PRICING[newest], newest
+        assert usage_pricing.get_pricing(newest + "-20991231") is usage_pricing.PRICING[newest], newest

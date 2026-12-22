@@ -16,7 +16,9 @@
 # 0.2.193 bundles CLI 2.1.346 (no model change; the SDK writes option values as one
 # `--flag=value` token since 0.2.190).
 # 0.2.200 bundles CLI 2.1.353 (no model change; verify_model_aliases clean on it, 2026-12-18).
-claude-agent-sdk>=0.2.200
+# 0.2.201 bundles CLI 2.1.354, the first to resolve "opus"->Opus 5.6 and "sonnet"->Sonnet 5.6
+# (both released 2026-12-21; verify_model_aliases clean on it the same day).
+claude-agent-sdk>=0.2.201
 
 # Codex Python SDK (beta). Exact pin is deliberate: published builds carry a
 # matching pinned Codex app-server/CLI runtime, so the adapter and protocol
@@ -29,7 +31,7 @@ openai-codex-cli-bin==0.179.0
 aiohttp==3.14.5
 
 # Cron/interval scheduling for the autorun board.
-APScheduler==3.11.3
+APScheduler==3.11.4
 
 # Encrypted secret store (Fernet) + auth crypto.
 cryptography>=51.0.1

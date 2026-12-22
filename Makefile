@@ -25,7 +25,7 @@ install-dev:    ## Install dev/test dependencies only
 doctor:         ## Diagnose a broken (or healthy) cockpit in one command (< 5s, read-only)
 	venv/bin/python tools/doctor.py
 
-live-smoke:     ## Real model turns through a private cockpit: notes, stop, wake (~4 min; after an SDK bump)
+live-smoke:     ## Real model turns through a private cockpit: notes, stop, wake, resume, compact (~6 min; after an SDK bump)
 	venv/bin/python tools/live_smoke.py
 
 service:        ## Render + install the systemd unit, then enable & start it

@@ -466,7 +466,9 @@ To inspect the profile by hand: `secret get cloak-manager-token`, then
 - **Text between tool calls is not always `text`.** On Opus 5.5, Sonnet 5.5 and Fable a note longer
   than a sentence or two is a `thinking` block; the CLI asks for `thinking.display: "updates"`, under
   which a thinking block WITH text is such a note. The engine yields it as a `text` event flagged
-  `note`. Every consumer that collects "the answer" (reconciler input, card sidecar, deferred result,
+  `note`. Opus 5.6 (CLI 2.1.354, 2026-12-21) went back to plain `text` blocks between tool calls (two
+  live-smoke debugging turns: 9 text blocks, no thinking note), so `live_smoke` reports its notes
+  check as SKIP on it — nothing is lost, the text renders as text. Every consumer that collects "the answer" (reconciler input, card sidecar, deferred result,
   background-run preview, `_transcript_tail`'s last agent message) must skip `note`; every consumer
   that renders must not. In the UI a note is a sealed fragment (`lib/progressNotes.ts`) — routing it
   through `reconcileFinalText` lets the next text block overwrite it. Behind a non-Claude backend a

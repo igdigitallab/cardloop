@@ -184,7 +184,7 @@ def test_digest_model_defaults_to_sonnet_in_source():
     import inspect
 
     src = inspect.getsource(_webapp._build_handoff_inner)
-    assert 'os.environ.get("HANDOFF_MODEL", "claude-sonnet-5-5")' in src
+    assert 'os.environ.get("HANDOFF_MODEL", "claude-sonnet-5-6")' in src
 
 
 def test_session_title_does_not_read_the_digest_model_var():

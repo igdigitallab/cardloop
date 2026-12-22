@@ -7,6 +7,24 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Changed — Opus 5.6 and Sonnet 5.6 (released 2026-12-21)
+- `claude-agent-sdk` floor 0.2.200 → 0.2.201: its bundled CLI 2.1.354 is the first to resolve `opus` to
+  `claude-opus-5-6` and `sonnet` to `claude-sonnet-5-6` (all four aliases probed live on it). The model
+  picker's fallback labels read Opus 5.6 / Sonnet 5.6.
+- Every pinned id follows: the builtin roles (architect and reviewer-logic on `claude-opus-5-6`, the
+  Sonnet roles on `claude-sonnet-5-6`), the executor/researcher defaults, the `/rotate` handoff
+  summariser, the Agents tab's new-role template and the two lint scripts that call the CLI.
+- Usage costs: rows for Opus 5.6 ($4/$20, same as 5.5) and Sonnet 5.6 ($2/$10). Without them Opus 5.6 fell
+  to the bare `claude-opus-5` prefix (Opus 5 prices, 25% too high) and Sonnet 5.6 to Sonnet 5 (cache read
+  twice the real one). Sonnet 5.5's cache read was $0.20 in the table; the official price is $0.10 (0.05x
+  input), now for 5.5 and 5.6 alike. Costs are computed when the dashboard is read, so past Sonnet 5.5
+  usage is re-priced too. A test now fails when the newest model of a family has no price row.
+- APScheduler 3.11.3 → 3.11.4.
+- `tools/live_smoke.py` checks `/compact` against the real CLI (the session is kept; the turn's result and
+  the reloaded history report the size after the compaction, as the transcript records it), and runs the
+  private cockpit on the interpreter that runs it, so a candidate venv is smoked before the swap. Opus 5.6
+  writes its progress notes as plain text blocks again, so the notes check is a SKIP on it.
+
 ### Changed — a Claude chat compacts in place instead of starting over
 - The ↺ button of a Claude chat now offers "Compact this session": a `/compact` that keeps the
   session and lets the working model summarize the whole context, recent messages kept verbatim.

@@ -1,7 +1,7 @@
 """usage_pricing.py - Anthropic model pricing + per-turn cost estimation.
 
 Single source of truth for cost math used by the usage dashboard (usage_scanner.py)
-and its HTTP endpoints. Prices are Anthropic API list rates ($/MTok) as of October 2026
+and its HTTP endpoints. Prices are Anthropic API list rates ($/MTok) as of December 2026
 (https://platform.claude.com/docs/en/about-claude/pricing). cache_write is the 5-minute
 write; the 1-hour write costs more and is not modelled here.
 
@@ -29,6 +29,10 @@ PRICING: dict[str, dict[str, float]] = {
     "claude-fable-5":    {"input": 10.00, "output": 50.00, "cache_read": 1.00, "cache_write": 12.50},
     "claude-mythos-5":   {"input": 10.00, "output": 50.00, "cache_read": 1.00, "cache_write": 12.50},
     # Opus 5.5 is CHEAPER than Opus 5 it replaced, and its cache read is 0.05x base input.
+    # Opus 5.6 (2026-12-21) launched at the 5.5 price. Every 5.x row must precede its family's
+    # bare "claude-<family>-5" row: lookup is by prefix in dict order, and "claude-opus-5-6"
+    # also starts with "claude-opus-5" (Opus 5 costs 25% more).
+    "claude-opus-5-6":   {"input":  4.00, "output": 20.00, "cache_read": 0.20, "cache_write":  5.00},
     "claude-opus-5-5":   {"input":  4.00, "output": 20.00, "cache_read": 0.20, "cache_write":  5.00},
     "claude-opus-5":     {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
     "claude-opus-4-8":   {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
@@ -37,9 +41,11 @@ PRICING: dict[str, dict[str, float]] = {
     "claude-opus-4-5":   {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
     # Sonnet 5's $2/$10 launch price became the standard price on 2026-09-01 (the announced
     # rise to $3/$15 was cancelled) — the older Sonnets below stayed at $3/$15. Sonnet 5.5
-    # (2026-09-28) launched at that same price. It must precede "claude-sonnet-5": lookup is
-    # by prefix in dict order.
-    "claude-sonnet-5-5": {"input":  2.00, "output": 10.00, "cache_read": 0.20, "cache_write":  2.50},
+    # (2026-09-28) and Sonnet 5.6 (2026-12-21) launched at that same price, but their cache read
+    # is 0.05x base input ($0.10), not Sonnet 5's 0.1x — this table had 5.5 at $0.20 until
+    # 2026-12-21. Both must precede "claude-sonnet-5": lookup is by prefix in dict order.
+    "claude-sonnet-5-6": {"input":  2.00, "output": 10.00, "cache_read": 0.10, "cache_write":  2.50},
+    "claude-sonnet-5-5": {"input":  2.00, "output": 10.00, "cache_read": 0.10, "cache_write":  2.50},
     "claude-sonnet-5":   {"input":  2.00, "output": 10.00, "cache_read": 0.20, "cache_write":  2.50},
     "claude-sonnet-4-7": {"input":  3.00, "output": 15.00, "cache_read": 0.30, "cache_write":  3.75},
     "claude-sonnet-4-6": {"input":  3.00, "output": 15.00, "cache_read": 0.30, "cache_write":  3.75},
@@ -56,7 +62,7 @@ PRICING: dict[str, dict[str, float]] = {
 }
 
 # Pricing label surfaced in the UI footer / API payload.
-PRICING_AS_OF = "October 2026"
+PRICING_AS_OF = "December 2026"
 
 # A model is costed only if its name contains one of these keywords.
 _BILLABLE_KEYWORDS = ("fable", "mythos", "opus", "sonnet", "haiku")
@@ -92,7 +98,7 @@ def get_pricing(model: str | None) -> dict[str, float] | None:
     """Resolve a model id to its price row.
 
     Exact match first, then a startswith match (dated suffixes like
-    `claude-opus-5-5-20260921`), then a keyword fallback onto the newest member
+    `claude-opus-5-6-20261221`), then a keyword fallback onto the newest member
     of each family. Returns None for non-billable / unknown models.
     """
     if not model:
@@ -108,9 +114,9 @@ def get_pricing(model: str | None) -> dict[str, float] | None:
     if "fable" in m or "mythos" in m:
         return PRICING["claude-fable-5-2"]
     if "opus" in m:
-        return PRICING["claude-opus-5-5"]
+        return PRICING["claude-opus-5-6"]
     if "sonnet" in m:
-        return PRICING["claude-sonnet-5-5"]
+        return PRICING["claude-sonnet-5-6"]
     if "haiku" in m:
         return PRICING["claude-haiku-5-5"]
     return None

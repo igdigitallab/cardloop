@@ -32,7 +32,7 @@ def test_get_pricing_resolution():
     # dated suffix → startswith
     assert usage_pricing.get_pricing("claude-haiku-4-5-20251001")["output"] == 5.00
     # keyword fallback onto newest of family
-    assert usage_pricing.get_pricing("claude-opus-9-9") == usage_pricing.PRICING["claude-opus-5-5"]
+    assert usage_pricing.get_pricing("claude-opus-9-9") is usage_pricing.PRICING["claude-opus-5-6"]
     assert usage_pricing.get_pricing("something-sonnet-ish")["input"] == 2.00
     # a dated id must match its OWN generation, not the shorter prefix that is also a key:
     # "claude-opus-5-5-20260921".startswith("claude-opus-5") is true, and Opus 5 costs 25% more.
@@ -43,6 +43,17 @@ def test_get_pricing_resolution():
     assert usage_pricing.get_pricing("claude-sonnet-5-5") is usage_pricing.PRICING["claude-sonnet-5-5"]
     assert usage_pricing.get_pricing("claude-sonnet-5-5-20260928") is usage_pricing.PRICING["claude-sonnet-5-5"]
     assert usage_pricing.get_pricing("claude-sonnet-5-20260629") is usage_pricing.PRICING["claude-sonnet-5"]
+    # The 5.6 line (2026-12-21) has no row of its own before this, so "claude-opus-5-6" fell to the
+    # bare "claude-opus-5" prefix (Opus 5, 25% dearer) and Sonnet 5.6 to Sonnet 5 (cache read
+    # twice the real $0.10).
+    assert usage_pricing.get_pricing("claude-opus-5-6") is usage_pricing.PRICING["claude-opus-5-6"]
+    assert usage_pricing.get_pricing("claude-opus-5-6-20261221") is usage_pricing.PRICING["claude-opus-5-6"]
+    assert usage_pricing.get_pricing("claude-sonnet-5-6") is usage_pricing.PRICING["claude-sonnet-5-6"]
+    assert usage_pricing.get_pricing("claude-sonnet-5-6-20261221") is usage_pricing.PRICING["claude-sonnet-5-6"]
+    # Sonnet 5.5 and 5.6 cache hits are 0.05x base input (official table), Sonnet 5 stays 0.1x.
+    assert usage_pricing.PRICING["claude-sonnet-5-6"]["cache_read"] == 0.10
+    assert usage_pricing.PRICING["claude-sonnet-5-5"]["cache_read"] == 0.10
+    assert usage_pricing.PRICING["claude-sonnet-5"]["cache_read"] == 0.20
     # Haiku 5.5 is 10x cheaper than 4.5 (short-prompt tier), so a fallback still pointing at
     # 4.5 would inflate every unknown Haiku id tenfold.
     assert usage_pricing.get_pricing("claude-haiku-5-5") is usage_pricing.PRICING["claude-haiku-5-5"]
@@ -50,7 +61,7 @@ def test_get_pricing_resolution():
     assert usage_pricing.get_pricing("claude-haiku-4-5-20251001") is usage_pricing.PRICING["claude-haiku-4-5"]
     assert usage_pricing.get_pricing("claude-haiku-9") is usage_pricing.PRICING["claude-haiku-5-5"]
     assert usage_pricing.PRICING["claude-haiku-5-5"]["input"] == 0.10
-    assert usage_pricing.get_pricing("something-sonnet-ish") is usage_pricing.PRICING["claude-sonnet-5-5"]
+    assert usage_pricing.get_pricing("something-sonnet-ish") is usage_pricing.PRICING["claude-sonnet-5-6"]
     # unknown / local → None
     assert usage_pricing.get_pricing("llama-3") is None
     assert usage_pricing.get_pricing(None) is None

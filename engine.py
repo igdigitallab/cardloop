@@ -101,8 +101,8 @@ MODELS = {"opus": "opus", "sonnet": "sonnet", "haiku": "haiku", "fable": "fable"
 # Explicit id, not the `sonnet` alias: what an alias means is decided by whichever CLI serves
 # the run, and a stale bundle silently resolves it a generation back. The cost of pinning is
 # that every model release has to bump these ids AND roles/builtin/*.md by hand.
-_EXECUTOR_MODEL = os.getenv("EXECUTOR_MODEL", "claude-sonnet-5-5")
-_RESEARCHER_MODEL = os.getenv("RESEARCHER_MODEL", "claude-sonnet-5-5")
+_EXECUTOR_MODEL = os.getenv("EXECUTOR_MODEL", "claude-sonnet-5-6")
+_RESEARCHER_MODEL = os.getenv("RESEARCHER_MODEL", "claude-sonnet-5-6")
 _QUICK_MODEL = os.getenv("QUICK_MODEL", "haiku")
 
 # Effort level for the conductor/main session.
@@ -404,7 +404,7 @@ DELEGATION_PROMPT = (
 
 
 def _roster_models(effective_agents: "dict | None") -> str:
-    """' (executor, researcher: claude-sonnet-5-5; quick: haiku)' for the roster this session
+    """' (executor, researcher: claude-sonnet-5-6; quick: haiku)' for the roster this session
     starts with, or '' when there is none. A role without a pinned model inherits the session's
     and is left out — the sentence it completes is about the ones that do not."""
     by_model: "dict[str, list[str]]" = {}
@@ -1135,7 +1135,8 @@ SUBAGENT_TEXT_MAX_BLOCKS: int = 50    # per sub-agent per turn
 # not a `text` block. The CLI asks for `thinking.display: "updates"`, under which a thinking
 # block with text IS such a note and reasoning blocks stay empty. Reading only TextBlocks made
 # the cockpit go quiet for the length of a long turn while the terminal kept narrating: in three
-# days of Opus 5.5 transcripts, 233 notes against 246 text blocks.
+# days of Opus 5.5 transcripts, 233 notes against 246 text blocks. Opus 5.6 (2026-12-21) writes
+# them as plain text blocks again, which need nothing from this path.
 #
 # Surfaced as ordinary `text` events flagged `note: True`, so every consumer that renders text
 # shows them and every consumer that collects "the answer" can leave them out. Finalized blocks
