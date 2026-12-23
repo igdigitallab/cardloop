@@ -5,7 +5,7 @@
 # Коды возврата: 0 — ответили все запрошенные; 1 — ответил не каждый; 2 — никто/ошибка вызова.
 set -uo pipefail
 
-VERSION="1.4"
+VERSION="1.5"
 AGY_MODEL="${OPINION_AGY_MODEL:-}"   # пусто → выводится из --effort (agy кодирует глубину в слаге)
 CODEX_MODEL="${OPINION_CODEX_MODEL:-}"
 # Профили. Дефолт — УМНЫЙ, а не быстрый: этот инструмент зовут на важных развилках,
@@ -14,13 +14,13 @@ CODEX_MODEL="${OPINION_CODEX_MODEL:-}"
 PROFILE=normal   # fast | normal | best
 # Потолки ввода — ЗАМЕРЕНЫ, не взяты из документации (см. --limits):
 #   codex  отдаёт честную ошибку input_too_large ровно на 1 048 576 символах;
-#   agy    МОЛЧА теряет хвост промпта — на 250 КБ уже не видит конец файла,
+#   agy    теряет хвост промпта выше ~191 000 БАЙТ (не символов: русская буква — 2 байта),
 #          при этом отвечает уверенно и с exit 0. Вот это и есть источник
 #          «правдоподобного, но выдуманного» ответа, поэтому здесь гейт, а не варнинг.
 CODEX_MAX_CHARS="${OPINION_CODEX_MAX_CHARS:-1048576}"
-AGY_MAX_CHARS="${OPINION_AGY_MAX_CHARS:-160000}"
+AGY_MAX_BYTES="${OPINION_AGY_MAX_BYTES:-180000}"
 TIMEOUT="${OPINION_TIMEOUT:-300}"; TIMEOUT_EXPLICIT=0
-EFFORT="${OPINION_EFFORT:-high}"; EFFORT_EXPLICIT=0
+EFFORT="${OPINION_EFFORT:-high}"; EFFORT_EXPLICIT=0; AGY_EFFORT=""
 WORKDIR="$PWD"
 WANT_AGY=1; WANT_CODEX=1; MODE=text; WRITABLE=0
 declare -a FILES=(); declare -a WORDS=()
@@ -41,6 +41,17 @@ for m in json.load(sys.stdin)["models"]:
 print(max(found)[1] if found else "")' "$1" 2>/dev/null
 }
 need() { [[ $2 -ge 2 ]] || die "опции $1 нужен аргумент (см. --help)"; }
+
+# The newest Antigravity model at the given depth. `agy models` lists newest first and the names
+# carry no usable version any more ("gemini-helium-high"), so the order is the only signal.
+# Empty when the catalog cannot be read - the run then uses agy's own default.
+newest_agy() {
+  agy models 2>/dev/null | awk -F'\t' -v want="$1" '
+    NF < 2 { next }
+    !first { first = $1; family = $1; sub(/-(low|medium|high|xhigh|max)$/, "", family) }
+    $1 == family "-" want { found = $1 }
+    END { print (found ? found : first) }'
+}
 
 usage() {
 cat <<'USAGE'
@@ -64,7 +75,7 @@ opinion — два независимых внешних мнения одной
                          указать -C и назвать файлы в вопросе — оба движка открывают
                          их сами и видят как картинки
   -t, --timeout SEC      таймаут на каждый движок (300; промпт >50 КБ сам даёт 900)
-  --agy-model M          модель Antigravity (по умолчанию gemini-3.8-flash-<effort>)
+  --agy-model M          модель Antigravity (по умолчанию новейшая из каталога agy)
   --codex-model M        модель Codex (по умолчанию новейшая Astra из каталога codex)
   --effort L             глубина: low|medium|high|xhigh|max (по умолчанию high).
                          Codex — напрямую; Antigravity — через слаг модели, поэтому
@@ -106,22 +117,22 @@ while [[ $# -gt 0 ]]; do
     --best|--max)  PROFILE=best; shift ;;
     --fast)        PROFILE=fast; shift ;;
     --limits)      cat <<'LIM'
-Замерено канареечным маркером в конце промпта (2026-09-21), не взято из документации:
+Замерено канареечным маркером в конце промпта (2026-09-21, Antigravity — 2026-12-23), не взято из документации:
 
   Codex        до 1 048 576 символов ввода на один запуск. Больше — честная ошибка
                input_too_large с точными числами. Весь уложившийся ввод читает целиком
                (проверено на 600 КБ: маркеры начала, середины и конца — все найдены).
-  Antigravity  до ~160 000 символов читает целиком. ВЫШЕ — МОЛЧА теряет хвост и
-               отвечает уверенно по началу (на 200 КБ конец файла уже не виден,
-               на 600 КБ не видна и середина). Поэтому здесь жёсткий гейт.
+  Antigravity  до ~191 000 БАЙТ, гейт стоит на 180 000. Это около 180 тысяч латинских
+               букв или 100 тысяч русских. Выше клиент отрезает хвост и модель отвечает
+               по началу. Поэтому здесь жёсткий гейт.
 
 Профили:
-  --fast    codex новейшая luna   · agy gemini-3.8-flash-high · effort medium
-  (дефолт)  codex новейшая astra  · agy gemini-3.8-flash-<effort> · effort high
-  --best    codex новейшая astra  · agy claude-opus-4-6-thinking (>120 КБ → gemini-3.1-pro-high)
+  --fast    codex новейшая luna   · agy новейшая-high     · effort medium
+  (дефолт)  codex новейшая astra  · agy новейшая-<effort> · effort high
+  --best    codex новейшая astra  · agy новейшая-xhigh
             effort max · таймаут 1800 с · плюс контракт на форму ответа (цитаты, «не знаю»)
 
-Потолки перебиваются: OPINION_CODEX_MAX_CHARS / OPINION_AGY_MAX_CHARS.
+Потолки перебиваются: OPINION_CODEX_MAX_CHARS / OPINION_AGY_MAX_BYTES.
 LIM
                    exit 0 ;;
     --rw)          WRITABLE=1; shift ;;
@@ -142,7 +153,7 @@ done
 [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "--timeout ждёт число секунд, получил «$TIMEOUT»"
 # xhigh/max реально поддерживаются Codex (см. supported_reasoning_levels в
 # ~/.codex/models_cache.json); скрипт их раньше запрещал и тем самым отрезал
-# самые сильные режимы. У agy глубина живёт в слаге и выше high не идёт.
+# самые сильные режимы. У agy глубина живёт в слаге и выше xhigh не идёт.
 [[ "$EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "--effort ждёт low|medium|high|xhigh|max, получил «$EFFORT»"
 PROMPT="${WORDS[*]:-}"
 [[ -z "${PROMPT// }" && ! -t 0 ]] && PROMPT="$(cat)"
@@ -167,7 +178,7 @@ WORKDIR="$(cd "$WORKDIR" && pwd)"
 case "$PROFILE" in
   fast)
     [[ $WANT_CODEX -eq 1 && -z "$CODEX_MODEL" ]] && CODEX_MODEL="$(newest_codex luna)"
-    [[ -z "$AGY_MODEL"   ]] && AGY_MODEL="gemini-3.8-flash-high"
+    AGY_EFFORT=high
     [[ $EFFORT_EXPLICIT -eq 0 ]] && EFFORT=medium
     ;;
   best)
@@ -175,27 +186,21 @@ case "$PROFILE" in
     # Codex; max — самая глубокая из поддерживаемых здесь ступеней рассуждения.
     [[ $WANT_CODEX -eq 1 && -z "$CODEX_MODEL" ]] && CODEX_MODEL="$(newest_codex astra)"
     [[ $EFFORT_EXPLICIT -eq 0 ]] && EFFORT=max
-    # У Antigravity выбор модели упирается не в «кто умнее», а в то, кто ДОЧИТАЕТ
-    # промпт: claude-opus сильнее на рассуждении, но большой ввод надёжнее держит
-    # gemini-pro. Порог замерен канарейкой, не взят из головы.
-    if [[ -z "$AGY_MODEL" ]]; then
-      if [[ ${#PROMPT} -gt 120000 ]]; then AGY_MODEL="gemini-3.1-pro-high"
-      else                                 AGY_MODEL="claude-opus-4-6-thinking"; fi
-    fi
     [[ $TIMEOUT_EXPLICIT -eq 0 ]] && TIMEOUT=1800
     ;;
   *)
-    # Дефолт (решение оператора 21.09.2026): Astra со стороны Codex и flash-линейка
-    # 3.8 со стороны Antigravity. Pro здесь не выигрывает: потолок контекста у обоих один
-    # и тот же (~160 КБ, замерено), 3.8 — поколение новее 3.1, и оно заметно быстрее.
-    # Модель agy не задаём здесь — её соберёт строка ниже из --effort, чтобы
+    # Дефолт (решение оператора 21.09.2026): Astra со стороны Codex, новейшая Gemini со
+    # стороны Antigravity. Модель agy не задаём здесь — её соберёт строка ниже из --effort, чтобы
     # `--effort low` реально опускал слаг, а не конфликтовал с ним.
     [[ $WANT_CODEX -eq 1 && -z "$CODEX_MODEL" ]] && CODEX_MODEL="$(newest_codex astra)"
     ;;
 esac
-# agy кодирует глубину в слаге и выше high не умеет — xhigh/max для него это high.
-AGY_EFFORT="$EFFORT"; [[ "$AGY_EFFORT" =~ ^(xhigh|max)$ ]] && AGY_EFFORT=high
-[[ -z "$AGY_MODEL" ]] && AGY_MODEL="gemini-3.8-flash-$AGY_EFFORT"
+# agy кодирует глубину в слаге и выше xhigh не умеет — max для него это xhigh.
+[[ -z "$AGY_EFFORT" ]] && AGY_EFFORT="$EFFORT"
+[[ "$AGY_EFFORT" == max ]] && AGY_EFFORT=xhigh
+# Имя модели здесь не пишем: 23.12.2026 Google убрал из каталога разом все прежние
+# (gemini-3.x, claude-*, gpt-oss-*), и оба профиля перестали отвечать.
+[[ $WANT_AGY -eq 1 && -z "$AGY_MODEL" ]] && AGY_MODEL="$(newest_agy "$AGY_EFFORT")"
 
 # файл ищем сперва как дан (относительно PWD), затем относительно -C
 for f in ${FILES[@]+"${FILES[@]}"}; do
@@ -266,12 +271,13 @@ INPY
 
 run_agy() {
   local t0=$SECONDS
-  # ⚠️ ГЕЙТ, а не предупреждение. Замерено канареечным маркером в конце промпта:
-  # на 160 КБ agy находит его, на 200 КБ — уже нет, и при этом отвечает уверенно
-  # с exit 0. Ответ по молча усечённому вводу неотличим от нормального и хуже
+  # ⚠️ ГЕЙТ, а не предупреждение. Замерено канареечным маркером в конце промпта
+  # (agy 1.6.3): 179 742 байта видны целиком, выше ~191 000 клиент отрезает хвост.
+  # Считать надо БАЙТЫ: русский текст в 130 тысяч букв — это 227 КБ. Ответ по молча усечённому вводу неотличим от нормального и хуже
   # отсутствия ответа, поэтому такой вызов не делается вовсе.
-  if [[ ${#PROMPT} -gt $AGY_MAX_CHARS ]]; then
-    echo "промпт ${#PROMPT} симв. > потолка Antigravity ${AGY_MAX_CHARS}: выше него agy МОЛЧА теряет хвост ввода и отвечает по началу. Сузь материал, спроси только Codex (--codex, до ${CODEX_MAX_CHARS} симв.) или подними OPINION_AGY_MAX_CHARS осознанно." >"$TMP/agy.err"
+  local bytes; bytes=$(printf %s "$PROMPT" | wc -c)
+  if [[ $bytes -gt $AGY_MAX_BYTES ]]; then
+    echo "промпт ${bytes} байт > потолка Antigravity ${AGY_MAX_BYTES}: выше него agy теряет хвост ввода и отвечает по началу. Сузь материал, спроси только Codex (--codex, до ${CODEX_MAX_CHARS} симв.) или подними OPINION_AGY_MAX_BYTES осознанно." >"$TMP/agy.err"
     echo 4 >"$TMP/agy.rc"; echo 0 >"$TMP/agy.sec"; return
   fi
   # ⚠️ У agy НЕТ рабочего read-only: ни --sandbox, ни --mode plan, ни урезанный
@@ -293,11 +299,12 @@ run_agy() {
   # упирается в MAX_ARG_STRLEN (131071 Б — это НЕ ARG_MAX), поэтому любой -f крупнее
   # ~128 КБ раньше убивал ОБА движка кодом 126 «Argument list too long».
   # Бонус: вопрос больше не светится в общесистемном `ps`.
-  # ⚠️ --effort агенту НЕ передаём: у agy глубина зашита в сам слаг (…-low/-medium/-high),
-  # а claude-*/gpt-oss-* флага не знают вовсе — иначе «invalid model selection … conflicts».
+  # ⚠️ --effort агенту НЕ передаём: у agy глубина зашита в сам слаг (…-low/-high/-xhigh),
+  # рядом с ним флаг даёт «invalid model selection … conflicts».
+  local -a mdl=(); [[ -n "$AGY_MODEL" ]] && mdl=(--model "$AGY_MODEL")
   local attempt rc=0
   for attempt in 1 2; do
-    ( cd "$WORKDIR" && timeout "$TIMEOUT" "${pre[@]}" agy --model "$AGY_MODEL" \
+    ( cd "$WORKDIR" && timeout "$TIMEOUT" "${pre[@]}" agy "${mdl[@]}" \
         --input-format stream-json --output-format stream-json \
         --print-timeout "${TIMEOUT}s" -p "" <"$TMP/agy.in" ) >"$TMP/agy.raw" 2>"$TMP/agy.err"
     rc=$?
@@ -410,7 +417,7 @@ want=0; good=0
 [[ $WANT_CODEX -eq 1 ]] && { want=$((want+1)); ok_of codex && good=$((good+1)); }
 
 if [[ "$MODE" == json ]]; then
-  python3 - "$TMP" "$WANT_AGY" "$WANT_CODEX" "$AGY_MODEL" "${CODEX_MODEL:-default}" <<'PY'
+  python3 - "$TMP" "$WANT_AGY" "$WANT_CODEX" "${AGY_MODEL:-default}" "${CODEX_MODEL:-default}" <<'PY'
 import json,os,sys
 tmp,wa,wc,am,cm=sys.argv[1],sys.argv[2]=="1",sys.argv[3]=="1",sys.argv[4],sys.argv[5]
 def rd(p):
@@ -432,7 +439,7 @@ print(json.dumps(o,ensure_ascii=False,indent=2))
 PY
 else
   if [[ $WANT_AGY -eq 1 ]]; then
-    printf '\n===== ANTIGRAVITY (%s) — %ss =====\n' "$AGY_MODEL" "$(cat "$TMP/agy.sec" 2>/dev/null || echo ?)"
+    printf '\n===== ANTIGRAVITY (%s) — %ss =====\n' "${AGY_MODEL:-по умолчанию}" "$(cat "$TMP/agy.sec" 2>/dev/null || echo ?)"
     read_part agy
   fi
   if [[ $WANT_CODEX -eq 1 ]]; then

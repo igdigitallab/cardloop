@@ -167,89 +167,55 @@ def test_build_antigravity_server_returns_dict(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 8. _ask_agy happy path with alias 'pro'
+# 8-9. which model _ask_agy names: only one the live catalog lists
 # ---------------------------------------------------------------------------
 
-async def test_ask_agy_happy_path_pro(monkeypatch):
-    fake_proc = FakeProc(b"the answer", b"", returncode=0)
-    fake_exec, captured = make_subprocess_exec_patch(fake_proc)
-    monkeypatch.setattr(second_opinion, "_resolve_agy", lambda: "/usr/bin/agy")
-    monkeypatch.setattr(second_opinion.asyncio, "create_subprocess_exec", fake_exec)
-
-    result = await second_opinion._ask_agy("q", "pro", None)
-
-    assert "the answer" in result
-    assert "Gemini 3.1 Pro (High)" in result
-
-
-# ---------------------------------------------------------------------------
-# 9. _ask_agy alias 'flash' uses the model string the alias RESOLVES to
-# ---------------------------------------------------------------------------
-
-async def test_ask_agy_flash_alias_model_string(monkeypatch):
-    """No live catalog -> the static map is used, and it must name a model agy still has.
-
-    Pinning a literal here is what let "Gemini 3.5 Flash (High)" rot into a hard outage:
-    agy rejects an unknown --model with exit 1, so the alias simply stopped working. The
-    assertion is therefore against the map, not against a string typed into the test.
-    """
-    fake_proc = FakeProc(b"flash answer", b"", returncode=0)
-    fake_exec, captured = make_subprocess_exec_patch(fake_proc)
-    monkeypatch.setattr(second_opinion, "_resolve_agy", lambda: "/usr/bin/agy")
-    monkeypatch.setattr(second_opinion.asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(second_opinion, "_catalog_cache", None, raising=False)
-
-    result = await second_opinion._ask_agy("q", "flash", None)
-
-    expected = second_opinion._MODEL_ALIASES["flash"]
-    assert expected in captured["argv"]
-    assert expected in result
-    # …and the flash alias must still describe a *flash* model, not whatever the map decays to
-    assert "Flash" in expected
-
-
-# ---------------------------------------------------------------------------
-# 9b. a live `agy models` catalog overrides the static map (self-healing)
-# ---------------------------------------------------------------------------
-
-async def test_resolve_model_prefers_live_catalog(monkeypatch):
-    catalog = [
-        ("gemini-9.9-flash-high", "Gemini 9.9 Flash (High)"),
-        ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
-        ("gemini-3.1-pro-high", "Gemini 3.1 Pro (High)"),
-    ]
-
+def _patch_agy(monkeypatch, catalog, answer=b"the answer"):
     async def fake_catalog():
         return catalog
 
+    fake_exec, captured = make_subprocess_exec_patch(FakeProc(answer, b"", returncode=0))
     monkeypatch.setattr(second_opinion, "_agy_catalog", fake_catalog)
-    # newest-first: the first matching slug wins, so a new generation is picked up for free
-    assert await second_opinion._resolve_model("flash") == "Gemini 9.9 Flash (High)"
-    assert await second_opinion._resolve_model("pro") == "Gemini 3.1 Pro (High)"
+    monkeypatch.setattr(second_opinion, "_resolve_agy", lambda: "/usr/bin/agy")
+    monkeypatch.setattr(second_opinion.asyncio, "create_subprocess_exec", fake_exec)
+    return captured
 
 
-# ---------------------------------------------------------------------------
-# 9c. catalog unavailable (or alias family gone) -> static map, never a crash
-# ---------------------------------------------------------------------------
+async def test_ask_agy_uses_the_newest_listed_gemini(monkeypatch):
+    # the real catalog of 2026-12-23: names carry no comparable version, only the order does
+    captured = _patch_agy(monkeypatch, [
+        ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+        ("gemini-helium-high", "Gemini Helium (High)"),
+        ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+    ])
 
-async def test_resolve_model_falls_back_when_catalog_empty(monkeypatch):
-    async def empty_catalog():
-        return []
+    result = await second_opinion._ask_agy("q", None)
 
-    monkeypatch.setattr(second_opinion, "_agy_catalog", empty_catalog)
-    assert await second_opinion._resolve_model("opus") == second_opinion._MODEL_ALIASES["opus"]
-    # unknown alias is coerced to the default, exactly like the tool schema does
-    assert await second_opinion._resolve_model("nope") == second_opinion._MODEL_ALIASES[
-        second_opinion._DEFAULT_ALIAS
-    ]
+    argv = captured["argv"]
+    assert argv[argv.index("--model") + 1] == "gemini-helium-high"
+    assert "the answer" in result and "gemini-helium-high" in result
 
 
-async def test_resolve_model_family_gone_keeps_static(monkeypatch):
-    async def catalog_without_gpt_oss():
-        return [("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)")]
+@pytest.mark.parametrize("catalog", [[], [("claude-opus-9", "Claude Opus 9")]])
+async def test_ask_agy_names_no_model_it_cannot_confirm(monkeypatch, catalog):
+    """agy rejects an unknown --model, so a guessed name is an outage; no flag is an answer."""
+    captured = _patch_agy(monkeypatch, catalog)
 
-    monkeypatch.setattr(second_opinion, "_agy_catalog", catalog_without_gpt_oss)
-    assert await second_opinion._resolve_model("gpt") == second_opinion._MODEL_ALIASES["gpt"]
+    result = await second_opinion._ask_agy("q", None)
+
+    assert "--model" not in captured["argv"]
+    assert "the answer" in result and "Antigravity default" in result
+
+
+async def test_ask_agy_ceiling_counts_bytes(monkeypatch):
+    captured = _patch_agy(monkeypatch, [])
+    assert "the answer" in await second_opinion._ask_agy("x" * 120_000, None)
+    captured.clear()
+
+    result = await second_opinion._ask_agy("ж" * 120_000, None)
+
+    assert "refused" in result and "240000 bytes" in result
+    assert captured == {}, "a prompt over the ceiling must not be sent at all"
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +241,7 @@ async def test_ask_agy_timeout(monkeypatch):
     monkeypatch.setattr(second_opinion.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(second_opinion.asyncio, "wait_for", raise_timeout)
 
-    result = await second_opinion._ask_agy("q", "pro", None)
+    result = await second_opinion._ask_agy("q", None)
 
     assert "timed out" in result
     assert fake_proc_obj.kill_called is True
@@ -287,7 +253,7 @@ async def test_ask_agy_timeout(monkeypatch):
 
 async def test_ask_agy_no_binary(monkeypatch):
     monkeypatch.setattr(second_opinion, "_resolve_agy", lambda: None)
-    result = await second_opinion._ask_agy("q", "pro", None)
+    result = await second_opinion._ask_agy("q", None)
     assert "unavailable" in result
 
 
@@ -303,7 +269,7 @@ async def test_ask_agy_truncation(monkeypatch):
     monkeypatch.setattr(second_opinion.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setenv("SECOND_OPINION_MAX_CHARS", "20")
 
-    result = await second_opinion._ask_agy("q", "pro", None)
+    result = await second_opinion._ask_agy("q", None)
 
     assert "truncated" in result
 
@@ -318,7 +284,7 @@ async def test_ask_agy_nonzero_exit_empty_stdout(monkeypatch):
     monkeypatch.setattr(second_opinion, "_resolve_agy", lambda: "/usr/bin/agy")
     monkeypatch.setattr(second_opinion.asyncio, "create_subprocess_exec", fake_exec)
 
-    result = await second_opinion._ask_agy("q", "pro", None)
+    result = await second_opinion._ask_agy("q", None)
 
     assert "error (exit 1)" in result
 
@@ -333,7 +299,7 @@ async def test_ask_agy_empty_prompt_sentinel(monkeypatch):
     monkeypatch.setattr(second_opinion, "_resolve_agy", lambda: "/usr/bin/agy")
     monkeypatch.setattr(second_opinion.asyncio, "create_subprocess_exec", fake_exec)
 
-    result = await second_opinion._ask_agy("q", "pro", None)
+    result = await second_opinion._ask_agy("q", None)
 
     assert "no usable answer" in result
 
@@ -350,7 +316,7 @@ async def test_ask_agy_strips_noise_from_stdout(monkeypatch):
     monkeypatch.setattr(second_opinion.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.delenv("SECOND_OPINION_MAX_CHARS", raising=False)
 
-    result = await second_opinion._ask_agy("q", "pro", None)
+    result = await second_opinion._ask_agy("q", None)
 
     assert "real clean answer" in result
     assert "Ripgrep" not in result
@@ -370,21 +336,19 @@ async def test_handler_empty_question():
 
 
 # ---------------------------------------------------------------------------
-# 17. _second_opinion_handler unknown model 'zzz' → coerced to the default ('flash')
+# 17. _second_opinion_handler: an unknown or retired alias goes to Antigravity
 # ---------------------------------------------------------------------------
 
-async def test_handler_unknown_model_coerced_to_default(monkeypatch):
-    captured = {}
-
-    async def fake_ask(question, alias, context):
-        captured["alias"] = alias
-        return "OK"
+@pytest.mark.parametrize("model", ["zzz", "flash", "opus", "gemini"])
+async def test_handler_unknown_model_coerced_to_default(monkeypatch, model):
+    async def fake_ask(question, context):
+        return f"agy got {question}"
 
     monkeypatch.setattr(second_opinion, "_ask_agy", fake_ask)
 
-    await second_opinion._second_opinion_handler({"question": "hello", "model": "zzz"})
+    r = await second_opinion._second_opinion_handler({"question": "hello", "model": model})
 
-    assert captured["alias"] == second_opinion._DEFAULT_ALIAS == "flash"
+    assert r["content"][0]["text"] == "agy got hello"
 
 
 # ---------------------------------------------------------------------------
@@ -392,7 +356,7 @@ async def test_handler_unknown_model_coerced_to_default(monkeypatch):
 # ---------------------------------------------------------------------------
 
 async def test_handler_returns_mcp_content_shape(monkeypatch):
-    async def fake_ask(question, alias, context):
+    async def fake_ask(question, context):
         return "OK"
 
     monkeypatch.setattr(second_opinion, "_ask_agy", fake_ask)
@@ -521,15 +485,13 @@ async def test_handler_routes_azure_alias(monkeypatch):
 async def test_handler_azure_alias_but_off_falls_to_agy(monkeypatch):
     monkeypatch.delenv("AZURE_FOUNDRY_KEY", raising=False)
     monkeypatch.delenv("AZURE_FOUNDRY_ENDPOINT", raising=False)
-    captured = {}
 
-    async def fake_agy(question, alias, context):
-        captured["alias"] = alias
+    async def fake_agy(question, context):
         return "AGY"
 
     monkeypatch.setattr(second_opinion, "_ask_agy", fake_agy)
-    await second_opinion._second_opinion_handler({"question": "hi", "model": "grok"})
-    assert captured["alias"] == second_opinion._DEFAULT_ALIAS
+    r = await second_opinion._second_opinion_handler({"question": "hi", "model": "grok"})
+    assert r["content"][0]["text"] == "AGY"
 
 
 # 28. handler panel=true calls _ask_panel
@@ -547,10 +509,10 @@ def test_build_input_schema_enum(monkeypatch):
     monkeypatch.delenv("AZURE_FOUNDRY_KEY", raising=False)
     monkeypatch.delenv("AZURE_FOUNDRY_ENDPOINT", raising=False)
     enum_off = second_opinion._build_input_schema()["properties"]["model"]["enum"]
-    assert "grok" not in enum_off and "pro" in enum_off
+    assert enum_off == ["gemini"]
     _set_azure(monkeypatch)
     enum_on = second_opinion._build_input_schema()["properties"]["model"]["enum"]
-    assert "grok" in enum_on and "deepseek" in enum_on and "pro" in enum_on
+    assert "grok" in enum_on and "deepseek" in enum_on and "gemini" in enum_on
 
 
 # 30. build_antigravity_server builds with ONLY Azure configured (no agy)
@@ -591,7 +553,7 @@ async def test_ask_agy_sends_prompt_over_stdin_not_argv(monkeypatch):
     instead of the gate refusing. Guarding the channel, not just the size.
     """
     big = "x" * 200_000
-    monkeypatch.setattr(second_opinion, "_AGY_MAX_INPUT_CHARS", 300_000, raising=False)
+    monkeypatch.setattr(second_opinion, "_AGY_MAX_INPUT_BYTES", 300_000, raising=False)
     fake_proc = FakeProc(
         b'{"event":"result","result":{"response":"streamed answer"}}\n', b"", returncode=0
     )
@@ -600,7 +562,7 @@ async def test_ask_agy_sends_prompt_over_stdin_not_argv(monkeypatch):
     monkeypatch.setattr(second_opinion.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(second_opinion, "_catalog_cache", None, raising=False)
 
-    result = await second_opinion._ask_agy(big, "pro", None)
+    result = await second_opinion._ask_agy(big, None)
 
     assert not any(len(str(a)) > 131_071 for a in captured["argv"])
     assert "--input-format" in captured["argv"] and "stream-json" in captured["argv"]

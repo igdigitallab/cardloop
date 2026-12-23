@@ -6,7 +6,7 @@ cross-model sanity check before a risky step, a long-context analysis, or offloa
 bulky read/summary onto a separate quota/credit pool instead of the Anthropic subscription.
 
 Two backends, chosen per call by the `model` alias:
-  * **Antigravity (`agy` CLI)** — Google AI Pro quota: flash / pro / opus / sonnet / gpt.
+  * **Antigravity (`agy` CLI)** — Google AI Pro quota: `gemini`, the newest one it lists.
     Free at point of use but occasionally flaky (may return nothing).
   * **Azure AI Foundry (HTTP)** — the operator's Azure credits: grok / deepseek / gpt5.
     Higher quota, billed to sponsored credits — but older models than `tools/opinion` runs.
@@ -26,9 +26,9 @@ built and the tool simply never appears — nothing else in the engine changes.
 Design notes from probing the real backends:
   * `agy` REJECTS an unknown --model: exit 1, empty stdout, "invalid model selection" on
     stderr (older builds fell back silently; they no longer do). A hardcoded model name
-    therefore turns into a hard outage the day Antigravity retires that model -- which is
-    exactly what happened to "Gemini 3.5 Flash (High)". Hence the alias map is a *fallback*
-    and the live `agy models` catalog is the source of truth (see _resolve_model).
+    therefore turns into a hard outage the day Antigravity retires that model, which has
+    happened twice. Hence the live `agy models` catalog is the only source of a name, and
+    when it cannot be read the call names no model at all (see _resolve_model).
   * stdout carries the clean answer; some environments interleave log noise, so we strip
     the known noise line shapes defensively.
   * an empty prompt makes `agy` print "Error: empty prompt" (exit 0) — guarded here.
@@ -48,34 +48,16 @@ from pathlib import Path
 
 import runtime_secrets as _rs  # spec-096 P3b: the cockpit scrubs secrets out of os.environ at start
 
-# Alias -> exact agy model string. Keep this the single source of truth for what the
-# Antigravity backend accepts; an alias outside every map is coerced to the default.
-_MODEL_ALIASES = {
-    "flash":  "Gemini 3.8 Flash (High)",
-    "pro":    "Gemini 3.1 Pro (High)",
-    "opus":   "Claude Opus 4.6 (Thinking)",
-    "sonnet": "Claude Sonnet 4.6 (Thinking)",
-    "gpt":    "GPT-OSS 120B (Medium)",
-}
-# flash, not pro: the live catalog's newest Flash (3.8) is a newer generation than its only
-# Pro (3.1), and it is what the `opinion` CLI already defaults to — one Gemini, not two.
-_DEFAULT_ALIAS = "flash"
-
-# Alias -> slug pattern, matched against the LIVE `agy models` catalog (slug<TAB>display).
-# The catalog is listed newest-first, so the first match is the current generation and the
-# map above only has to survive until the next `agy models` call succeeds.
-_ALIAS_SLUG_RE = {
-    "flash":  re.compile(r"^gemini-[\d.]+-flash-high$"),
-    "pro":    re.compile(r"^gemini-[\d.]+-pro-high$"),
-    "opus":   re.compile(r"^claude-opus-[\w.-]+$"),
-    "sonnet": re.compile(r"^claude-sonnet-[\w.-]+$"),
-    "gpt":    re.compile(r"^gpt-oss-[\w.-]+$"),
-}
-# Measured 2026-09-21 with a canary marker at the END of the prompt: at ~160 000 chars
-# agy still finds it, at 200 000 it does not -- and it answers confidently anyway, exit 0.
-# A silently truncated read is indistinguishable from a good one and worse than no answer,
-# so the call is refused above this instead of warned about. Override deliberately.
-_AGY_MAX_INPUT_CHARS = int(os.getenv("SECOND_OPINION_AGY_MAX_CHARS", "160000"))
+# The one Antigravity choice: the newest Gemini its live catalog lists. Never write a model name
+# here - Google retires them without notice (2026-12: every gemini-3.x, claude-* and gpt-oss-* left
+# the catalog at once), and agy rejects an unknown --model outright.
+_AGY_ALIAS = "gemini"
+_AGY_SLUG_RE = re.compile(r"^gemini-[\w.-]+-high$")
+# Measured 2026-12-23 (agy 1.6.3) with a canary marker at the END of the prompt: 179 742 bytes
+# arrive whole, above ~191 000 the client cuts the tail and the model answers from the beginning.
+# BYTES, not characters: 130 000 Cyrillic letters are 227 KB. An answer to a truncated read is
+# worse than no answer, so the call is refused above this. Override deliberately.
+_AGY_MAX_INPUT_BYTES = int(os.getenv("SECOND_OPINION_AGY_MAX_BYTES", "180000"))
 _CATALOG_TTL_SEC = 3600.0
 _catalog_cache: tuple[float, list[tuple[str, str]]] | None = None
 _catalog_lock: asyncio.Lock | None = None
@@ -152,7 +134,7 @@ async def _agy_catalog() -> list[tuple[str, str]]:
     """`agy models` as [(slug, display), ...], newest-first, cached for an hour.
 
     Never raises and never blocks the loop: on any failure it returns [] and the caller
-    falls back to the static alias map.
+    leaves the choice of a model to agy.
     """
     global _catalog_cache, _catalog_lock
     if _catalog_lock is None:
@@ -181,25 +163,9 @@ async def _agy_catalog() -> list[tuple[str, str]]:
         return rows
 
 
-async def _resolve_model(alias: str) -> str:
-    """Alias -> a model string `agy` accepts TODAY.
-
-    Prefers the live catalog (so a retired generation self-heals); falls back to the static
-    map when `agy models` is unavailable. Returns the default alias's model for an unknown
-    alias, matching the tool schema's own coercion.
-    """
-    static = _MODEL_ALIASES.get(alias, _MODEL_ALIASES[_DEFAULT_ALIAS])
-    pattern = _ALIAS_SLUG_RE.get(alias)
-    if pattern is None:
-        return static
-    catalog = await _agy_catalog()
-    if not catalog:
-        return static
-    for slug, display in catalog:
-        if pattern.match(slug):
-            return display or slug
-    # Alias family gone entirely (e.g. GPT-OSS pulled): static name keeps the error honest.
-    return static
+async def _resolve_model() -> str | None:
+    """The newest Gemini `agy` lists TODAY (the catalog is newest-first); None = let agy choose."""
+    return next((slug for slug, _ in await _agy_catalog() if _AGY_SLUG_RE.match(slug)), None)
 
 
 def _agy_stream_answer(raw: str) -> str:
@@ -229,18 +195,20 @@ def _agy_stream_answer(raw: str) -> str:
     return answer.strip() if saw_result else _strip_noise(raw)
 
 
-async def _ask_agy(question: str, alias: str, context: str | None) -> str:
+async def _ask_agy(question: str, context: str | None) -> str:
     """Run one agy print-mode call and return a human-readable answer (or a clean
     "unavailable" string the agent can read and move on from — never raises)."""
     agy = _resolve_agy()
     if not agy:
         return "⚠️ second_opinion unavailable: the `agy` (Antigravity) binary was not found."
 
-    model = await _resolve_model(alias)
+    model = await _resolve_model()
+    label = model or "Antigravity default"
     prompt = question if not context else f"{question}\n\n--- CONTEXT ---\n{context}"
-    if len(prompt) > _AGY_MAX_INPUT_CHARS:
-        return (f"⚠️ second_opinion refused: {len(prompt)} chars exceeds the {_AGY_MAX_INPUT_CHARS}-char "
-                "ceiling above which Antigravity silently drops the tail of the input and answers "
+    size = len(prompt.encode("utf-8"))
+    if size > _AGY_MAX_INPUT_BYTES:
+        return (f"⚠️ second_opinion refused: {size} bytes exceeds the {_AGY_MAX_INPUT_BYTES}-byte "
+                "ceiling above which Antigravity drops the tail of the input and answers "
                 "from the beginning only. Trim `context`, or ask an Azure model "
                 "(grok/deepseek/gpt5), which is not affected by this.")
     timeout = float(os.getenv("SECOND_OPINION_TIMEOUT", "180"))
@@ -249,7 +217,7 @@ async def _ask_agy(question: str, alias: str, context: str | None) -> str:
     # ⚠️ The prompt goes in over STDIN, never as an argv string. A single argument is
     # capped at MAX_ARG_STRLEN (131071 B) -- NOT the 2 MB ARG_MAX -- so passing it as
     # `-p <prompt>` made every call above ~128 KB die with E2BIG ("failed to launch agy")
-    # *below* the 160 000-char ceiling this function advertises. agy's stdin channel is
+    # *below* the ceiling this function advertises. agy's stdin channel is
     # `--input-format stream-json` plus one NDJSON line; note the envelope key is "event",
     # not the Claude-style "type" (that one is rejected outright).
     payload = json.dumps(
@@ -259,7 +227,7 @@ async def _ask_agy(question: str, alias: str, context: str | None) -> str:
     ) + "\n"
     try:
         proc = await asyncio.create_subprocess_exec(
-            agy, "-p", "", "--model", model,
+            agy, "-p", "", *(["--model", model] if model else []),
             "--input-format", "stream-json", "--output-format", "stream-json",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -277,7 +245,7 @@ async def _ask_agy(question: str, alias: str, context: str | None) -> str:
             await proc.communicate()
         except Exception:
             pass
-        return f"⚠️ second_opinion timed out after {int(timeout)}s (model: {model})."
+        return f"⚠️ second_opinion timed out after {int(timeout)}s (model: {label})."
 
     out = _agy_stream_answer((out_b or b"").decode("utf-8", "replace"))
     if proc.returncode and not out:
@@ -287,7 +255,7 @@ async def _ask_agy(question: str, alias: str, context: str | None) -> str:
         return "⚠️ second_opinion returned no usable answer."
     if len(out) > max_chars:
         out = out[:max_chars] + f"\n\n…[truncated at {max_chars} chars]"
-    return f"[second opinion · {model}]\n\n{out}"
+    return f"[second opinion · {label}]\n\n{out}"
 
 
 async def _azure_chat_once(url: str, key: str, deployment: str, prompt: str,
@@ -383,8 +351,8 @@ async def _ask_panel(question: str, context: str | None) -> str:
             labels.append(f"Azure/{alias}")
             tasks.append(_ask_azure(question, alias, context))
     if _resolve_agy():
-        labels.append("Antigravity/pro")
-        tasks.append(_ask_agy(question, _DEFAULT_ALIAS, context))
+        labels.append(f"Antigravity/{_AGY_ALIAS}")
+        tasks.append(_ask_agy(question, context))
     if not tasks:
         return "⚠️ second_opinion panel unavailable: no providers configured."
     results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -398,7 +366,7 @@ async def _ask_panel(question: str, context: str | None) -> str:
 
 def _build_input_schema() -> dict:
     """Build the tool input schema with the enum of *currently available* model aliases."""
-    aliases = list(_MODEL_ALIASES.keys())
+    aliases = [_AGY_ALIAS]
     if _azure_configured():
         aliases += [a for a in _azure_models().keys() if a not in aliases]
     return {
@@ -413,8 +381,7 @@ def _build_input_schema() -> dict:
                 "enum": aliases,
                 "description": "Which model to consult. Azure credits: grok=xAI Grok 4.3, "
                                "deepseek=DeepSeek-V4, gpt5=OpenAI GPT-5.1. Google quota: "
-                               "flash=newest Gemini Flash, pro=Gemini Pro, opus/sonnet="
-                               "Claude-via-Google, gpt=GPT-OSS. Default: flash.",
+                               "gemini=the newest Gemini Antigravity lists. Default: gemini.",
             },
             "panel": {
                 "type": "boolean",
@@ -445,14 +412,11 @@ async def _second_opinion_handler(args: dict) -> dict:
         text = await _ask_panel(question, context)
         return {"content": [{"type": "text", "text": text}]}
 
-    alias = (args.get("model") or _DEFAULT_ALIAS).strip().lower()
+    alias = (args.get("model") or _AGY_ALIAS).strip().lower()
     if alias in _azure_models() and _azure_configured():
         text = await _ask_azure(question, alias, context)
-    elif alias in _MODEL_ALIASES:
-        text = await _ask_agy(question, alias, context)
-    else:  # unknown alias (or Azure alias with Azure off) → default Google model
-        alias = _DEFAULT_ALIAS
-        text = await _ask_agy(question, alias, context)
+    else:  # "gemini", a retired alias (flash, opus, …), or an Azure alias with Azure off
+        text = await _ask_agy(question, context)
     return {"content": [{"type": "text", "text": text}]}
 
 
@@ -478,7 +442,7 @@ def build_antigravity_server() -> dict | None:
         "FALLBACK second opinion from a DIFFERENT model family, billed to a separate pool "
         "(Azure credits or Google quota) — not the Anthropic budget. If the `opinion` shell "
         "command exists, use IT first: it asks the strongest Codex and Antigravity models in "
-        "parallel, and this tool's models are older, so they are not a like-for-like "
+        "parallel, and this tool's Azure models are older, so they are not a like-for-like "
         "replacement. Reach for this tool only when `opinion` is missing or its engines "
         "failed, and then say in your report which model actually answered and that the "
         "primary engines did not. NOT for routine steps. Pick a `model` or set `panel`=true "
