@@ -26,6 +26,9 @@ PY="$SELF/venv/bin/python"
 CLAUDE="$("$PY" -c 'import claude_agent_sdk,os;print(os.path.dirname(claude_agent_sdk.__file__))')/_bundled/claude"
 [ -x "$CLAUDE" ] || { echo "memory-lint-semantic: bundled CLI not found" >&2; exit 1; }
 
+# Same subscription the cockpit runs on (its account switch), not whatever login ~/.claude holds.
+eval "$("$SELF/tools/claude-acct" env)"
+
 mkdir -p "$(dirname "$REPORT")"
 
 read -r -d '' PROMPT <<EOF || true

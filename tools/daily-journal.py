@@ -1116,9 +1116,23 @@ begin your output with a single line `NOTES_HEADING: <the phrase "Operator notes
 """
 
 
+def _account_env() -> "dict[str, str]":
+    """Env that binds the call to the cockpit's active account ({} = the default login). The
+    journal kept spending the main subscription after the cockpit was switched to another one."""
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        import accounts
+        return accounts.env_overrides()
+    except Exception as exc:  # a digest on the default login beats no digest
+        print(f"[journal] account selection unavailable ({exc!r}) - using the default login", file=sys.stderr)
+        return {}
+
+
 async def _call_model_async(prompt: str, model: str, timeout_s: int) -> str:
-    # This tool always rides the operator's Claude subscription
-    # (~/.claude/.credentials.json), never pay-per-token API billing — pop any
+    # This tool always rides the operator's Claude subscription (the account the
+    # cockpit is switched to), never pay-per-token API billing — pop any
     # stray ANTHROPIC_API_KEY right before the one place it could matter
     # (mirrors bot.py's CLAUDE_AUTH_MODE=subscription guard).
     os.environ.pop("ANTHROPIC_API_KEY", None)
@@ -1131,6 +1145,7 @@ async def _call_model_async(prompt: str, model: str, timeout_s: int) -> str:
         # one place left behind on an older one. Not imported from runtime.py on purpose — this
         # tool stays stdlib-only so it can run from cron without the repo's venv layout.
         cli_path=_cli_path(),
+        env=_account_env(),
         # Zero tools: an empty allowed_tools is dropped by the SDK and grants the full default
         # toolset plus every MCP server; this pair is what actually yields none.
         tools=[],

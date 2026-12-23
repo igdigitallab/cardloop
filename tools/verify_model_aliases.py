@@ -44,9 +44,19 @@ MODELS_URL = "https://api.anthropic.com/v1/models?limit=50"
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _accounts():
+    """The cockpit's accounts.py (stdlib-only): the check must run on the subscription that serves
+    the cockpit's runs, not on whatever login ~/.claude holds."""
+    if _REPO_ROOT not in sys.path:
+        sys.path.insert(0, _REPO_ROOT)
+    import accounts
+    return accounts
+
+
 def _oauth_token() -> "str | None":
     try:
-        with open(os.path.expanduser("~/.claude/.credentials.json")) as f:
+        acc = _accounts()
+        with open(acc.creds_path(acc.active_id())) as f:
             return json.load(f).get("claudeAiOauth", {}).get("accessToken")
     except Exception:
         return None
@@ -147,6 +157,7 @@ def resolve_alias(cli: str, alias: str) -> "str | None":
     """Ask the bundled CLI which model the alias ACTUALLY runs (via the modelUsage key)."""
     env = dict(os.environ)
     env.pop("ANTHROPIC_API_KEY", None)  # subscription only — never bill the API
+    env.update(_accounts().env_overrides())
     try:
         out = subprocess.run(
             [cli, "-p", "Reply with exactly: ok", "--model", alias, "--output-format", "json"],
@@ -167,7 +178,7 @@ def check() -> "tuple[int, list[tuple[str, str, str]]]":
     """Returns (exit_code, mismatches). mismatches = [(family, advertised_id, actual_id)]."""
     token, cli = _oauth_token(), _active_cli()
     if not token:
-        print("SKIP: no OAuth token (~/.claude/.credentials.json) — cannot verify.")
+        print("SKIP: no OAuth token for the active account — cannot verify.")
         return 2, []
     if not cli:
         print("SKIP: no claude CLI found (neither CLAUDE_CLI_PATH nor the venv bundle).")

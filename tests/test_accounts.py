@@ -13,6 +13,7 @@ The invariants worth protecting, in order of how badly they bite:
 """
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -334,3 +335,42 @@ def test_sync_is_idempotent_and_does_not_rewrite_a_file_in_sync(acct):
     acct.env_overrides("second")
 
     assert acct.sync_shared_config(acct.accounts_root() / "second") == []
+
+
+# ── cron tools follow the cockpit's account switch ───────────────────────────
+
+def _tool(name):
+    import importlib.util
+    path = Path(__file__).resolve().parent.parent / "tools" / name
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_").removesuffix(".py"), path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclasses in the tool look their module up by name
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_claude_acct_env_binds_a_shell_to_the_active_account(acct):
+    """The lint scripts eval this output: only `export` lines may reach stdout."""
+    script = Path(__file__).resolve().parent.parent / "tools" / "claude-acct"
+
+    def env():
+        return subprocess.run([str(script), "env"], capture_output=True, text=True, check=True).stdout
+    assert env() == ""                                     # main: nothing to bind
+    cdir, _ = acct.scaffold("work")
+    acct.register("work", "Work", str(cdir))
+    _login(acct, "work")
+    assert acct.set_active("work")[0]
+    assert env() == f"export CLAUDE_CONFIG_DIR={cdir}\n"
+    (cdir / ".credentials.json").unlink()                  # broken selection: a warning, not shell code
+    assert env() == ""
+
+
+def test_journal_and_alias_check_use_the_active_account(acct):
+    cdir, _ = acct.scaffold("work")
+    acct.register("work", "Work", str(cdir))
+    _login(acct, "work")
+    journal, aliases = _tool("daily-journal.py"), _tool("verify_model_aliases.py")
+    assert journal._account_env() == {}
+    assert acct.set_active("work")[0]
+    assert journal._account_env() == {"CLAUDE_CONFIG_DIR": str(cdir)}
+    assert aliases._oauth_token() == "sk-ant-oat01-second"

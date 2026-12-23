@@ -130,6 +130,9 @@ fi
 CLAUDE="$("$PY" -c 'import claude_agent_sdk,os;print(os.path.dirname(claude_agent_sdk.__file__))')/_bundled/claude"
 [ -x "$CLAUDE" ] || { echo "claude-md-lint: bundled CLI not found" >&2; exit 1; }
 
+# Same subscription the cockpit runs on (its account switch), not whatever login ~/.claude holds.
+eval "$("$SELF/tools/claude-acct" env)"
+
 read -r -d '' PROMPT <<EOF || true
 You are linting the CLAUDE.md layer on this machine. These files are injected into EVERY Claude
 session, verbatim. A stale claim here is not dead weight — it is actively believed and acted on.

@@ -11,6 +11,7 @@
 #   tools/claude-acct list                   show accounts + which one the cockpit uses
 #   tools/claude-acct check  work            verify credentials + shared dirs
 #   tools/claude-acct run    work -- <cmd>   run any command bound to that account
+#   eval "$(tools/claude-acct env)"          bind this shell to the account the cockpit runs on
 #
 # The cockpit can do the login itself ("Log in" in the runtime menu — account_login.py runs
 # `claude auth login` for you); this script is the terminal fallback.
@@ -120,6 +121,19 @@ print("switched" if ok else f"refused: {reason}")
 PY
 }
 
+cmd_env() {
+  "$PY" - <<'PY'
+import contextlib, os, shlex, sys
+sys.path.insert(0, os.environ["CARDLOOP_REPO"])
+import accounts
+# accounts.py reports a broken selection with print(); stdout here is eval'ed by a shell.
+with contextlib.redirect_stdout(sys.stderr):
+    env = accounts.env_overrides()
+for key, value in env.items():
+    print(f"export {key}={shlex.quote(value)}")
+PY
+}
+
 export CARDLOOP_REPO="$REPO"
 
 case "${1:-}" in
@@ -129,7 +143,8 @@ case "${1:-}" in
   list|ls)  shift; cmd_list "$@" ;;
   check)    shift; cmd_check "$@" ;;
   use)      shift; cmd_activate "$@" ;;
+  env)      shift; cmd_env "$@" ;;
   *)
-    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 1 ;;
 esac

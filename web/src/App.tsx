@@ -619,6 +619,16 @@ export default function App() {
 
   // Drag-and-drop sidebar order. IMPORTANT: hook must be above any early returns
   // (return <LoginScreen> etc.), otherwise Rules of Hooks are violated → black screen.
+  // A reload restores the active tab id, not the "open" flag of a global tab: the main area
+  // stayed empty until the tab was reopened from the sidebar.
+  useEffect(() => {
+    if (activeId === SCHEDULES_ID) setSchedulesOpen(true)
+    else if (activeId === VAULT_ID) setVaultOpen(true)
+    else if (activeId === USAGE_ID) setUsageOpen(true)
+    else if (activeId === TERMINAL_ID) setTerminalOpen(true)
+    else if (activeId === SETTINGS_ID) setSettingsGlobalOpen(true)
+  }, [activeId])
+
   // If after refresh activeId === GLOBAL_FILES_ID but flag was cleared — restore it
   useEffect(() => {
     if (activeId === GLOBAL_FILES_ID) setGlobalFilesOpen(true)
