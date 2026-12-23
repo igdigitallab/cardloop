@@ -21083,7 +21083,11 @@ async def spa_handler(req: web.Request) -> web.Response:
 
 async def api_schedules_get(req: web.Request) -> web.Response:
     """GET /api/schedules — returns normalised schedule registry.
-    Query params: ?project=id, ?status=broken,stale, ?source=cron,systemd"""
+    Query params: ?project=id, ?status=broken,stale, ?source=cron,systemd
+    With SCHEDULES_FEED set the records come from that file instead (?source is ignored)."""
+    feed_path = _schedules.feed_path()
+    if feed_path:
+        return await _api_schedules_feed(req, feed_path)
     cache = _schedules._read_cache()
     records: list[dict] = cache.get("records", [])
 
@@ -21129,14 +21133,47 @@ async def api_schedules_get(req: web.Request) -> web.Response:
             })
 
     return web.json_response({
+        "mode": "scan",
         "scanned_at": cache.get("scanned_at"),
         "source_statuses": cache.get("source_statuses", []),
         "records": records,
     })
 
 
+async def _api_schedules_feed(req: web.Request, path: str) -> web.Response:
+    """Feed mode of GET /api/schedules: the feed's records plus pending deferred runs."""
+    feed = await asyncio.to_thread(_schedules.read_feed, path)
+    records: list[dict] = feed["records"]
+    for dr in await asyncio.to_thread(_load_deferred):
+        if dr.get("status") != "pending":
+            continue
+        lines = (dr.get("prompt") or "").strip().splitlines()
+        records.append({
+            "id": dr["id"], "deferred_id": dr["id"],
+            "title": lines[0][:80] if lines else dr["id"],
+            "project": dr.get("project"), "host": None,
+            "kind": "schedule", "runner": "other", "enabled": True,
+            "when": "after rate-limit reset" if dr.get("fire_on_reset") else "once",
+            "next_run": dr.get("fire_at"), "last_run": None,
+            "status": "ok", "status_note": None,
+            "ai": [], "manage_url": None, "logs": None,
+        })
+
+    project_filter = req.rel_url.query.get("project", "").strip()
+    if project_filter:
+        records = [r for r in records if r.get("project") == project_filter]
+    allowed = {s.strip() for s in req.rel_url.query.get("status", "").split(",") if s.strip()}
+    if allowed:
+        records = [r for r in records if r.get("status") in allowed]
+    return web.json_response({**feed, "mode": "feed", "records": records})
+
+
 async def api_schedules_scan(req: web.Request) -> web.Response:
     """POST /api/schedules/scan — triggers immediate background re-scan."""
+    if _schedules.feed_path():
+        return web.json_response(
+            {"error": "scanning is disabled: schedules come from the external feed (SCHEDULES_FEED)"},
+            status=409)
     ctx = req.app["ctx"]
     _spawn_bg(_schedules.run_scan(ctx))
     return web.json_response({"queued": True})
@@ -21897,8 +21934,11 @@ async def start(ctx: dict) -> None:
         _STARTUP_BG_TASKS.append(_spawn_bg(_chat_queue_drain_loop(ctx)))
         print(f"[webapp] chat queue drain loop started (interval {_QUEUE_DRAIN_INTERVAL_SEC}s)")
         # Spec-019: Schedules registry — background scan loop
-        _STARTUP_BG_TASKS.append(_spawn_bg(_schedules._schedules_scan_loop(ctx)))
-        print(f"[webapp] schedules scanner started (interval {_schedules._SCAN_INTERVAL_SEC}s)")
+        if _schedules.feed_path():
+            print("[webapp] schedules: external feed (SCHEDULES_FEED), scanner not started")
+        else:
+            _STARTUP_BG_TASKS.append(_spawn_bg(_schedules._schedules_scan_loop(ctx)))
+            print(f"[webapp] schedules scanner started (interval {_schedules._SCAN_INTERVAL_SEC}s)")
         print(f"[webapp] queue drain loop started (interval {_QUEUE_DRAIN_INTERVAL_SEC}s)")
         # Spec-020: Deferred Runs — polling loop
         _STARTUP_BG_TASKS.append(_spawn_bg(_deferred_loop(ctx)))

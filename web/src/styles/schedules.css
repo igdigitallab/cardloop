@@ -1,0 +1,117 @@
+/* ── Schedules screen, external feed mode ─────────────────────────────
+   A table on a wide pane, cards on a narrow one. The switch follows the pane's own width
+   (container query), not the window: the sidebar takes part of a desktop screen. */
+.sched { container: sched / inline-size; display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; color: var(--text); font-size: 13px; }
+.sched-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.sched-head h2 { font-size: 16px; font-weight: 600; }
+.sched-head .btn { margin-left: auto; }
+.sched-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overflow-wrap: anywhere; }
+.sched-dim { color: var(--text2); font-size: 12px; }
+.sched .sched-btn { padding: 4px 10px; font-size: 12px; text-decoration: none; white-space: nowrap; }
+
+.sched-banner { margin: 10px 16px 0; padding: 8px 12px; border-radius: var(--radius-sm); border: 1px solid; }
+.sched-banner.is-error { border-color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+.sched-banner.is-warn { border-color: var(--yellow); background: color-mix(in srgb, var(--yellow) 12%, transparent); }
+
+/* ── Summary: subscription, limits, models ── */
+.sched-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; margin: 10px 16px 0; padding: 10px 12px; background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); }
+.sched-limits { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.sched-limit { width: 150px; }
+.sched-limit-line { display: flex; justify-content: space-between; gap: 8px; font-family: var(--mono); font-size: 11px; }
+.sched-limit-bar { height: 5px; margin: 3px 0; background: var(--bg4); border-radius: 3px; overflow: hidden; }
+.sched-limit-bar div { height: 100%; background: var(--green); }
+.sched-limit.is-warn .sched-limit-bar div { background: var(--yellow); }
+.sched-limit.is-crit .sched-limit-bar div { background: var(--red); }
+.sched-limit-reset { color: var(--text2); font-size: 11px; }
+.sched-models { display: flex; flex-wrap: wrap; gap: 6px; }
+.sched-chip { padding: 2px 8px; border: 1px solid var(--border2); border-radius: 999px; font-size: 12px; }
+.sched-summary-note { flex-basis: 100%; color: var(--text2); font-size: 12px; }
+
+/* ── Filters ── */
+.sched-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px; }
+.sched-filters input, .sched-filters select, .sched-toggle { height: 32px; padding: 0 10px; background: var(--bg2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); font: inherit; min-width: 0; }
+.sched-search { flex: 1 1 180px; max-width: 320px; }
+.sched-toggle { cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+.sched-toggle.has-problems { border-color: var(--red); }
+.sched-toggle.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+.sched-count { font-family: var(--mono); font-size: 12px; }
+.sched-filters select { max-width: 220px; text-overflow: ellipsis; }
+.sched-total { margin-left: auto; }
+.sched-empty { padding: 32px 16px; text-align: center; color: var(--text2); }
+
+/* ── Rows ── */
+.sched-cols { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.3fr) minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr); gap: 12px; align-items: start; padding: 8px 16px; }
+.sched-colhead { position: sticky; top: 0; z-index: 1; background: var(--bg2); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); color: var(--text2); font-size: 12px; font-weight: 600; }
+.sched-cols > div { min-width: 0; }
+.sched-row { border-bottom: 1px solid var(--border); cursor: pointer; }
+.sched-row:hover, .sched-row.is-open { background: var(--bg3); }
+.sched-row.is-error { box-shadow: inset 3px 0 0 var(--red); }
+.sched-row.is-late { box-shadow: inset 3px 0 0 var(--yellow); }
+.sched-row.is-off .sched-title, .sched-row.is-off .sched-c-when { color: var(--text2); }
+.sched-c-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.sched-title, .sched-time { background: none; border: none; padding: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.sched-title { font-weight: 600; }
+.sched-project { color: var(--text2); font-size: 11px; font-family: var(--mono); }
+.sched-ai + .sched-ai { margin-top: 4px; }
+.sched-ai-model { font-weight: 500; }
+.sched-calls { display: block; white-space: nowrap; color: var(--text2); font-size: 11px; font-family: var(--mono); }
+.sched-c-status { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+.sched-badge { --tone: var(--text2); display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; color: color-mix(in srgb, var(--tone) 75%, var(--text)); background: color-mix(in srgb, var(--tone) 15%, transparent); border: 1px solid color-mix(in srgb, var(--tone) 45%, transparent); }
+.sched-badge.is-ok { --tone: var(--green); }
+.sched-badge.is-error { --tone: var(--red); }
+.sched-badge.is-late { --tone: var(--yellow); }
+.sched-badge.is-off { background: transparent; border-style: dashed; }
+.sched-note { color: var(--text2); font-size: 12px; }
+
+/* ── Expanded details ── */
+.sched-details { padding: 4px 16px 14px; cursor: auto; display: flex; flex-direction: column; gap: 10px; }
+.sched-ai-detail { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.sched-details dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; }
+.sched-details dt { color: var(--text2); font-size: 12px; font-weight: 600; }
+.sched-details code { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; user-select: all; }
+.sched-details a:not(.btn) { color: var(--text); }
+.sched-logs { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 10px; }
+.sched-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+@container sched (max-width: 860px) {
+  .sched-colhead { display: none; }
+  .sched-list { display: flex; flex-direction: column; gap: 8px; padding: 0 10px 16px; }
+  .sched-row { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg2); }
+  .sched-cols {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas: "title title" "badge when" "note note" "ai ai" "last next";
+    gap: 0 10px; padding: 10px 12px;
+  }
+  /* Spacing as margins: an absent note or AI cell then leaves no doubled gap. */
+  .sched-badge, .sched-c-when, .sched-note, .sched-c-ai, .sched-c-last, .sched-c-next { margin-top: 6px; }
+  .sched-c-title { grid-area: title; }
+  .sched-c-when { grid-area: when; text-align: right; color: var(--text2); }
+  .sched-c-ai { grid-area: ai; }
+  .sched-c-ai:has(.sched-no-ai) { display: none; }
+  .sched-calls { display: inline-block; margin-left: 8px; }
+  .sched-c-last { grid-area: last; }
+  .sched-c-next { grid-area: next; }
+  .sched-c-last::before, .sched-c-next::before { content: attr(data-label); display: block; color: var(--text2); font-size: 11px; }
+  /* The badge and its note take their own places in the card. */
+  .sched-c-status { display: contents; }
+  .sched-badge { grid-area: badge; justify-self: start; }
+  .sched-note { grid-area: note; }
+  .sched-summary, .sched-banner { margin-left: 10px; margin-right: 10px; }
+  .sched-filters { padding: 10px; }
+  .sched-details { padding: 2px 12px 12px; border-top: 1px solid var(--border); padding-top: 10px; }
+}
+
+@container sched (max-width: 520px) {
+  .sched-limits { width: 100%; }
+  .sched-limit { flex: 1 1 130px; width: auto; }
+  .sched-search { flex-basis: 100%; max-width: none; }
+  .sched-filters select, .sched-toggle { flex: 1 1 40%; max-width: none; }
+  .sched-total { flex-basis: 100%; }
+}
+
+/* ≥16px keeps iOS from zooming into a focused field; fingers need taller targets. */
+@media (pointer: coarse) {
+  .sched-filters input, .sched-filters select { font-size: 16px; }
+  .sched-filters input, .sched-filters select, .sched-toggle { height: 40px; }
+  .sched .sched-btn { padding: 8px 14px; }
+}

@@ -38,6 +38,10 @@ os.environ.pop("GROK_ACCESS", None)
 # an agent shell inside the cockpit inherits the service's value. Its tests pass the env explicitly.
 os.environ.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
 
+# SCHEDULES_FEED is read live too: inherited from the service env it would flip every
+# scanner test into feed mode. The feed tests set it with monkeypatch.
+os.environ.pop("SCHEDULES_FEED", None)
+
 # The SDK release watch is the one component that would reach the network from a test.
 # Force it off for the whole suite; the tests that exercise it flip _SDK_CHECK_ENABLED
 # back on and monkeypatch the fetch, so no test can ever actually call PyPI.

@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback } from 'react'
 import { api } from '../api'
 import { t } from '../i18n'
+import type { FeedResponse } from '../lib/schedulesFeed'
+import { SchedulesFeed } from './SchedulesFeed'
 
 export interface ScheduleRecord {
   id: string
@@ -15,7 +17,10 @@ export interface ScheduleRecord {
   annotations: Record<string, unknown>
 }
 
-export interface SchedulesResponse {
+export type SchedulesResponse = ScanResponse | FeedResponse
+
+export interface ScanResponse {
+  mode: 'scan'
   scanned_at: string | null
   source_statuses: Array<{ source: string; status: string; count?: number; error?: string }>
   records: ScheduleRecord[]
@@ -119,10 +124,10 @@ export function SchedulesTab() {
     }
   }
 
-  const handleInvestigate = async (record: ScheduleRecord) => {
-    setInvestigatingId(record.id)
+  const handleInvestigate = async (id: string) => {
+    setInvestigatingId(id)
     try {
-      const res = await api.schedulesInvestigate(record.id)
+      const res = await api.schedulesInvestigate(id)
       showToast(`${t['schedules.investigate_created']}: ${res.card_id}`)
       load()
     } catch (e: unknown) {
@@ -132,10 +137,9 @@ export function SchedulesTab() {
     }
   }
 
-  const handleCancel = async (record: ScheduleRecord) => {
-    const deferredId = record.annotations?.deferred_id as string | undefined
+  const handleCancel = async (id: string, deferredId: string | undefined) => {
     if (!deferredId) return
-    setCancellingId(record.id)
+    setCancellingId(id)
     try {
       await api.deferredDelete(deferredId)
       showToast(t['schedules.deferred_cancelled'])
@@ -152,11 +156,45 @@ export function SchedulesTab() {
     setTimeout(() => setToast(null), 4000)
   }
 
+  const toastBox = toast && (
+    <div style={{
+      position: 'fixed',
+      bottom: 24,
+      right: 24,
+      padding: '10px 18px',
+      background: 'var(--bg-card)',
+      border: '1px solid var(--border2)',
+      borderRadius: 8,
+      fontSize: 13,
+      zIndex: 9999,
+    }}>
+      {toast}
+    </div>
+  )
+
+  if (data?.mode === 'feed') {
+    return (
+      <>
+        <SchedulesFeed
+          data={data}
+          loadError={error}
+          investigatingId={investigatingId}
+          cancellingId={cancellingId}
+          onReload={load}
+          onInvestigate={handleInvestigate}
+          onCancel={handleCancel}
+          onToast={showToast}
+        />
+        {toastBox}
+      </>
+    )
+  }
+
   const records = data?.records ?? []
 
   // Unique sources/projects for filter dropdowns
-  const allSources = Array.from(new Set((data?.records ?? []).map(r => r.source))).sort()
-  const allProjects = Array.from(new Set((data?.records ?? []).map(r => r.project).filter(Boolean) as string[])).sort()
+  const allSources = Array.from(new Set(records.map(r => r.source))).sort()
+  const allProjects = Array.from(new Set(records.map(r => r.project).filter(Boolean) as string[])).sort()
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden' }}>
@@ -308,7 +346,7 @@ export function SchedulesTab() {
                         <button
                           className="btn btn-secondary btn-xs"
                           disabled={cancellingId === record.id}
-                          onClick={() => handleCancel(record)}
+                          onClick={() => handleCancel(record.id, record.annotations?.deferred_id as string | undefined)}
                           title={t['schedules.deferred_cancel_title']}
                           style={{ color: '#ef4444', borderColor: '#ef444433' }}
                         >
@@ -320,7 +358,7 @@ export function SchedulesTab() {
                         <button
                           className="btn btn-secondary btn-xs"
                           disabled={investigatingId === record.id}
-                          onClick={() => handleInvestigate(record)}
+                          onClick={() => handleInvestigate(record.id)}
                           title={t['schedules.investigate_title']}
                         >
                           {investigatingId === record.id
@@ -385,22 +423,7 @@ export function SchedulesTab() {
         </div>
       )}
 
-      {/* Toast */}
-      {toast && (
-        <div style={{
-          position: 'fixed',
-          bottom: 24,
-          right: 24,
-          padding: '10px 18px',
-          background: 'var(--bg-card)',
-          border: '1px solid var(--border2)',
-          borderRadius: 8,
-          fontSize: 13,
-          zIndex: 9999,
-        }}>
-          {toast}
-        </div>
-      )}
+      {toastBox}
     </div>
   )
 }

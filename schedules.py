@@ -8,6 +8,9 @@ Broken-cron detection (acceptance-critical): a cron entry that redirects stdout/
 to a path whose parent directory does not exist is marked status="broken".
 
 Phase C: stale/broken transitions emit _report_incident (anti-flood dedup + bootstrap flag).
+
+External feed: with SCHEDULES_FEED set, the registry is whatever that JSON file says (written
+by another tool); the collector above does not run. Contract: docs/API.md "External feed".
 """
 
 from __future__ import annotations
@@ -18,10 +21,12 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import runtime_secrets as _rs  # spec-096 P3b: the cockpit scrubs secrets out of os.environ at start
 
@@ -893,6 +898,197 @@ def _save_annotations(annotations: dict) -> None:
         log.warning("[schedules] failed to save annotations: %s", e)
 
 
+# ── External feed (SCHEDULES_FEED) ───────────────────────────────────────────
+
+FEED_VERSION = 1
+FEED_MAX_BYTES = 5 * 1024 * 1024
+FEED_DEFAULT_STALE_SEC = 1800     # used when the feed does not say how long it stays fresh
+_FEED_TEXT_MAX = 4000             # characters kept of any one text value
+_FEED_LIST_MAX = 50               # entries kept of ai[], limits[], models[]
+_FEED_KINDS = ("schedule", "event")
+_FEED_STATUSES = ("ok", "error", "late", "unknown", "off")
+
+
+def feed_path() -> str | None:
+    """Path of the external feed, or None (scan mode). Set = feed mode, file or no file."""
+    raw = os.environ.get("SCHEDULES_FEED", "").strip()
+    return os.path.expanduser(raw) if raw else None
+
+
+def _feed_text(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    # A lone surrogate is legal JSON but cannot be written to TASKS.md as UTF-8.
+    text = value[:_FEED_TEXT_MAX].encode("utf-8", "replace").decode("utf-8").strip()
+    return text or None
+
+
+def _feed_number(value: Any) -> "int | float | None":
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    # The range test also rejects NaN/Infinity, which are not valid JSON on the way out.
+    return value if -1e15 < value < 1e15 else None
+
+
+def _feed_datetime(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _feed_time(value: Any) -> str | None:
+    parsed = _feed_datetime(value)
+    return parsed.isoformat().replace("+00:00", "Z") if parsed else None
+
+
+def _feed_url(value: Any) -> str | None:
+    """Only a plain http(s) URL survives: the screen renders it as a link."""
+    url = _feed_text(value)
+    if not url or any(c.isspace() or ord(c) < 32 for c in url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    return url if parts.scheme.lower() in ("http", "https") and parts.netloc else None
+
+
+def _feed_dicts(value: Any) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    return [v for v in value[:_FEED_LIST_MAX] if isinstance(v, dict)]
+
+
+def _feed_record(raw: Any) -> dict | None:
+    """One normalised record, or None when id/title/kind/status are not all there.
+
+    A kind or status outside the contract is shown as schedule / unknown rather than
+    dropped: a job must not vanish from the screen because the writer learned a new word.
+    """
+    if not isinstance(raw, dict):
+        return None
+    rec_id, title, kind, status = (_feed_text(raw.get(k)) for k in ("id", "title", "kind", "status"))
+    if not (rec_id and title and kind and status):
+        return None
+    ai = []
+    for entry in _feed_dicts(raw.get("ai")):
+        item = {
+            "does": _feed_text(entry.get("does")),
+            "model": _feed_text(entry.get("model")),
+            "via": _feed_text(entry.get("via")),
+            "calls_24h": _feed_number(entry.get("calls_24h")),
+            "last_call": _feed_time(entry.get("last_call")),
+        }
+        if any(v is not None for v in item.values()):
+            ai.append(item)
+    enabled = raw.get("enabled")
+    return {
+        "id": rec_id,
+        "title": title,
+        "project": _feed_text(raw.get("project")),
+        "host": _feed_text(raw.get("host")),
+        "kind": kind if kind in _FEED_KINDS else "schedule",
+        "runner": _feed_text(raw.get("runner")),
+        "enabled": enabled if isinstance(enabled, bool) else None,
+        "when": _feed_text(raw.get("when")),
+        "next_run": _feed_time(raw.get("next_run")),
+        "last_run": _feed_time(raw.get("last_run")),
+        "status": status if status in _FEED_STATUSES else "unknown",
+        "status_note": _feed_text(raw.get("status_note")),
+        "ai": ai,
+        "manage_url": _feed_url(raw.get("manage_url")),
+        "logs": _feed_text(raw.get("logs")),
+    }
+
+
+def _feed_summary(raw: Any) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "account": _feed_text(raw.get("account")),
+        "limits": [
+            {"label": _feed_text(v.get("label")), "pct": _feed_number(v.get("pct")),
+             "resets_at": _feed_time(v.get("resets_at"))}
+            for v in _feed_dicts(raw.get("limits"))
+        ],
+        "models": [
+            {"tier": _feed_text(v.get("tier")), "label": _feed_text(v.get("label"))}
+            for v in _feed_dicts(raw.get("models"))
+        ],
+        "note": _feed_text(raw.get("note")),
+    }
+
+
+def _feed_error(message: str) -> dict:
+    return {"generated_at": None, "stale": False, "error": message,
+            "ai_summary": None, "dropped": 0, "records": []}
+
+
+def read_feed(path: str, now: datetime | None = None) -> dict:
+    """Read and normalise the external feed. Blocking (call it off the event loop).
+
+    Never raises: an unusable file is returned as {"error": ...} with no records, a bad
+    record is left out and counted in "dropped".
+    """
+    try:
+        # Checked before open(): opening a FIFO would block the worker thread for good.
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return _feed_error("feed is not a regular file")
+        with open(path, "rb") as fh:
+            blob = fh.read(FEED_MAX_BYTES + 1)
+        if len(blob) > FEED_MAX_BYTES:
+            return _feed_error("feed file is larger than 5 MB")
+        data = json.loads(blob.decode("utf-8-sig"), parse_constant=lambda _: None)
+    except FileNotFoundError:
+        return _feed_error("feed file not found")
+    except OSError:
+        return _feed_error("feed file cannot be read")
+    except (ValueError, RecursionError):
+        return _feed_error("feed file is not valid JSON")
+
+    if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+        return _feed_error("feed file has no records list")
+    if data.get("version") != FEED_VERSION:
+        return _feed_error(f"unsupported feed version (expected {FEED_VERSION})")
+
+    records: list[dict] = []
+    seen: set[str] = set()
+    dropped = 0
+    for raw in data["records"]:
+        record = _feed_record(raw)
+        if record is None or record["id"] in seen:
+            dropped += 1
+            continue
+        seen.add(record["id"])
+        records.append(record)
+
+    generated = _feed_datetime(data.get("generated_at"))
+    stale_after = _feed_number(data.get("stale_after_sec"))
+    if stale_after is None or stale_after <= 0:
+        stale_after = FEED_DEFAULT_STALE_SEC
+    now = now or datetime.now(timezone.utc)
+    return {
+        "generated_at": _feed_time(data.get("generated_at")),
+        # A feed that does not say when it was written cannot be trusted as current.
+        "stale": generated is None or (now - generated).total_seconds() > stale_after,
+        "error": None,
+        "ai_summary": _feed_summary(data.get("ai_summary")),
+        "dropped": dropped,
+        "records": records,
+    }
+
+
 # ── Stale / broken detection & incident emission ──────────────────────────────
 
 def _load_cache_raw() -> dict | None:
@@ -1077,7 +1273,12 @@ async def run_scan(ctx: dict) -> dict:
 
 
 async def _schedules_scan_loop(ctx: dict) -> None:
-    """Background task: scan on startup, then every SCHEDULES_SCAN_INTERVAL seconds."""
+    """Background task: scan on startup, then every SCHEDULES_SCAN_INTERVAL seconds.
+
+    Returns at once in feed mode: no scanning and no incident cards from the scanner.
+    """
+    if feed_path():
+        return
     # Initial scan
     try:
         await run_scan(ctx)
@@ -1096,13 +1297,22 @@ async def _schedules_scan_loop(ctx: dict) -> None:
 
 # ── Investigate action ─────────────────────────────────────────────────────────
 
-async def investigate_schedule(ctx: dict, record_id: str) -> dict:
+async def investigate_schedule(ctx: dict, record_id: str) -> dict | None:
     """
     Phase B: create a Backlog card for an investigate action on a schedule entry.
     The card is created in the relevant project (or 'cardloop' if no project).
-    Returns {"card_id": "..."}.
+    The entry comes from the external feed in feed mode, from the scan cache otherwise.
+    Returns {"card_id": "..."}, or None when the entry (or any project) does not exist.
     """
-    import webapp as _wa
+    path = feed_path()
+    if path:
+        feed = await asyncio.to_thread(read_feed, path)
+        record = next((r for r in feed["records"] if r["id"] == record_id), None)
+        if record is None:
+            return None
+        text, description = _feed_investigation(record)
+        return await _create_investigation_card(
+            ctx, [record["project"], "cardloop"], text, description)
 
     cache = _read_cache()
     record = None
@@ -1114,17 +1324,6 @@ async def investigate_schedule(ctx: dict, record_id: str) -> dict:
     if record is None:
         return None  # caller should return 404
 
-    project_id = record.get("project") or "cardloop"
-    project = _wa._find_project_by_id(ctx, project_id)
-    if project is None:
-        # Fall back to any registered project
-        projects = _wa._collect_projects(ctx)
-        project = projects[0] if projects else None
-    if project is None:
-        return None
-
-    cwd = project["cwd"]
-    name = project["name"]
     cmd = record.get("command", record_id)
     text = f"[schedules] investigate: {cmd[:100]}"
     description = (
@@ -1141,7 +1340,57 @@ async def investigate_schedule(ctx: dict, record_id: str) -> dict:
         f"with fields: `purpose` (string), `updated_at` (ISO timestamp).\n"
         f"4. If the script is broken, also set `status: broken` in the annotation.\n"
     )
+    return await _create_investigation_card(
+        ctx, [record.get("project") or "cardloop"], text, description)
 
+
+def _one_line(value: str | None) -> str:
+    """Feed text on one line, so it cannot add headings or card markers to TASKS.md."""
+    return " ".join((value or "-").replace("<!--", "").replace("-->", "").split())
+
+
+def _feed_investigation(record: dict) -> tuple[str, str]:
+    """(card text, card description) for a feed record."""
+    text = f"[schedules] investigate: {_one_line(record['title'])[:100]}"
+    description = (
+        f"Investigate scheduled job `{_one_line(record['id'])}`.\n"
+        f"Title: {_one_line(record['title'])}\n"
+        f"Project: {_one_line(record['project'])}\n"
+        f"Host: {_one_line(record['host'])}\n"
+        f"Runner: {_one_line(record['runner'])}\n"
+        f"When: {_one_line(record['when'])}\n"
+        f"Status: {record['status']} ({_one_line(record['status_note'])})\n"
+        f"Last run: {record['last_run'] or '-'}\n"
+        f"Logs: {_one_line(record['logs'])}\n"
+        f"\n"
+        f"Tasks:\n"
+        f"1. Read the job or service definition.\n"
+        f"2. Read the logs and check git log for recent changes.\n"
+        f"3. Report the cause and the fix on this card.\n"
+    )
+    return text, description
+
+
+async def _create_investigation_card(
+    ctx: dict, project_ids: list, text: str, description: str,
+) -> dict | None:
+    """Insert the card into the Backlog of the first project id that exists (else any project)."""
+    import webapp as _wa
+
+    project = None
+    for project_id in project_ids:
+        project = _wa._find_project_by_id(ctx, project_id) if project_id else None
+        if project is not None:
+            break
+    if project is None:
+        # Fall back to any registered project
+        projects = _wa._collect_projects(ctx)
+        project = projects[0] if projects else None
+    if project is None:
+        return None
+
+    cwd = project["cwd"]
+    name = project["name"]
     async with _wa._get_board_lock(cwd):
         _, preamble, cols = _wa._load_board(cwd)
         card_id = _wa._new_card_id()

@@ -380,11 +380,12 @@ Free-form chats not tied to a project (`cwd=$HOME`). Shown in tab bar, hidden fr
 
 Global view of all scheduled tasks on the server (cron, systemd timers, Claude jobs,
 Coolify, n8n, in-process).  The registry is **read-only** from the API layer.
+With `SCHEDULES_FEED` set it is replaced by an [external feed](#external-feed).
 
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
-| `GET` | `/api/schedules` | Returns full normalised schedule registry. Query params: `?project=<id>` (filter by project), `?status=broken,stale` (comma-separated), `?source=cron,systemd` (comma-separated). Response: `{scanned_at, source_statuses, records[]}` | Yes |
-| `POST` | `/api/schedules/scan` | Trigger immediate background re-scan. Response: `{queued: true}` | Yes |
+| `GET` | `/api/schedules` | Returns full normalised schedule registry. Query params: `?project=<id>` (filter by project), `?status=broken,stale` (comma-separated), `?source=cron,systemd` (comma-separated). Response: `{mode: "scan", scanned_at, source_statuses, records[]}`; in feed mode see [External feed](#external-feed) | Yes |
+| `POST` | `/api/schedules/scan` | Trigger immediate background re-scan. Response: `{queued: true}`; 409 in feed mode | Yes |
 | `POST` | `/api/schedules/{id}/investigate` | Create a Backlog investigation card for the schedule entry. Response: `{card_id: "..."}` | Yes |
 
 ### Record schema
@@ -407,7 +408,62 @@ Coolify, n8n, in-process).  The registry is **read-only** from the API layer.
 Cache file: `data/schedules_cache.json` (gitignored). Annotations overlay: `data/schedules_annotations.json`.
 Scan interval: env `SCHEDULES_SCAN_INTERVAL` (default 300s).
 
----
+### External feed
+
+Set `SCHEDULES_FEED=/path/to/feed.json` to show a registry that another tool maintains. Then:
+
+- the screen shows the file's records and nothing from the built-in scanner; pending
+  [deferred runs](#deferred-runs-spec-020) stay listed and can still be cancelled;
+- the scanner loop does not run (so it files no incident cards), `POST /api/schedules/scan`
+  answers 409, and `investigate` works on feed records;
+- the file is read on every request. Write it atomically (temp file, then rename).
+
+Unset, nothing changes.
+
+**File format, version 1:**
+
+```json
+{
+  "version": 1,
+  "generated_at": "2026-01-15T21:00:00Z",
+  "stale_after_sec": 1800,
+  "ai_summary": {
+    "account": "Team subscription",
+    "limits": [{"label": "5 h", "pct": 12.0, "resets_at": "2026-01-16T02:20:00Z"}],
+    "models": [{"tier": "opus", "label": "Opus"}],
+    "note": null
+  },
+  "records": [{
+    "id": "nightly-report", "title": "nightly report", "project": "reports", "host": "server-1",
+    "kind": "schedule", "runner": "systemd", "enabled": true,
+    "when": "every 4 hours", "next_run": "2026-01-16T00:00:00Z", "last_run": "2026-01-15T20:00:00Z",
+    "status": "ok", "status_note": null,
+    "ai": [{"does": "summarises the day", "model": "Haiku", "via": "subscription",
+            "calls_24h": 6, "last_call": "2026-01-15T20:00:00Z"}],
+    "manage_url": "https://scheduler.example/jobs/nightly-report",
+    "logs": "journalctl -u nightly-report -n 100"
+  }]
+}
+```
+
+- `id`, `title`, `kind`, `status` are required. Every other field may be `null` or missing;
+  unknown fields are ignored. Text values are shown as they are, in any language.
+- `kind`: `schedule` | `event`. `runner`: `xyops`, `systemd`, `cron`, `in_process`, `pbs`,
+  `other`. `status`: `ok` | `error` | `late` | `unknown` | `off`. An unrecognised `kind` is
+  shown as `schedule`, an unrecognised `status` as `unknown`.
+- Times are ISO-8601; one without an offset is read as UTC. `manage_url` is kept only when
+  it is an `http`/`https` URL.
+- `stale_after_sec` defaults to 1800. The feed is stale when `generated_at` is older than
+  that, or missing.
+- Limits: 5 MB per file, 4000 characters per text value, 50 entries per `ai`/`limits`/`models`.
+- A record without the required fields, or repeating an earlier `id`, is left out and
+  counted in `dropped`.
+
+**`GET /api/schedules` in feed mode** returns
+`{mode: "feed", generated_at, stale, error, ai_summary, dropped, records[]}`. A missing,
+oversized or invalid file is not an HTTP error: `error` holds the reason and `records` has
+only the deferred runs. Deferred runs carry `deferred_id`. `?project=` and `?status=`
+filter the records; `?source=` is ignored.
 
 ---
 

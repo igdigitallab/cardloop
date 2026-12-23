@@ -8,8 +8,10 @@ Covers all phases:
 """
 import asyncio
 import json
+import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -965,3 +967,214 @@ def test_collect_in_process_preserves_project_field(tmp_path):
     records = _sched._collect_in_process()
     projects = {r["project"] for r in records}
     assert "example-bot" in projects
+
+
+# ─────────────────────────── External feed (SCHEDULES_FEED) ───────────────────
+
+_NOW = datetime(2026, 1, 15, 21, 10, tzinfo=timezone.utc)
+
+
+def _feed_record(**over):
+    rec = {"id": "job-1", "title": "nightly report", "kind": "schedule", "status": "ok"}
+    rec.update(over)
+    return rec
+
+
+def _write_feed(path: Path, records, **over) -> Path:
+    body = {"version": 1, "generated_at": "2026-01-15T21:00:00Z", "stale_after_sec": 1800,
+            "records": records}
+    body.update(over)
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def feed_file(tmp_path, monkeypatch):
+    path = tmp_path / "feed.json"
+    monkeypatch.setenv("SCHEDULES_FEED", str(path))
+    return path
+
+
+@pytest.fixture
+def deferred_file(tmp_path, monkeypatch):
+    path = tmp_path / "deferred.json"
+    monkeypatch.setattr(_webapp, "_DEFERRED_FILE", path)
+    return path
+
+
+def test_read_feed_normalises_a_full_record(tmp_path):
+    path = _write_feed(tmp_path / "f.json", [_feed_record(
+        project="reports", when="every 4 hours", last_run="2026-01-15T20:00:00",
+        next_run="2026-01-16T01:00:00+01:00", manage_url="https://scheduler.example/#j?id=1",
+        unknown_field={"x": 1},
+        ai=[{"does": "sums up", "model": "Haiku", "calls_24h": "6"}, "junk", {}],
+    )], ai_summary={"account": "Team", "limits": [{"label": "5 h", "pct": 12, "resets_at": "nope"}],
+                    "models": [{"tier": "opus", "label": "Opus"}], "note": None})
+    feed = _sched.read_feed(str(path), now=_NOW)
+    assert feed["error"] is None and feed["stale"] is False and feed["dropped"] == 0
+    rec = feed["records"][0]
+    assert rec["last_run"] == "2026-01-15T20:00:00Z"      # no offset = UTC
+    assert rec["next_run"] == "2026-01-16T00:00:00Z"
+    assert rec["manage_url"] == "https://scheduler.example/#j?id=1"
+    assert rec["ai"] == [{"does": "sums up", "model": "Haiku", "via": None,
+                          "calls_24h": 6.0, "last_call": None}]
+    assert rec["host"] is None and rec["enabled"] is None and "unknown_field" not in rec
+    assert feed["ai_summary"]["limits"] == [{"label": "5 h", "pct": 12, "resets_at": None}]
+
+
+@pytest.mark.parametrize("url", ["javascript:alert(1)", "file:///etc/passwd", "//host/x",
+                                 "http://[", "https:no-host", "ht tp://x", 7])
+def test_read_feed_keeps_only_http_urls(tmp_path, url):
+    path = _write_feed(tmp_path / "f.json", [_feed_record(manage_url=url)])
+    assert _sched.read_feed(str(path), now=_NOW)["records"][0]["manage_url"] is None
+
+
+def test_read_feed_drops_and_counts_bad_records(tmp_path):
+    path = _write_feed(tmp_path / "f.json", [
+        _feed_record(), "text", None, _feed_record(id=None), _feed_record(id="t", title=""),
+        _feed_record(id="k", kind=None), _feed_record(id="s", status=5),
+        _feed_record(),                                        # repeated id
+        _feed_record(id="new", kind="cron-ish", status="paused"),
+    ])
+    feed = _sched.read_feed(str(path), now=_NOW)
+    assert [r["id"] for r in feed["records"]] == ["job-1", "new"]
+    assert feed["dropped"] == 7
+    assert (feed["records"][1]["kind"], feed["records"][1]["status"]) == ("schedule", "unknown")
+
+
+@pytest.mark.parametrize("content", [
+    "{not json", "[]", '{"version":1}', '{"version":2,"records":[]}', "[" * 200_000, "\udcff",
+])
+def test_read_feed_broken_file_is_an_error_state(tmp_path, content):
+    path = tmp_path / "f.json"
+    path.write_bytes(content.encode("utf-8", "surrogateescape"))
+    feed = _sched.read_feed(str(path))
+    assert feed["error"] and feed["records"] == []
+
+
+def test_read_feed_missing_and_not_a_file(tmp_path):
+    assert _sched.read_feed(str(tmp_path / "absent.json"))["error"] == "feed file not found"
+    assert _sched.read_feed(str(tmp_path))["error"] == "feed is not a regular file"
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    assert _sched.read_feed(str(fifo))["error"] == "feed is not a regular file"
+
+
+def test_read_feed_refuses_oversized_file(tmp_path):
+    path = _write_feed(tmp_path / "f.json", [_feed_record()], pad="x" * _sched.FEED_MAX_BYTES)
+    feed = _sched.read_feed(str(path))
+    assert "larger than 5 MB" in feed["error"] and feed["records"] == []
+
+
+def test_read_feed_output_is_strict_json(tmp_path):
+    path = tmp_path / "f.json"
+    path.write_text('{"version":1,"generated_at":"2026-01-15T21:00:00Z","stale_after_sec":NaN,'
+                    '"records":[{"id":"a","title":"\\ud800 t","kind":"event","status":"ok",'
+                    '"ai":[{"model":"m","calls_24h":1e999}]}]}')
+    feed = _sched.read_feed(str(path), now=_NOW)
+    json.dumps(feed, allow_nan=False)
+    feed["records"][0]["title"].encode("utf-8")
+    assert feed["records"][0]["ai"][0]["calls_24h"] is None
+
+
+@pytest.mark.parametrize("over,stale", [
+    ({}, False),                                                    # 10 min old, limit 30
+    ({"stale_after_sec": 300}, True),
+    ({"generated_at": "2026-01-15T20:00:00Z", "stale_after_sec": None}, True),   # default 1800
+    ({"generated_at": None}, True),
+])
+def test_read_feed_staleness(tmp_path, over, stale):
+    path = _write_feed(tmp_path / "f.json", [], **over)
+    assert _sched.read_feed(str(path), now=_NOW)["stale"] is stale
+
+
+async def test_api_schedules_scan_mode_is_marked(aiohttp_client, schedules_app, fake_ctx):
+    client = await aiohttp_client(schedules_app)
+    resp = await client.get("/api/schedules", headers=auth_headers(fake_ctx))
+    data = await resp.json()
+    assert data["mode"] == "scan"
+    assert set(data) == {"mode", "scanned_at", "source_statuses", "records"}
+
+
+async def test_api_schedules_feed_mode(aiohttp_client, schedules_app, fake_ctx, feed_file,
+                                       deferred_file):
+    """Feed records plus pending deferred runs; nothing from the scanner cache."""
+    _sched._CACHE_PATH.write_text(json.dumps({"records": [{"id": "from-scanner"}]}))
+    _write_feed(feed_file, [_feed_record(project="a"), _feed_record(id="job-2", status="error")])
+    deferred_file.write_text(json.dumps([
+        {"id": "def-1", "status": "pending", "prompt": "audit\nmore", "project": "a",
+         "fire_at": None, "fire_on_reset": True},
+        {"id": "def-2", "status": "fired", "prompt": "done"},
+    ]))
+    client = await aiohttp_client(schedules_app)
+    resp = await client.get("/api/schedules", headers=auth_headers(fake_ctx))
+    assert resp.status == 200
+    data = await resp.json()
+    assert data["mode"] == "feed" and data["error"] is None and data["stale"] is True
+    assert data["dropped"] == 0 and data["ai_summary"] is None
+    assert [r["id"] for r in data["records"]] == ["job-1", "job-2", "def-1"]
+    deferred = data["records"][2]
+    assert (deferred["deferred_id"], deferred["title"], deferred["when"]) == (
+        "def-1", "audit", "after rate-limit reset")
+
+    resp = await client.get("/api/schedules?status=error", headers=auth_headers(fake_ctx))
+    assert [r["id"] for r in (await resp.json())["records"]] == ["job-2"]
+
+
+async def test_api_schedules_feed_mode_broken_file(aiohttp_client, schedules_app, fake_ctx,
+                                                   feed_file, deferred_file):
+    """An unreadable feed is a 200 with an error, and deferred runs stay visible."""
+    feed_file.write_text("{oops")
+    deferred_file.write_text(json.dumps(
+        [{"id": "def-1", "status": "pending", "prompt": "p", "fire_at": "2026-02-01T00:00:00Z"}]))
+    client = await aiohttp_client(schedules_app)
+    resp = await client.get("/api/schedules", headers=auth_headers(fake_ctx))
+    assert resp.status == 200
+    data = await resp.json()
+    assert data["error"] == "feed file is not valid JSON"
+    assert [r["id"] for r in data["records"]] == ["def-1"]
+
+
+async def test_api_schedules_scan_refused_in_feed_mode(aiohttp_client, schedules_app, fake_ctx,
+                                                       feed_file):
+    client = await aiohttp_client(schedules_app)
+    with patch.object(_sched, "run_scan", new=AsyncMock()) as scan:
+        resp = await client.post("/api/schedules/scan", headers=auth_headers(fake_ctx))
+    assert resp.status == 409
+    assert "SCHEDULES_FEED" in (await resp.json())["error"]
+    scan.assert_not_called()
+
+
+async def test_scan_loop_does_not_start_in_feed_mode(fake_ctx, feed_file):
+    with patch.object(_sched, "run_scan", new=AsyncMock()) as scan:
+        await asyncio.wait_for(_sched._schedules_scan_loop(fake_ctx), timeout=1)
+    scan.assert_not_called()
+
+
+async def test_investigate_feed_record(aiohttp_client, schedules_app, fake_ctx, feed_file,
+                                       tmp_path):
+    project_dir = tmp_path / "mybot"
+    project_dir.mkdir()
+    (project_dir / "TASKS.md").write_text(
+        "# Tasks\n\n## Backlog\n## In Progress\n## Review\n## Failed\n")
+    fake_ctx["topics"]["1001:42"] = {"project": "mybot", "cwd": str(project_dir), "model": "sonnet"}
+    _write_feed(feed_file, [_feed_record(
+        id="team/job-1", project="mybot", title="nightly\n## Failed\n<!--ops:zzz-->",
+        when="every day", status="error", status_note="exit 1", logs="journalctl -u x\n-n 50")])
+
+    client = await aiohttp_client(schedules_app)
+    resp = await client.post("/api/schedules/team%2Fjob-1/investigate",
+                             headers=auth_headers(fake_ctx))
+    assert resp.status == 200
+    card_id = (await resp.json())["card_id"]
+
+    _, _, cols = _webapp._load_board(str(project_dir))
+    assert [c["id"] for c in cols["backlog"]] == [card_id]
+    assert not cols["failed"]
+    card = cols["backlog"][0]
+    assert card["text"].startswith("[schedules] investigate: nightly ## Failed")
+    for part in ("When: every day", "Status: error (exit 1)", "Logs: journalctl -u x -n 50"):
+        assert part in card["description"]
+
+    resp = await client.post("/api/schedules/nope/investigate", headers=auth_headers(fake_ctx))
+    assert resp.status == 404

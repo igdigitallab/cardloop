@@ -7,6 +7,13 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Added — the Schedules screen can render an external feed (`SCHEDULES_FEED`)
+- Point `SCHEDULES_FEED` at a JSON file another tool writes and the screen shows its records instead of
+  the built-in scan: the subscription AI runs on with its limits, what each job does and on which model,
+  problems first, filters, cards on a phone. Unreadable and stale feeds are called out. The scanner loop
+  does not run, `POST /api/schedules/scan` answers 409, deferred runs stay listed. Contract: `docs/API.md`
+  §External feed. Unset, nothing changes (the response gains `"mode": "scan"`).
+
 ### Changed — Opus 5.6 and Sonnet 5.6 (released 2026-12-21)
 - `claude-agent-sdk` floor 0.2.200 → 0.2.201: its bundled CLI 2.1.354 is the first to resolve `opus` to
   `claude-opus-5-6` and `sonnet` to `claude-sonnet-5-6` (all four aliases probed live on it). The model
