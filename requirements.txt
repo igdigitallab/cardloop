@@ -18,7 +18,8 @@
 # 0.2.200 bundles CLI 2.1.353 (no model change; verify_model_aliases clean on it, 2026-12-18).
 # 0.2.201 bundles CLI 2.1.354, the first to resolve "opus"->Opus 5.6 and "sonnet"->Sonnet 5.6
 # (both released 2026-12-21; verify_model_aliases clean on it the same day).
-claude-agent-sdk>=0.2.201
+# 0.2.205 bundles CLI 2.1.358 (no model change; the SDK delta is only in the `sandbox` option, unused here).
+claude-agent-sdk>=0.2.205
 
 # Codex Python SDK (beta). Exact pin is deliberate: published builds carry a
 # matching pinned Codex app-server/CLI runtime, so the adapter and protocol

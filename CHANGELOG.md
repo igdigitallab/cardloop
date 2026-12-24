@@ -7,6 +7,11 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Changed — `claude-agent-sdk` 0.2.205
+- Floor 0.2.201 → 0.2.205 (bundled CLI 2.1.358). No model change: all four aliases resolve as before. The
+  SDK's own code changed only in how it merges the `sandbox` option, which the cockpit does not pass. An
+  install with `CLAUDE_CLI_PATH` set keeps running the CLI it points at.
+
 ### Added — links into the cockpit, opened by the Android app
 - `/?go=<projectId>[&session=<Claude session id>]` opens the project in the full cockpit, and with
   `session` a chat that continues exactly that conversation (created on the first tap, reused after).
