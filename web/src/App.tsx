@@ -28,6 +28,7 @@ import { useTheme } from './hooks/useTheme'
 import { useNotifications } from './hooks/useNotifications'
 import { ModulesProvider } from './hooks/useModules'
 import { playChime, primeAudio } from './lib/chime'
+import { GoTarget, parseGo, parseGoUrl, stripGo, withRetry } from './lib/goLink'
 import { Modal, ModalHead } from './components/Modal'
 
 const GLOBAL_FILES_ID = '__global__'
@@ -139,6 +140,11 @@ export default function App() {
   // Request to open a project's Settings tab (from sidebar context menu). nonce bumps so
   // repeat requests for an already-open project still fire the effect in ProjectView.
   const [settingsRequest, setSettingsRequest] = useState<{ id: string; nonce: number } | null>(null)
+  // `/?go=<project>&session=<id>` (lib/goLink.ts): waits here until sign-in, the project list and the
+  // saved layout are in — the layout sync would otherwise switch back to the last open project.
+  const [goTarget, setGoTarget] = useState<GoTarget | null>(() => parseGo(window.location.search))
+  const [chatRequest, setChatRequest] = useState<{ id: string; nonce: number } | null>(null)
+  const [uiHydrated, setUiHydrated] = useState(false)
   // Off-canvas drawer (mobile/tablet ≤1024px): not persisted, default closed
   const [drawerOpen, setDrawerOpen] = useState(false)
   // Split-view: leftId → rightId (free chats only)
@@ -185,8 +191,10 @@ export default function App() {
       const res = await api.me()
       setAuthState(res.authed ? 'authed' : 'unauthed')
     } catch (e: unknown) {
+      // No answer at all is not a sign-out: a phone wakes the app before its network, and the
+      // login screen over a perfectly good session is what the operator would get.
       const status = (e as { status?: number }).status
-      setAuthState(status === 401 ? 'unauthed' : 'unauthed')
+      setAuthState(prev => (status === undefined && prev === 'authed' ? prev : 'unauthed'))
     }
   }, [])
 
@@ -337,7 +345,7 @@ export default function App() {
       } catch {
         // no server state / offline — continue with local layout
       } finally {
-        if (!cancelled) uiHydratedRef.current = true
+        if (!cancelled) { uiHydratedRef.current = true; setUiHydrated(true) }
       }
     })()
     return () => { cancelled = true }
@@ -580,6 +588,51 @@ export default function App() {
   // Keep handleSelectRef current so the SSE handler (connectActivityStream) can call it
   // without being re-subscribed on every render (same pattern as activeIdRef).
   handleSelectRef.current = handleSelect
+
+  // The link did its job of naming the target: take it out of the address so a reload stays put.
+  useEffect(() => {
+    if (!parseGo(window.location.search)) return
+    window.history.replaceState(window.history.state, '', stripGo(window.location.pathname, window.location.search, window.location.hash))
+  }, [])
+
+  // Signed out: the next sign-in re-reads the saved layout, and a waiting link must wait for it again.
+  useEffect(() => { if (authState !== 'authed') setUiHydrated(false) }, [authState])
+
+  const authStateRef = useRef(authState)
+  useEffect(() => { authStateRef.current = authState }, [authState])
+  const goSeq = useRef(0)
+  useEffect(() => {
+    if (!goTarget || authState !== 'authed' || !uiHydrated || projects.length === 0) return
+    const { projectId, sessionId } = goTarget
+    const seq = ++goSeq.current
+    setGoTarget(null)
+    if (!projects.some(p => p.id === projectId)) {
+      showToast(`The link points to a project that is not here: ${projectId}`)
+      return
+    }
+    void (async () => {
+      let failed: unknown = null
+      try {
+        await withRetry(async () => {
+          if (!sessionId) { await api.chats(projectId); return }
+          if (seq !== goSeq.current) return          // a late retry must not undo a newer link
+          const chat = await api.createChat(projectId, { session_id: sessionId })
+          if (seq !== goSeq.current) return
+          await api.patchChat(projectId, chat.id, { active: true })
+        })
+      } catch (e) { failed = e }
+      if (seq !== goSeq.current) return              // another link was tapped meanwhile: it wins
+      if ((failed as { status?: number } | null)?.status === 401 || authStateRef.current !== 'authed') {
+        setGoTarget(goTarget)                         // signed out meanwhile: open it after the next sign-in
+        setAuthState('unauthed')
+        return
+      }
+      handleSelect(projectId)
+      setChatRequest({ id: projectId, nonce: Date.now() })
+      // Say it: the operator would otherwise answer in whatever chat happened to be open there.
+      if (failed) showToast(`Could not open the conversation from the link: ${apiErrorMessage(failed)}`)
+    })()
+  }, [goTarget, authState, uiHydrated, projects, handleSelect, showToast])
 
   // Sidebar context-menu "⚙ Settings": select the project + ask its ProjectView to
   // switch to the Settings tab. ProjectView watches settingsRequest.nonce.
@@ -924,6 +977,11 @@ export default function App() {
   useEffect(() => {
     const onIntent = (e: Event) => {
       const detail = (e as CustomEvent).detail as { kind?: string; value?: string } | undefined
+      if (detail?.kind === 'link') {
+        const target = parseGoUrl(detail.value ?? '')
+        if (target) setGoTarget(target)
+        return
+      }
       if (detail?.kind !== 'shortcut') return
       if (detail.value === 'new_chat') setFreeCreateOpen(true)
       else if (detail.value === 'terminal') handleOpenTerminal()
@@ -1221,6 +1279,7 @@ export default function App() {
                   onSwipeToProject={(id) => { handleTabActivate(id) }}
                   settingsRequest={settingsRequest}
                   navRequest={navRequest}
+                  chatRequest={chatRequest}
                   models={models}
                 />
               </div>

@@ -116,6 +116,8 @@ interface Props {
   settingsRequest?: { id: string; nonce: number } | null
   /** spec-079: "open this search hit here" — switch tab, and focus a card when given. */
   navRequest?: SearchNavTarget | null
+  /** A go link landed here (lib/goLink.ts): show the chat and re-read which one is active. */
+  chatRequest?: { id: string; nonce: number } | null
   /** Live model registry from /api/models; undefined → ChatTab uses the static fallback. */
   models?: { value: string; label: string }[]
   /** Rendered inside a pop-out window (lib/popout.ts): own layout keys, no ⧉ button. */
@@ -280,7 +282,7 @@ function HeaderTestRunner({ projectId, onRun }: { projectId: string; onRun?: () 
   )
 }
 
-export function ProjectView({ project, onProjectsReload, onSplitCreate, onSplitClose, isActive, openProjectIds, onSwipeToProject, settingsRequest, navRequest, models, popout, initialTab }: Props) {
+export function ProjectView({ project, onProjectsReload, onSplitCreate, onSplitClose, isActive, openProjectIds, onSwipeToProject, settingsRequest, navRequest, chatRequest, models, popout, initialTab }: Props) {
   const [activeTab, setActiveTab] = useState<TabId>(initialTab ?? 'board')
   // A pop-out keeps its divider/collapse/inner-tab state under its own keys, so resizing it
   // never moves the main window's layout.
@@ -349,6 +351,13 @@ export function ProjectView({ project, onProjectsReload, onSplitCreate, onSplitC
     if (navRequest.filePath) setFocusFile({ path: navRequest.filePath, nonce: navRequest.nonce })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [navRequest?.nonce])
+
+  const chatsNonce = chatRequest?.id === project.id ? chatRequest.nonce : 0
+  useEffect(() => {
+    if (!chatsNonce) return
+    setMobileInnerTab(null)                       // null = the chat itself on a phone
+    setCollapsed(false)                           // on a desktop the pane may be folded away
+  }, [chatsNonce])
 
   // ── Rename state (header inline edit — changes label only, id unchanged) ──
   const [renaming, setRenaming] = useState(false)
@@ -776,7 +785,7 @@ export function ProjectView({ project, onProjectsReload, onSplitCreate, onSplitC
             </div>
           )}
           <ErrorBoundary label="Chat">
-            <ChatTab project={project} onProjectsReload={onProjectsReload} isActive={isActive} models={models} />
+            <ChatTab project={project} onProjectsReload={onProjectsReload} isActive={isActive} models={models} chatsNonce={chatsNonce} />
           </ErrorBoundary>
         </div>
       </ProjectActivityProvider>
@@ -824,7 +833,7 @@ export function ProjectView({ project, onProjectsReload, onSplitCreate, onSplitC
           >
             {mobileInnerTab === null ? (
               <ErrorBoundary label="Chat">
-                <ChatTab project={project} onProjectsReload={onProjectsReload} isActive={isActive} chromeCollapsed={navCollapsed} onOpenCard={() => setMobileInnerTab('board')} discussCard={discussCard} onDiscussConsumed={() => setDiscussCard(null)} models={models} />
+                <ChatTab project={project} onProjectsReload={onProjectsReload} isActive={isActive} chromeCollapsed={navCollapsed} onOpenCard={() => setMobileInnerTab('board')} discussCard={discussCard} onDiscussConsumed={() => setDiscussCard(null)} models={models} chatsNonce={chatsNonce} />
               </ErrorBoundary>
             ) : mobileInnerTab === 'browser' && browserEnabled ? (
               /* The Browser tab IS the split view on mobile: browser on top, chat below,
@@ -844,7 +853,7 @@ export function ProjectView({ project, onProjectsReload, onSplitCreate, onSplitC
                 </div>
                 <div className="mobile-split-chat">
                   <ErrorBoundary label="Chat">
-                    <ChatTab project={project} onProjectsReload={onProjectsReload} isActive={isActive} chromeCollapsed onOpenCard={() => setMobileInnerTab('board')} discussCard={discussCard} onDiscussConsumed={() => setDiscussCard(null)} models={models} />
+                    <ChatTab project={project} onProjectsReload={onProjectsReload} isActive={isActive} chromeCollapsed onOpenCard={() => setMobileInnerTab('board')} discussCard={discussCard} onDiscussConsumed={() => setDiscussCard(null)} models={models} chatsNonce={chatsNonce} />
                   </ErrorBoundary>
                 </div>
               </div>
@@ -1050,6 +1059,7 @@ export function ProjectView({ project, onProjectsReload, onSplitCreate, onSplitC
             discussCard={discussCard}
             onDiscussConsumed={() => setDiscussCard(null)}
             models={models}
+            chatsNonce={chatsNonce}
           />
         </ErrorBoundary>
       </div>

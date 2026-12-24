@@ -31,6 +31,17 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
+            <!-- A link to the operator's cockpit (`/?go=<project>&session=<id>`) opens here, not in a
+                 browser. Android honours it only when https://<host>/.well-known/assetlinks.json names
+                 this app and its signing certificate (the server's ANDROID_APP_LINKS), or when the
+                 operator adds the link by hand under "Open by default". -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="${linkHost}" />
+            </intent-filter>
+
             <!-- Long-press the launcher icon. -->
             <meta-data
                 android:name="android.app.shortcuts"

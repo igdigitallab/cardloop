@@ -1,5 +1,10 @@
 apply plugin: 'com.android.application'
 
+// Links to the operator's own cockpit open in the app instead of a browser (App Links). The host is
+// baked into the manifest at build time, so it is a build parameter: tools/build-apk.sh passes
+// CARDLOOP_LINK_HOST. The default never resolves: an APK built without it behaves as before.
+def linkHost = System.getenv('CARDLOOP_LINK_HOST') ?: 'cardloop.invalid'
+
 android {
     namespace "com.igdigitallab.cardloop"
     compileSdk rootProject.ext.compileSdkVersion
@@ -7,14 +12,19 @@ android {
         applicationId "com.igdigitallab.cardloop"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 5
-        versionName "1.4"
+        versionCode 6
+        versionName "1.5"
+        manifestPlaceholders = [linkHost: linkHost]
+        buildConfigField "String", "LINK_HOST", "\"${linkHost}\""
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
+    }
+    buildFeatures {
+        buildConfig = true
     }
     buildTypes {
         release {

@@ -14,6 +14,9 @@
 # a stale dist silently ships the previous bundle, and the app then looks "not updated" for
 # reasons that have nothing to do with the app.
 #
+# CARDLOOP_LINK_HOST=cockpit.example.org makes links to that host open in the app (see
+# docs/notifications.md, "Links that open the app"); without it the app takes no links.
+#
 # Version bumps live in web/android/app/build.gradle (versionCode + versionName). Android
 # refuses to install an APK whose versionCode is not higher than the installed one, so bump it
 # when you intend to replace an existing install.
@@ -37,7 +40,7 @@ npx cap sync android
 
 VERSION="$(grep -oP 'versionName\s+"\K[^"]+' android/app/build.gradle || echo unknown)"
 
-echo "==> gradle assembleDebug (version $VERSION)"
+echo "==> gradle assembleDebug (version $VERSION, links: ${CARDLOOP_LINK_HOST:-none})"
 cd "$WEB/android"
 ./gradlew assembleDebug -q
 

@@ -549,3 +549,89 @@ async def test_get_chats_repairs_sessions_desync(aiohttp_client, chats_app, fake
         "GET /chats must sync ctx['sessions'] from the active chat's session_id "
         f"to repair startup desync, got: {fake_ctx['sessions'].get('1001:42')!r}"
     )
+
+
+# ─────────────────────────── a chat that continues an existing session (go links) ─────────
+
+SID = "231a2d0a-b466-41af-a779-70668ce2bc25"
+
+
+@pytest.fixture
+def session_file(tmp_path, monkeypatch):
+    d = tmp_path / "sdk-sessions"
+    d.mkdir()
+    (d / f"{SID}.jsonl").write_text("{}\n")
+    monkeypatch.setattr(_webapp, "_sdk_sessions_dir", lambda cwd: d)
+    return d
+
+
+async def test_chat_continues_an_existing_session_and_is_made_once(aiohttp_client, chats_app, fake_ctx, session_file):
+    client = await aiohttp_client(chats_app)
+    _webapp._save_session_labels(fake_ctx, {SID: "Repair: nightly job"})
+    first = await client.post("/api/projects/myproject/chats", json={"session_id": SID}, headers=_auth(fake_ctx))
+    assert first.status == 201
+    chat = await first.json()
+    assert chat["session_id"] == SID and chat["name"] == "Repair: nightly job"
+    again = await client.post("/api/projects/myproject/chats", json={"session_id": SID}, headers=_auth(fake_ctx))
+    assert again.status == 200 and (await again.json())["id"] == chat["id"]
+    listed = await (await client.get("/api/projects/myproject/chats", headers=_auth(fake_ctx))).json()
+    assert [c["session_id"] for c in listed["chats"]].count(SID) == 1
+
+
+async def test_beginning_of_a_session_id_is_enough_while_it_is_the_only_one(aiohttp_client, chats_app, fake_ctx, session_file):
+    client = await aiohttp_client(chats_app)
+    post = lambda sid: client.post("/api/projects/myproject/chats", json={"session_id": sid}, headers=_auth(fake_ctx))
+    short = await (await post(SID[:8])).json()
+    assert short["session_id"] == SID and (await (await post(SID)).json())["id"] == short["id"]
+    assert (await post(SID[:7])).status == 400
+    (session_file / f"{SID[:8]}-other.jsonl").write_text("{}\n")
+    assert (await post(SID[:8])).status == 404                     # two sessions start alike: do not guess
+
+
+async def test_chat_moved_to_another_provider_no_longer_holds_the_session(aiohttp_client, chats_app, fake_ctx, session_file):
+    client = await aiohttp_client(chats_app)
+    post = lambda: client.post("/api/projects/myproject/chats", json={"session_id": SID}, headers=_auth(fake_ctx))
+    first = await (await post()).json()
+    data = _webapp._load_chats(fake_ctx)
+    next(c for c in data["myproject"]["chats"] if c["id"] == first["id"])["provider"] = "codex"      # what a runtime switch leaves
+    _webapp._save_chats(fake_ctx, data)
+    again = await post()
+    assert again.status == 201 and (await again.json())["id"] != first["id"]
+
+
+async def test_session_of_another_project_is_refused(aiohttp_client, chats_app, fake_ctx, tmp_path, monkeypatch):
+    client = await aiohttp_client(chats_app)
+    monkeypatch.setattr(_webapp, "_sdk_sessions_dir", lambda cwd: tmp_path / "sdk" / Path(cwd).name)
+    (tmp_path / "sdk" / "elsewhere").mkdir(parents=True)
+    (tmp_path / "sdk" / "elsewhere" / f"{SID}.jsonl").write_text("{}\n")
+    r = await client.post("/api/projects/myproject/chats", json={"session_id": SID}, headers=_auth(fake_ctx))
+    assert r.status == 404
+
+
+async def test_malformed_session_ids_are_refused(aiohttp_client, chats_app, fake_ctx, session_file):
+    client = await aiohttp_client(chats_app)
+    post = lambda body: client.post("/api/projects/myproject/chats", json=body, headers=_auth(fake_ctx))
+    assert (await post({"session_id": SID.replace("2", "3")})).status == 404
+    for bad in ("../../etc/passwd", "", 5, "a b", f"{SID}.jsonl"):
+        assert (await post({"session_id": bad})).status == 400, bad
+    assert (await post({"session_id": SID, "provider": "codex"})).status in (400, 409)
+    listed = await (await client.get("/api/projects/myproject/chats", headers=_auth(fake_ctx))).json()
+    assert len(listed["chats"]) == 1
+
+
+FP = ":".join(["AB"] * 32)
+
+
+async def test_assetlinks_names_the_app_only_when_configured(aiohttp_client, monkeypatch):
+    from aiohttp import web
+    app = web.Application()
+    app.router.add_get("/.well-known/assetlinks.json", _webapp.assetlinks_handler)
+    client = await aiohttp_client(app)
+    monkeypatch.delenv("ANDROID_APP_LINKS", raising=False)
+    assert (await client.get("/.well-known/assetlinks.json")).status == 404
+    monkeypatch.setenv("ANDROID_APP_LINKS", "garbage, com.example.app=AB:CD")
+    assert (await client.get("/.well-known/assetlinks.json")).status == 404
+    monkeypatch.setenv("ANDROID_APP_LINKS", f"com.example.app={FP.lower()}")
+    r = await client.get("/.well-known/assetlinks.json")
+    assert r.status == 200 and r.content_type == "application/json"
+    assert (await r.json())[0]["target"] == {"namespace": "android_app", "package_name": "com.example.app", "sha256_cert_fingerprints": [FP]}

@@ -48,6 +48,20 @@ final class ExternalLinks {
     }
 
     /**
+     * May this link, arriving from another app, be handed to the cockpit? Only an https address on
+     * the host the APK was built for: an explicit intent can carry anything, the manifest filter
+     * guards only the implicit ones.
+     */
+    static boolean isCockpitLink(String scheme, String host, String linkHost) {
+        return "https".equalsIgnoreCase(scheme) && host != null && host.equalsIgnoreCase(linkHost);
+    }
+
+    /** The bundled shell (server picker) rather than the operator's cockpit. */
+    static boolean isShellUrl(String url) {
+        return url == null || url.startsWith("https://" + SHELL_HOST + "/") || url.equals("https://" + SHELL_HOST);
+    }
+
+    /**
      * Hand a URL to the system: the default browser for http(s), the owning app for a deep
      * link (tg:, mailto:, market:). Returns true when it left the app, so the caller can
      * report the navigation as handled and leave the cockpit exactly where it was.

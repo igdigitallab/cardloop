@@ -3646,6 +3646,26 @@ async def api_build(req: web.Request) -> web.Response:
     return web.json_response({"bundle": _build_cache["bundle"]}, headers=headers)
 
 
+_APP_LINK_RE = re.compile(r"^([A-Za-z][\w.]*\.[\w.]+)=((?:[0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2})$")
+
+
+async def assetlinks_handler(req: web.Request) -> web.Response:
+    """GET /.well-known/assetlinks.json (unauthenticated) — lets Android open links to this
+    cockpit in the Cardloop app instead of a browser.
+
+    Android asks Google to fetch this file when the app is installed; without a match the app's
+    link filter is ignored. `ANDROID_APP_LINKS` = "<package>=<signing certificate SHA-256>",
+    comma-separated. The pair is public by design (it is in every copy of the APK). Unset → 404."""
+    pairs = [_APP_LINK_RE.match(x.strip()) for x in os.environ.get("ANDROID_APP_LINKS", "").split(",") if x.strip()]
+    statements = [{
+        "relation": ["delegate_permission/common.handle_all_urls"],
+        "target": {"namespace": "android_app", "package_name": m[1], "sha256_cert_fingerprints": [m[2].upper()]},
+    } for m in pairs if m]
+    if not statements:
+        return web.json_response({"error": "not configured"}, status=404)
+    return web.json_response(statements, headers={"Cache-Control": "public, max-age=3600"})
+
+
 async def api_health(req: web.Request) -> web.Response:
     """GET /api/health (unauthenticated — see auth_middleware exempt list).
 
@@ -12465,7 +12485,13 @@ async def api_project_chats_list(req: web.Request) -> web.Response:
 
 
 async def api_project_chats_create(req: web.Request) -> web.Response:
-    """POST /api/projects/{id}/chats  {name?} → created chat entry"""
+    """POST /api/projects/{id}/chats  {name?, session_id?} → created chat entry
+
+    `session_id` continues an existing Claude session of THIS project in its own chat tab (the
+    target of a `/?go=<project>&session=<id>` link); its first 8+ characters do when they are
+    unambiguous. Asking twice returns the chat that already holds the session, so tapping a link
+    again never piles up tabs. A session whose first turn is still running is not known to its own
+    chat yet (the id is stored with the result), so link to finished ones."""
     ctx = req.app["ctx"]
     project = _find_project_by_id(ctx, req.match_info["id"])
     if project is None:
@@ -12474,10 +12500,22 @@ async def api_project_chats_create(req: web.Request) -> web.Response:
         body = await req.json()
     except Exception:
         body = {}
-    name = (body.get("name") or "").strip() or "Chat"
-    if len(name) > 80:
-        name = name[:80]
+    name = (body.get("name") or "").strip()
     provider = providers.normalize(body.get("provider"))
+    session_id = body.get("session_id")
+    if session_id is not None:
+        if provider != "claude" or not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
+            return web.json_response({"error": "invalid session_id"}, status=400)
+        sdk_dir = _sdk_sessions_dir(project["cwd"])
+        if not (sdk_dir / f"{session_id}.jsonl").is_file():
+            # A link in a messenger is read by a person: the first characters are enough while they
+            # name one session (the pattern above leaves no glob characters in the id).
+            found = [p.stem for p in sdk_dir.glob(f"{session_id}*.jsonl")] if sdk_dir.is_dir() else []
+            if len(found) != 1:
+                return web.json_response({"error": "session not found"}, status=404)
+            session_id = found[0]
+        name = name or _load_session_labels(ctx).get(session_id) or ""
+    name = (name or "Chat")[:80]
     spec = providers.get(provider)
     _refusal = _provider_gate_refusal(project, provider)
     if _refusal:
@@ -12495,11 +12533,19 @@ async def api_project_chats_create(req: web.Request) -> web.Response:
     async with _chats_lock():
         chats_data = _ensure_chat_entry(ctx, project["id"], session_key)
         entry = chats_data[project["id"]]
+        if session_id is not None:
+            # A chat switched to another provider keeps the old session_id, but no longer continues it.
+            held = next((c for c in entry["chats"]
+                         if c.get("session_id") == session_id and _chat_provider(c) == "claude"), None)
+            if held is not None:
+                return web.json_response(_chat_response(held))
         chat_id = _new_chat_id()
         new_chat = {
             "id": chat_id, "name": name, "provider": provider, "model": model,
             **{f: None for f in providers.continuity_fields()}, "created_at": time.time(),
         }
+        if session_id is not None:
+            new_chat["session_id"] = session_id
         entry["chats"].append(new_chat)
         _save_chats(ctx, chats_data)
     return web.json_response(_chat_response(new_chat), status=201)
@@ -21622,6 +21668,7 @@ async def start(ctx: dict) -> None:
         # API routes
         app.router.add_get("/api/health", api_health)
         app.router.add_get("/api/build", api_build)
+        app.router.add_get("/.well-known/assetlinks.json", assetlinks_handler)
         app.router.add_get("/api/version", api_version)
         app.router.add_post("/api/update", api_update)
         app.router.add_post("/api/login", api_login)

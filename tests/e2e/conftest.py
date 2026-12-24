@@ -73,6 +73,9 @@ E2E_PROJECT_IDS.append("e2e-compactnow")
 # Project tabs mount on first open (test_lazy_project_tabs.py); these get turns sent to them.
 E2E_PROJECT_IDS += ["e2e-lazy-probe", "e2e-lazy-busy"]
 
+# Links from a messenger into a project and a past session (test_go_link.py).
+E2E_PROJECT_IDS += ["e2e-golink", "e2e-golink-app", "e2e-golink-other"]
+
 # The connection drops mid-turn; the reply still arrives (test_chat_connection_drop.py).
 E2E_PROJECT_IDS.append("e2e-netdrop")
 

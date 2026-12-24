@@ -11,7 +11,7 @@
 venv/bin/python tools/gen_route_index.py
 ```
 
-209 routes on 181 paths (204 need the session cookie, 5 do not). Methods and paths are exact; the description is the first line of the handler's docstring, or the matching [API.md](API.md) row when the handler has no docstring (a dash means neither has one). Request and response shapes for the main flows are in [API.md](API.md); for the rest, the handler named in the table is the reference.
+210 routes on 182 paths (204 need the session cookie, 6 do not). Methods and paths are exact; the description is the first line of the handler's docstring, or the matching [API.md](API.md) row when the handler has no docstring (a dash means neither has one). Request and response shapes for the main flows are in [API.md](API.md); for the rest, the handler named in the table is the reference.
 
 ## Authentication
 
@@ -24,7 +24,7 @@ token-auth in the body/header). Match is TIGHT via pre-compiled _INCIDENT_PATH_R
 endpoints without trailing id, /incident/evil, or GET will not be exempt.
 ```
 
-Answered without the cookie: `GET /api/build`, `GET /api/health`, `POST /api/login`, `POST /api/projects/{id}/incident`, `GET /dl/{name}`. Every other route in this table returns `401` without it.
+Answered without the cookie: `GET /.well-known/assetlinks.json`, `GET /api/build`, `GET /api/health`, `POST /api/login`, `POST /api/projects/{id}/incident`, `GET /dl/{name}`. Every other route in this table returns `401` without it.
 
 ## Feature routes
 
@@ -34,6 +34,7 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 
 | Method | Path | Auth | Handler | Description |
 |--------|------|------|---------|-------------|
+| `GET` | `/.well-known/assetlinks.json` | none | `assetlinks_handler` | (unauthenticated) — lets Android open links to this |
 | `GET` | `/api/accounts` | cookie | `api_accounts` | All selectable accounts: `{id,label,is_main,active,ok,reason,email,plan,shared_ok,shared_broken,login_required,login_expires_at}` + `active`, `accoun…` |
 | `POST` | `/api/accounts` | cookie | `api_accounts_create` | `{id,label?}` → scaffold `~/.claude-accounts/<id>` with shared symlinks and register it. Returns `linked[]` and `next_step` (the login command). Not… |
 | `POST` | `/api/accounts/active` | cookie | `api_accounts_activate` | `{id}` → every SUBSEQUENT run uses that subscription. `400` + reason if the account has no readable credentials. Response `in_flight` = runs still ex… |
@@ -126,7 +127,7 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 | `POST` | `/api/projects/{id}/chat/steer` | cookie | `api_chat_steer` | Inject a message into the running turn (spec-086). |
 | `POST` | `/api/projects/{id}/chat/stop` | cookie | `api_project_chat_stop` | Interrupts the current agent run. |
 | `GET` | `/api/projects/{id}/chats` | cookie | `api_project_chats_list` | → {active, chats:[{id,name,session_id,created_at}]} |
-| `POST` | `/api/projects/{id}/chats` | cookie | `api_project_chats_create` | {name?} → created chat entry |
+| `POST` | `/api/projects/{id}/chats` | cookie | `api_project_chats_create` | {name?, session_id?} → created chat entry |
 | `PATCH` | `/api/projects/{id}/chats/{chat_id}` | cookie | `api_project_chats_patch` | Rename or activate a chat, or switch its runtime — `{name?, active?, provider?, model?, backend?, account?, expected_revision?}`. The switch is valid… |
 | `DELETE` | `/api/projects/{id}/chats/{chat_id}` | cookie | `api_project_chats_delete` | Delete a non-final chat; provider threads/sessions are not deleted |
 | `POST` | `/api/projects/{id}/chats/{chat_id}/forget` | cookie | `api_chat_forget` | Forget from here — cut the chat's current session at the turn that holds the anchor (spec-098 B). |
@@ -246,5 +247,5 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 
 ## Not listed one by one
 
-- **HEAD**: aiohttp registers a HEAD twin for every GET route (93 of them). It has the same path, auth and handler as its GET.
+- **HEAD**: aiohttp registers a HEAD twin for every GET route (94 of them). It has the same path, auth and handler as its GET.
 - **`/{path_info}` (any method)**: the SPA fallback. It serves the built web UI (`web/dist`) for every path that no route above matched. It is outside `/api/`, so the auth middleware does not guard it.

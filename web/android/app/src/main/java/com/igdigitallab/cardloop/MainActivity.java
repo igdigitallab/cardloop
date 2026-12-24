@@ -3,10 +3,12 @@ package com.igdigitallab.cardloop;
 import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Message;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -26,9 +28,14 @@ public class MainActivity extends BridgeActivity {
     private static final long EXIT_CONFIRM_WINDOW_MS = 2500;
 
     private long lastBackAt = 0L;
-    /** An intent that arrived before the cockpit finished loading, replayed on page ready. */
+    /** An intent that arrived before the cockpit finished loading, replayed once it has. */
     private String pendingIntentJs = null;
     private boolean pageReady = false;
+    private boolean pageFailed = false;
+    /** True while onCreate runs: BridgeActivity.load() replays the launch intent through onNewIntent. */
+    private boolean creating = true;
+    /** The queued intent is this link: only the cockpit it belongs to may receive it. */
+    private Uri pendingLink = null;
 
     // Android 13+ requires this runtime permission before the app (or its WebView, via the
     // web Notification/Push APIs) can post anything to the system tray. A bare WebView never
@@ -36,6 +43,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        creating = false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                         != PackageManager.PERMISSION_GRANTED) {
@@ -46,13 +54,18 @@ public class MainActivity extends BridgeActivity {
         }
         wireExternalLinks();
         wireBackNavigation();
-        routeIntent(getIntent());
+        // Recreated by the system (process reclaimed, then the icon tapped): the intent it hands back
+        // is the one already handled, not a new tap.
+        if (savedInstanceState == null) routeIntent(getIntent());
     }
 
     /** A share or a launcher shortcut can arrive while the app is already running. */
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        // Not a new tap but BridgeActivity.load() replaying the launch intent: onCreate decides about
+        // that one, or an app the system had reclaimed would reopen its last link from the icon.
+        if (creating) return;
         setIntent(intent);
         routeIntent(intent);
     }
@@ -89,15 +102,20 @@ public class MainActivity extends BridgeActivity {
     }
 
     /**
-     * Hand a share or a launcher shortcut to the web app as a `cops:intent` event.
+     * Hand a share, a launcher shortcut or a link to the web app as a `cops:intent` event.
      *
      * This is the part a PWA cannot do: appear in the Android share sheet and in the
      * long-press menu on the launcher icon. The payload is queued when it arrives before the
      * cockpit is on screen (cold start from the share sheet is exactly that case) and replayed
      * from onPageFinished.
+     *
+     * A link is an event too, not a loadUrl(): reloading would drop the open cockpit, and on a
+     * cold start it would race the shell's own redirect to the instance.
      */
     private void routeIntent(Intent intent) {
         if (intent == null) return;
+        // Reopened from the recents list: Android replays the original intent, the operator did not.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         String kind = null;
         String value = null;
 
@@ -109,6 +127,12 @@ public class MainActivity extends BridgeActivity {
                 value = (subject != null && !subject.isEmpty() && !text.contains(subject))
                         ? subject + "\n" + text
                         : text;
+            }
+        } else if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
+            Uri link = intent.getData();
+            if (ExternalLinks.isCockpitLink(link.getScheme(), link.getHost(), BuildConfig.LINK_HOST)) {
+                kind = "link";
+                value = link.toString();
             }
         } else if (intent.hasExtra("cops_shortcut")) {
             kind = "shortcut";
@@ -122,17 +146,36 @@ public class MainActivity extends BridgeActivity {
             detail.put("value", value);
             String js = "window.dispatchEvent(new CustomEvent('cops:intent',{detail:"
                     + detail.toString() + "}))";
-            if (pageReady) evaluate(js);
-            else pendingIntentJs = js;
+            pendingLink = kind.equals("link") ? intent.getData() : null;
+            pendingIntentJs = js;
+            if (pageReady) deliverPending(webView(), 0);
         } catch (Exception ignored) {
             // A malformed share is not worth crashing the app over.
         }
     }
 
-    private void evaluate(String js) {
+    private WebView webView() {
         Bridge bridge = getBridge();
-        WebView webView = bridge != null ? bridge.getWebView() : null;
-        if (webView != null) webView.evaluateJavascript(js, null);
+        return bridge != null ? bridge.getWebView() : null;
+    }
+
+    /**
+     * Send the queued intent to the page on screen. A link goes only to the host it names: on any
+     * other page (an identity provider's sign-in, an instance saved under another address) the event
+     * would vanish, so there the link becomes the address itself and survives as part of it.
+     */
+    private void deliverPending(WebView view, long delayMs) {
+        if (view == null || pendingIntentJs == null) return;
+        String js = pendingIntentJs;
+        Uri link = pendingLink;
+        pendingIntentJs = null;
+        pendingLink = null;
+        String current = view.getUrl();
+        if (link != null && (current == null || !link.getHost().equalsIgnoreCase(Uri.parse(current).getHost()))) {
+            view.loadUrl(link.toString());
+            return;
+        }
+        view.postDelayed(() -> view.evaluateJavascript(js, null), delayMs);
     }
 
     /**
@@ -174,15 +217,27 @@ public class MainActivity extends BridgeActivity {
         }
 
         @Override
+        public void onPageStarted(WebView view, String url, Bitmap favicon) {
+            super.onPageStarted(view, url, favicon);
+            pageReady = false;       // a reload or "Change server": nobody listens until it is done
+            pageFailed = false;
+        }
+
+        @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            super.onReceivedError(view, request, error);
+            if (request.isForMainFrame()) pageFailed = true;
+        }
+
+        @Override
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
+            // The shell page finishes first on a cold start and redirects at once, and an error page
+            // finishes too: an event sent to either is lost, so the queue waits for the cockpit.
+            if (pageFailed || ExternalLinks.isShellUrl(url)) return;
             pageReady = true;
-            if (pendingIntentJs != null) {
-                String js = pendingIntentJs;
-                pendingIntentJs = null;
-                // The listeners live in React components; give the tree a tick to mount.
-                view.postDelayed(() -> evaluate(js), 400);
-            }
+            // The listeners live in React components; give the tree a tick to mount.
+            deliverPending(view, 400);
         }
 
         @Override

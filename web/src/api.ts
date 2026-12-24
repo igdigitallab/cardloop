@@ -423,7 +423,8 @@ export const api = {
   chats: (id: string) =>
     apiFetch<import('./types').ChatsResponse>(`/api/projects/${id}/chats`),
 
-  createChat: (id: string, options?: { name?: string; provider?: import('./types').Provider; model?: string }) =>
+  /** `session_id` continues an existing Claude session of the project; asking twice returns the same chat. */
+  createChat: (id: string, options?: { name?: string; provider?: import('./types').Provider; model?: string; session_id?: string }) =>
     apiFetch<import('./types').Chat>(`/api/projects/${id}/chats`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

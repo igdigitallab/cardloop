@@ -7,6 +7,19 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Added — links into the cockpit, opened by the Android app
+- `/?go=<projectId>[&session=<Claude session id>]` opens the project in the full cockpit, and with
+  `session` a chat that continues exactly that conversation (created on the first tap, reused after).
+  Made for alerts other tools send to a messenger.
+- Android app 1.5 takes links to the operator's own host instead of leaving them to a browser. Build it
+  with `CARDLOOP_LINK_HOST=<host>` (`tools/build-apk.sh`) and set `ANDROID_APP_LINKS` on the server, which
+  then serves `/.well-known/assetlinks.json`. Without either, nothing changes.
+- A share or a launcher shortcut on a cold start of the app is no longer lost (it went to the bundled
+  shell page, not the cockpit), nor repeated when the app is opened again after Android reclaimed it.
+- Coming back to the cockpit before the network is up no longer shows the login screen over a live
+  session: only an answer from the server signs you out.
+- `POST /api/projects/{id}/chats` accepts `session_id`.
+
 ### Added — the Schedules screen can render an external feed (`SCHEDULES_FEED`)
 - Point `SCHEDULES_FEED` at a JSON file another tool writes and the screen shows its records instead of
   the built-in scan: the subscription AI runs on with its limits, what each job does and on which model,

@@ -210,6 +210,8 @@ interface Props {
   onDiscussConsumed?: () => void
   /** Live model registry from /api/models; undefined → use bundled static MODELS. */
   models?: { value: string; label: string }[]
+  /** Changes when a chat was opened from outside (a go link): re-read the chats and the active one. */
+  chatsNonce?: number
 }
 
 type ModelKey = 'fable' | 'opus' | 'sonnet' | 'haiku'
@@ -1426,7 +1428,7 @@ const isTouchDevice: boolean =
 // either way and the client keeps sending its chat_id.
 const SHOW_MULTICHAT_UI: boolean = true
 
-export function ChatTab({ project, onProjectsReload, isActive, collapsed, onToggleCollapse, chatMax, onToggleChatMax, chromeCollapsed, onOpenCard, discussCard, onDiscussConsumed, models }: Props) {
+export function ChatTab({ project, onProjectsReload, isActive, collapsed, onToggleCollapse, chatMax, onToggleChatMax, chromeCollapsed, onOpenCard, discussCard, onDiscussConsumed, models, chatsNonce }: Props) {
   const projectId = project.id
 
   // Card b6f5cc: background-task monitors (long-running shells / Monitor / Workflow tasks).
@@ -1471,6 +1473,19 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       .finally(() => { if (!cancelled) setChatsLoaded(true) })
     return () => { cancelled = true }
   }, [projectId])
+
+  // A go link switched the active chat on the server while this tab was already mounted. Not the
+  // effect above: that one drops chatsLoaded, which blanks the feed and the composer for a moment.
+  useEffect(() => {
+    if (!chatsNonce) return
+    let cancelled = false
+    api.chats(projectId).then(res => {
+      if (cancelled) return
+      setChats(res.chats)
+      setActiveChatId(res.active)
+    }).catch(() => { /* the next project switch re-reads them */ })
+    return () => { cancelled = true }
+  }, [projectId, chatsNonce])
 
   // The effective chat id: activeChatId from server (null until loaded = render nothing special)
   const effectiveChatId = activeChatId ?? ''

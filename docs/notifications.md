@@ -38,6 +38,31 @@ Web Push (layer 3) — and push on iOS at all — requires the cockpit to be **i
 
 After installing, fully close the app and run a task — the push should arrive like a messenger notification.
 
+## Links that open the cockpit (and the Android app)
+
+A tool that messages you — an alert, a report — can link straight to the place to act:
+
+```
+https://<your cockpit>/?go=<projectId>                     the project
+https://<your cockpit>/?go=<projectId>&session=<sessionId> a chat that continues that Claude session
+```
+
+The first 8 characters of the session id are enough while they name one session.
+
+In a browser that works as is (signed out, you sign in first and land there). To have the **Android app**
+open such links instead of a browser:
+
+1. Build the app for your host: `CARDLOOP_LINK_HOST=cockpit.example.org tools/build-apk.sh`, install it.
+2. Tell Android the app belongs to the site. Set in `.env` and restart:
+   `ANDROID_APP_LINKS=com.igdigitallab.cardloop=<SHA-256 of the signing certificate>`
+   (`keytool -list -v -keystore ~/.android/debug.keystore -storepass android`, line "SHA256"). The cockpit
+   then serves `/.well-known/assetlinks.json`; Google must be able to fetch it without signing in, so a
+   cockpit reachable only over a VPN cannot be verified.
+   The app must point at that same address: on a cockpit it knows under another one (a LAN name), a link
+   moves it to the public address, with its own sign-in.
+3. Android checks this when the app is installed. Not verified, or no public address: phone Settings →
+   Apps → Cardloop → Open by default → Add link.
+
 ## Requirements & notes
 
 - **HTTPS is required** for Web Push and service workers (localhost is exempt for development). If you
