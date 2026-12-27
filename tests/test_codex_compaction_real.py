@@ -64,6 +64,11 @@ async def _first_turn(model, ctx, tokens=200_000):
     return events[-1]["thread_id"]
 
 
+async def _size_on_reload(thread_id):
+    thread = (await codex_engine.read_thread(thread_id))["thread"]
+    return codex_engine.thread_contexts({thread_id: thread}, None)[thread_id]["context_tokens"]
+
+
 async def _next_turn_works(model, ctx, thread_id):
     model.tokens.append(30_000)
     events = await _run(model, ctx, "still there?", thread_id)
@@ -72,8 +77,14 @@ async def _next_turn_works(model, ctx, thread_id):
 
 
 @pytest.mark.asyncio
-async def test_manual_compaction_after_a_resume_in_a_new_process(model, ctx, tmp_path):
+async def test_manual_compaction_after_a_resume_in_a_new_process(model, ctx, tmp_path, monkeypatch):
     thread_id = await _first_turn(model, ctx)
+
+    async def no_fallback(*args):
+        return None, None
+
+    # So the old size below can only be the one the server itself re-sends on resume.
+    monkeypatch.setattr(codex_engine, "_stored_reading", no_fallback)
     model.tokens.append(150_123)                       # the summarizer's own request
 
     events = await _run(model, ctx, "/compact", thread_id)
@@ -98,7 +109,15 @@ async def test_manual_compaction_after_a_resume_in_a_new_process(model, ctx, tmp
     assert row["uuid"] == done["item_id"]
     assert (row["trigger"], row["pre_tokens"], row["post_tokens"]) == ("manual", 200_000, post)
     assert row["duration_ms"] == done["duration_ms"] and row["ts"]
+    assert await _size_on_reload(thread_id) == post          # from the binary's own rollout
     await _next_turn_works(model, ctx, thread_id)
+
+
+@pytest.mark.asyncio
+async def test_the_rollout_of_the_real_binary_still_gives_the_old_size(model, ctx):
+    thread_id = await _first_turn(model, ctx)
+    async with codex_engine.client() as codex:          # no resume, so nothing is re-sent
+        assert await codex_engine._stored_reading(codex, thread_id, None) == (200_000, 258_400)
 
 
 @pytest.mark.asyncio
@@ -115,6 +134,7 @@ async def test_a_failed_compaction_keeps_the_thread_and_the_old_size(model, ctx,
     assert ctx["noted"] == [] and codex_engine.compaction_ledger(tmp_path, thread_id) == {}
     rows = codex_engine.history_messages(await codex_engine.read_thread(thread_id))
     assert not [r for r in rows if r["role"] == "compact"]
+    assert await _size_on_reload(thread_id) == 200_000
     await _next_turn_works(model, ctx, thread_id)
 
 
@@ -132,6 +152,7 @@ async def test_stop_ends_a_compaction_and_the_thread_survives(model, ctx):
     assert _types(events) == ["compact_start", "compact_failed", "context", "result"]
     assert _one(events, "compact_failed")["cancelled"] is True
     assert events[-1]["context_tokens"] == 200_000
+    assert await _size_on_reload(thread_id) == 200_000
     await _next_turn_works(model, ctx, thread_id)
 
 

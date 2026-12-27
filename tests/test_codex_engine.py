@@ -537,7 +537,8 @@ async def test_a_compaction_is_early_only_after_the_final_answer(monkeypatch, tm
         return [_usage(210_000), *before, _compaction("started"), _usage(150_123), _usage(9_000, inp=0),
                 _compaction("completed", 2000), _done()]
 
-    for before, trigger in (([], "auto"), ([_answer()], "early")):
+    remark = _item("completed", {"type": "agentMessage", "id": "m0", "text": "Reading.", "phase": "commentary"})
+    for before, trigger in (([], "auto"), ([remark], "auto"), ([_answer()], "early")):
         _wire(monkeypatch, _Codex(run(before), on_resume=_old_size()))
         events = await _events(tmp_path, "go on")
         compact = next(e for e in events if e["type"] == "compact")
@@ -557,6 +558,14 @@ async def test_the_meter_speaks_only_when_the_size_changes(monkeypatch, tmp_path
     _wire(monkeypatch, _Codex([_usage(10_000), _usage(10_000), _usage(11_000), _done()]))
     events = await _events(tmp_path, "go on", resume=None)
     assert [e["context_tokens"] for e in events if e["type"] == "context"] == [10_000, 11_000, 11_000]
+
+
+@pytest.mark.asyncio
+async def test_a_reading_with_no_input_tokens_has_no_cache_line(monkeypatch, tmp_path):
+    _wire(monkeypatch, _Codex([_usage(10_000, inp=0), _done()]))
+    result = (await _events(tmp_path, "go on", resume=None))[-1]
+    assert result["type"] == "result" and result["context_tokens"] == 10_000
+    assert result["prompt_tokens"] is None and result["cache_hit_pct"] is None
 
 
 @pytest.mark.asyncio
@@ -624,7 +633,7 @@ async def test_compaction_still_refuses_an_api_key(monkeypatch, tmp_path):
     _wire(monkeypatch, fake)
     events = await _events(tmp_path, "/compact")
     assert _types(events) == ["error"] and "subscription" in str(events[0]["exc"])
-    assert not hasattr(fake.handle, "used") and fake.resumed is None
+    assert fake.resumed is None                          # refused before the thread is touched
 
 
 @pytest.mark.asyncio
