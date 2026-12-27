@@ -49,11 +49,12 @@ def _status_failed(error=ABORTED):
     return _system("status", status=None, compact_result="failed", compact_error=error)
 
 
-def _boundary(trigger="manual", pre=29_623, post=5_522, **extra):
-    return _system("compact_boundary", compact_metadata={
-        "trigger": trigger, "pre_tokens": pre, "post_tokens": post,
-        "cumulative_dropped_tokens": pre - post, "duration_ms": 7628,
-        "preserved_segment": {"head_uuid": "h", "anchor_uuid": "anchor-1", "tail_uuid": "t"}}, **extra)
+def _boundary(trigger="manual", pre=29_623, post=5_522, anchor="anchor-1", **extra):
+    meta = {"trigger": trigger, "pre_tokens": pre, "post_tokens": post,
+            "cumulative_dropped_tokens": pre - post, "duration_ms": 7628}
+    if anchor:   # absent when the compaction kept no messages as they were
+        meta["preserved_segment"] = {"head_uuid": "h", "anchor_uuid": anchor, "tail_uuid": "t"}
+    return _system("compact_boundary", compact_metadata=meta, **extra)
 
 
 def _assistant(tokens, text="ok", ttl="1h", parent=None):
@@ -168,6 +169,7 @@ class _World:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"type": "assistant", "message": {
             "role": "assistant", "usage": {"input_tokens": tokens}}}) + "\n")
+        return path
 
     async def run(self, client, prompt="hi", resume=None, persistent=False, **kw):
         events = []
@@ -279,6 +281,60 @@ async def test_a_failed_compaction(world, error, press_stop, cancelled):
     assert client.interrupted == int(press_stop)
 
 
+@pytest.mark.asyncio
+async def test_without_a_preserved_segment_the_summary_line_names_the_row(world):
+    events = await world.run(_Client([
+        _compacting(), _status_success(), _boundary(anchor=None),
+        UserMessage(content="This session is being continued ...", uuid="summary-1"),
+        UserMessage(content="<local-command-stdout>Compacted </local-command-stdout>", uuid="out-1"),
+        _result()]), prompt="/compact")
+    assert _types(events) == ["compact_start", "compact", "context", "context", "result"]
+    assert events[1]["item_id"] == "summary-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail,expected", [
+    ([_result()], ["compact_start", "compact", "context", "context", "result"]),
+    ([], ["compact_start", "compact", "context"]),
+    ([RuntimeError("broke")], ["compact_start", "compact", "context", "error"]),
+], ids=["result", "stream end", "error"])
+async def test_a_held_compact_event_is_never_lost(world, tail, expected):
+    events = await world.run(_Client([_compacting(), _boundary("auto", anchor=None), *tail]))
+    assert _types(events) == expected
+    assert events[1]["item_id"] is None
+
+
+def _reply(tokens, at):
+    return {"type": "assistant", "timestamp": at, "message": {
+        "role": "assistant", "usage": {"input_tokens": tokens}}}
+
+
+@pytest.mark.asyncio
+async def test_a_stored_reading_older_than_the_transcript_does_not_count(world):
+    _stored_reading(world)
+    path = world.transcript()
+    path.write_text(json.dumps(_reply(90_000, "2099-01-01T00:00:00Z")) + "\n")   # gone on elsewhere
+    events = await world.run(_Client([_result()]), resume=SID)
+    assert _one(events, "result")["context_tokens"] == 90_000
+
+
+@pytest.mark.asyncio
+async def test_after_a_compaction_the_stored_reading_wins_over_the_clis_post_tokens(world):
+    path = world.transcript()
+    path.write_text("".join(json.dumps(row) + "\n" for row in (
+        {"type": "system", "subtype": "compact_boundary", "uuid": "b", "timestamp": "2000-01-01T00:00:00Z",
+         "compactMetadata": {"trigger": "manual", "preTokens": 9, "postTokens": 5_000}},
+        _reply(0, "2099-01-01T00:00:00Z"))))          # "Compaction canceled." says nothing
+    context_meter.remember(world.data, "claude", SID, tokens=39_000, model="opus")
+    result = _one(await world.run(_Client([_result()]), resume=SID), "result")
+    assert result["context_tokens"] == 39_000 and result["context_approx"] is False
+
+    context_meter.drop(world.data, "claude", SID)
+    context_meter.remember(world.data, "claude", "other", tokens=1, fixed=20_000, model="opus")
+    result = _one(await world.run(_Client([_result()]), resume=SID), "result")
+    assert result["context_tokens"] == 25_000 and result["context_approx"] is True
+
+
 # ─────────────────────────────── when the CLI cannot say ─────────────────────────────────────
 
 def _stored_reading(world, **kw):
@@ -376,11 +432,25 @@ async def test_a_local_run_keeps_its_own_window_and_has_no_cost_limits(world, mo
     import ollama_backend
     monkeypatch.setattr(ollama_backend, "context_window", lambda model: 131_072)
     client = _Client([_assistant(1_000), _result()],
-                     usage=_usage_answer(window=200_000, threshold=98_072))
+                     usage=_usage_answer(window=200_000, threshold=90_000))
     result = _one(await world.run(client, backend="ollama"), "result")
     assert result["context_window"] == 131_072
-    assert result["context_compact_at"] == 98_072
+    assert result["context_compact_at"] == 90_000     # the CLI's point, inside our window
     assert result["context_warn_basis"] == "capacity"
+
+
+@pytest.mark.asyncio
+async def test_a_guessed_window_is_not_stored_as_the_models_limit(world, monkeypatch):
+    monkeypatch.setenv("CONTEXT_WINDOW", "300000")        # the env fallback, not the CLI's answer
+    await world.run(_Client(_manual_compaction()), prompt="/compact")
+    assert context_meter.recall(world.data, "claude", SID)["window"] is None
+    assert context_meter.model_limits(world.data, "claude", "opus") is None
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_compacting_status_starts_once(world):
+    events = await world.run(_Client([_compacting(), _compacting(), _status_failed(), _result()]))
+    assert _types(events) == ["compact_start", "compact_failed", "context", "result"]
 
 
 # ─────────────────────────────── the prompt cache ────────────────────────────────────────────

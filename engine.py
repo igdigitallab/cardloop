@@ -1405,15 +1405,19 @@ def _load_context(data_dir, cwd: str, session_id: "str | None", model: "str | No
     """(size, is an estimate, stored limits) known before a turn. Blocking IO.
 
     The size is the one a compaction starts from and a turn that measures nothing reports: the
-    stored reading of the resumed session, else its transcript."""
-    record = _context_meter.recall(data_dir, "claude", session_id) if session_id else None
+    stored reading of the resumed session, else its transcript. A reading older than what the
+    transcript last recorded (the session went on somewhere that stored nothing) does not count."""
     facts = _context_meter.limits_for(data_dir, "claude", session_id, model, local)
-    if record and record.get("tokens"):
-        return record["tokens"], bool(record.get("approx")), facts
     if not session_id:
         return 0, False, facts
+    record = _context_meter.recall(data_dir, "claude", session_id)
     stats = _transcript_stats.stats(_turn_marks.transcript_path(cwd, session_id))
     tokens, approx = stats["context_tokens"], stats["compacted_since_reply"]
+    if record and record.get("tokens"):
+        last_ms = (_transcript_stats._ts_ms(stats["compactions"][-1]["ts"])
+                   if approx and stats["compactions"] else stats["last_turn_at_ms"])
+        if not tokens or record["ts"] * 1000 >= (last_ms or 0):
+            return record["tokens"], bool(record.get("approx")), facts
     if tokens and approx:
         tokens += (facts or {}).get("fixed") or 0
     return tokens, approx, facts
@@ -4536,6 +4540,13 @@ async def run_engine(  # type: ignore[return]
         except Exception:
             pass
 
+    # spec-102: a finished `compact` event still waiting for the uuid of its history row.
+    _held: list = []
+
+    def _held_compaction() -> list:
+        """The events of a finished compaction that have not been sent yet."""
+        return [_held.pop(), _meter.event()] if _held else []
+
     # Shared inner generator: processes SDK messages and yields engine events.
     # Extracted so both the live-client branch and the `async with` branch share
     # identical event-processing logic with no duplication.
@@ -4625,6 +4636,13 @@ async def run_engine(  # type: ignore[return]
         # mismatch once per turn, not once per init.
         _mismatch_told = False
         async for msg in _turn_messages(client, session_key):
+            # spec-102: without a preserved segment (a `/compact` that kept no messages) the
+            # history row is the summary line, and that is the message after the boundary.
+            if _held and not getattr(msg, "parent_tool_use_id", None):
+                if isinstance(msg, UserMessage):
+                    _held[0]["item_id"] = getattr(msg, "uuid", None)
+                for _ev in _held_compaction():
+                    yield _ev
             # Background sub-agent traffic: the CLI forwards sub-agents' AssistantMessages
             # (and their stream events) on the SAME stdout with parent_tool_use_id set.
             # Without this guard their tool/text blocks interleave with the orchestrator's
@@ -5009,8 +5027,10 @@ async def run_engine(  # type: ignore[return]
                           f"{_cev['pre_tokens']} -> {_cev['post_tokens']} tokens")
                     _note_compaction(ctx, session_key, _cev)
                     await asyncio.to_thread(_remember_compaction, _data_dir, _meter, _cev)
-                    yield _cev
-                    yield _meter.event()
+                    _held.append(_cev)
+                    if _cev["item_id"]:
+                        for _ev in _held_compaction():
+                            yield _ev
                 else:
                     # Other SystemMessage subtypes remain silent toward the UI, but a NEW
                     # subtype from a newer CLI must not vanish from observability entirely —
@@ -5022,7 +5042,7 @@ async def run_engine(  # type: ignore[return]
                               f"({session_key}) — logged once for observability")
 
         # The stream closed without a result: a compaction still open ends here.
-        if _meter.compacting:
+        if _meter.compacting or _held:
             for _ev in _end_compaction("the CLI stream ended")[0]:
                 yield _ev
 
@@ -5030,9 +5050,10 @@ async def run_engine(  # type: ignore[return]
         """spec-102 §4.2: the turn died while compacting. -> (events to yield first, whether the
         error itself is swallowed). A manual compaction that failed lost nothing: it ends with a
         normal result that keeps the old size. An automatic one is followed by the error."""
+        held = _held_compaction()     # it finished; only its event was still waiting
         failed = _meter.compaction_failed(error, cancelled)
         if failed is None:
-            return [], False
+            return held, False
         if failed["trigger"] != "manual":
             return [failed], False
         fields = _meter.fields()

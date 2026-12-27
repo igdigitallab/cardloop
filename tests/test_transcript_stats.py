@@ -314,14 +314,17 @@ def test_a_compaction_is_recorded_with_the_real_size_of_the_next_request(tmp_pat
         "uuid": "b1", "anchor": "s1", "trigger": "auto", "pre": 600_000, "post_cli": 15_000,
         "post_real": None, "ms": 62_000, "ts": "2026-06-13T05:00:00.000Z"}]
 
+    # the cached state is shared between threads: it is replaced, never changed in place
+    cached = ts._CACHE[str(p)]["state"]["compactions"]
     # the file grows between two calls: the reply, then one more
     _write(p, [_assistant(64_000)], mode="a")
     _write(p, [_assistant(70_000)], mode="a")
     second = ts.stats(p)
     assert second["compacted_since_reply"] is False and second["context_tokens"] == 70_000
     assert second["compactions"][0]["post_real"] == 64_000
-    # ...and what was handed out before did not change under the reader
+    # ...and neither what was handed out before nor the old state changed under its reader
     assert first["compactions"][0]["post_real"] is None
+    assert len(cached) == 1 and cached[0]["post_real"] is None
 
 
 def test_a_second_compaction_is_added_and_the_callers_copy_is_its_own(tmp_path):
