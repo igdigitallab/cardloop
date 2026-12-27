@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Protocol, runtime_checkable
 
+import context_meter
+
 
 def forget_enabled() -> bool:
     """On unless the operator sets FORGET_ENABLED=0 (or false/no/off)."""
@@ -1734,6 +1736,7 @@ async def _run_steps(env: Env, adapter: "Adapter", ctx: Mapping[str, Any], rec: 
     if st is not None and hasattr(st, "drop_labels_links"):
         st.drop_labels_links(sid)
     remove_lineage(env.data_dir, sid)
+    context_meter.drop(env.data_dir, provider, sid)
     if st is not None and rec.get("handoffs") and hasattr(st, "drop_handoffs"):
         await st.drop_handoffs(rec["handoffs"])
     if st is not None and hasattr(st, "clear_runtime"):
@@ -1844,6 +1847,8 @@ async def _run_cut_steps(env: Env, adapter: "Adapter", ctx: Mapping[str, Any], r
     left = await loop.run_in_executor(None, adapter.verify_cut, ctx, art)
     if left:
         raise ForgetError(500, "failed", f"{len(left)} path(s) survived the cut: " + ", ".join(left[:3]))
+    # the stored context size was measured with the dropped turns in it (spec-102)
+    context_meter.drop(env.data_dir, rec["provider"], sid)
     st = env.state
     if st is not None and hasattr(st, "transcript_cut"):
         st.transcript_cut(e.get("transcript") or "")

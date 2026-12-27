@@ -25,8 +25,8 @@ operator decided that choosing a provider in the picker IS the consent, as it is
 
 Deliberately NOT here: history readers, session lists, usage, rate limits, search and the
 `/api/agent-providers` rows. Those differ inherently per provider and a table would only hide it.
-Nor are the Claude-only feature gates (account pinning, ultracode, auto-rotate, reconcile): they
-stay `== "claude"` at their sites, because a new provider must NOT inherit them by default.
+Nor are the Claude-only feature gates (account pinning, ultracode, reconcile): they stay
+`== "claude"` at their sites, because a new provider must NOT inherit them by default.
 
 This module must stay importable from `board.py`, so it never imports `webapp`.
 """
@@ -55,6 +55,7 @@ CLAUDE_CAPABILITIES: dict = {
     "usage": True, "plan_mode": True, "multi_agent": True,
     "skills": True, "plugins": True, "interrupt": True,
     "ask_mode": True,
+    "compact": True, "early_compact": True,
 }
 
 
@@ -103,6 +104,9 @@ class ProviderSpec:
     # sites call it in an executor). None = cannot tell. Grok answers an unknown resume id with a
     # hard error on every turn, so its run sites drop a stale id and start a new session instead.
     session_exists: "Callable[[Mapping[str, Any], str, str], bool] | None" = None
+    # spec-102: who runs "Compact early". "queue" = the cockpit queues `/compact` after the turn;
+    # "native" = the engine takes the setting and compacts inside the turn. "" = not offered.
+    early_compact: str = ""
 
     @property
     def is_default(self) -> bool:
@@ -249,6 +253,7 @@ register(ProviderSpec(
     fallback_model=lambda ctx: ctx.get("DEFAULT_MODEL", "sonnet"),
     enabled=lambda: True,
     capabilities=lambda: CLAUDE_CAPABILITIES,
+    early_compact="queue",
 ))
 
 # `codex_engine` is looked up through the module on every call (not captured) so a test or an
@@ -263,6 +268,7 @@ register(ProviderSpec(
     fallback_model=lambda ctx: codex_engine.default_model(),
     enabled=lambda: codex_engine.codex_enabled(),
     capabilities=lambda: codex_engine.capabilities(),
+    early_compact="native",
 ))
 
 
@@ -284,4 +290,5 @@ register(ProviderSpec(
     # merely exists on disk may be a plant, and the engine would bind it on the first resume
     session_exists=lambda ctx, cwd, session_id: grok_history.resumable(
         session_id, cwd, grok_home=grok_engine.grok_home(ctx), data_dir=(ctx or {}).get("DATA")),
+    early_compact="queue",
 ))
