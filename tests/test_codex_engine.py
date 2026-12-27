@@ -1,6 +1,7 @@
 """Contract tests for the isolated Codex provider adapter."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -173,8 +174,10 @@ async def test_run_start_resume_usage_and_interrupt(monkeypatch, tmp_path):
     assert events[-1]["type"] == "result"
     assert events[-1]["thread_id"] == "thread-new-123"
     assert events[-1]["usage"]["total_tokens"] == 23
-    assert events[-2] == {"type": "context", "context_tokens": 23, "context_window": 200000,
-                          "context_warn_at": 150000, "context_warn_red": 180000}
+    assert events[-2] == {"type": "context", **codex_engine.context_fields(23, 200_000)}
+    # Cached tokens are part of the input tokens, so "fresh" is the difference.
+    assert {k: events[-1][k] for k in ("prompt_tokens", "cache_read_tokens", "fresh_tokens", "cache_hit_pct")} == {
+        "prompt_tokens": 11, "cache_read_tokens": 3, "fresh_tokens": 8, "cache_hit_pct": 27}
     assert instance.closed is True
     assert (tmp_path / "codex_usage.jsonl").is_file()
 
@@ -205,8 +208,9 @@ def test_rollout_context_after_compaction_and_a_partial_write(tmp_path, monkeypa
     file.write_text("x" * 550_000 + "\n" + count(245195) + count(24218) + count(True) + '{"type":')
     thread = {"path": str(file)}
     reading = codex_engine.thread_contexts({"test-thread": thread}, tmp_path)["test-thread"]
-    assert reading == {"context_tokens": 24218, "context_window": 258400,
-                       "context_warn_at": 193800, "context_warn_red": 232560}
+    assert reading == codex_engine.context_meter.reading("codex", 24218, 258400)
+    assert (reading["context_compact_at"], reading["context_warn_at"], reading["context_warn_red"],
+            reading["context_early_at"]) == (244800, 195840, 232560, 206720)
     assert codex_engine._thread_context("different-thread", thread)["context_tokens"] is None
     elsewhere = tmp_path / file.name
     elsewhere.write_text(count(11))
@@ -228,13 +232,500 @@ def test_ledger_recovers_last_valid_reading_for_the_exact_thread(tmp_path):
     assert readings["unknown"]["context_tokens"] is None
 
 
-def test_context_compaction_is_a_divider_live_and_on_reload():
-    item = _named("ContextCompactionThreadItem")
-    event = _named("ItemCompletedNotification", item=SimpleNamespace(root=item))
-    assert [e["type"] for e in codex_engine.normalize_notification(SimpleNamespace(payload=event))] == ["compact"]
-    history = {"thread": {"turns": [{"items": [{"type": "contextCompaction", "id": "c", "completedAtMs": 3000}]}]}}
-    assert codex_engine.history_messages(history) == [
-        {"role": "compact", "text": "", "tools": [], "uuid": "c", "ts": 3000}]
+def test_a_compaction_row_on_reload_carries_the_ledger_numbers(tmp_path):
+    rows = [
+        {"thread_id": "t", "compactions": [{"item": "c", "trigger": "early", "pre": 210_000, "post": 9_000, "ms": 7}]},
+        {"thread_id": "other", "compactions": [{"item": "d", "trigger": "auto", "pre": 1, "post": 1, "ms": 1}]},
+        {"thread_id": "t", "compactions": "garbage"},
+        # A long turn's row outgrows the old 8 KB line limit.
+        {"thread_id": "t", "compactions": [{"item": f"x{n}", "trigger": "auto", "pre": 1, "post": 1, "ms": 1}
+                                           for n in range(200)]},
+    ]
+    (tmp_path / "codex_usage.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    ledger = codex_engine.compaction_ledger(tmp_path, "t")
+    assert "c" in ledger and "x199" in ledger and "d" not in ledger
+    assert codex_engine.compaction_ledger(None, "t") == {}
+
+    def item(**kw):
+        return {"type": "contextCompaction", **kw}
+
+    history = {"thread": {"turns": [{"items": [
+        item(id="c", startedAtMs=1000, completedAtMs=3000),
+        item(id="unknown", completedAtMs=5000),
+        item(id="running", startedAtMs=6000),
+    ]}]}}
+    base = {"role": "compact", "text": "", "tools": [], "post_approx": False}
+    assert codex_engine.history_messages(history, ledger) == [
+        {**base, "uuid": "c", "ts": 3000, "trigger": "early", "pre_tokens": 210_000, "post_tokens": 9_000,
+         "duration_ms": 2000},
+        {**base, "uuid": "unknown", "ts": 5000, "trigger": None, "pre_tokens": None, "post_tokens": None,
+         "duration_ms": None},
+    ]
+    assert codex_engine.history_messages(history)[0]["pre_tokens"] is None      # one argument still works
+
+
+def test_codex_can_compact():
+    assert codex_engine.capabilities()["compact"] is True
+    assert codex_engine.capabilities()["early_compact"] is True
+
+
+# ---------------------------------------------------------------------------
+# spec-102: compaction and the meter. The notifications are the SDK's own types.
+
+def _note(method: str, data: dict):
+    v2 = pytest.importorskip("openai_codex.generated.v2_all")
+    from openai_codex.models import Notification
+    cls = getattr(v2, {
+        "thread/tokenUsage/updated": "ThreadTokenUsageUpdatedNotification",
+        "item/started": "ItemStartedNotification", "item/completed": "ItemCompletedNotification",
+        "error": "ErrorNotification", "turn/completed": "TurnCompletedNotification",
+    }[method])
+    return Notification(method=method, payload=cls.model_validate(data))
+
+
+def _usage(total, *, thread="t1", turn="u1", inp=None):
+    last = {"inputTokens": total if inp is None else inp, "cachedInputTokens": 0, "outputTokens": 0,
+            "reasoningOutputTokens": 0, "totalTokens": total}
+    return _note("thread/tokenUsage/updated", {
+        "threadId": thread, "turnId": turn,
+        "tokenUsage": {"last": last, "total": last, "modelContextWindow": 258_400}})
+
+
+def _item(phase, item, at=1000):
+    stamp = {"startedAtMs": at} if phase == "started" else {"completedAtMs": at}
+    return _note(f"item/{phase}", {"threadId": "t1", "turnId": "u1", "item": item, **stamp})
+
+
+def _compaction(phase, at=1000, item_id="c1"):
+    return _item(phase, {"type": "contextCompaction", "id": item_id}, at)
+
+
+def _answer():
+    return _item("completed", {"type": "agentMessage", "id": "m1", "text": "Done.", "phase": "final_answer"})
+
+
+def _done(status="completed", error=None):
+    turn = {"id": "u1", "items": [], "status": status, "durationMs": 40}
+    if error:
+        turn["error"] = {"message": error}
+    return _note("turn/completed", {"threadId": "t1", "turn": turn})
+
+
+def _failure(message):
+    return _note("error", {"threadId": "t1", "turnId": "u1", "willRetry": False, "error": {"message": message}})
+
+
+class _Router:
+    def __init__(self):
+        self.seen = []
+
+    def route_notification(self, notification):
+        self.seen.append(notification)
+
+
+class _Scripted:
+    """A turn that plays SDK notifications. A callable step runs in place: a hook, a pause or a death."""
+
+    def __init__(self, script):
+        self.script = script
+
+    async def stream(self):
+        for step in self.script:
+            if callable(step):
+                result = step()
+                if asyncio.iscoroutine(result):
+                    await result
+                continue
+            yield step
+
+
+class _Codex(_FakeCodex):
+    """The fake client with the private pieces the adapter reaches for: the router and thread/read."""
+
+    def __init__(self, script=(), on_resume=()):
+        super().__init__()
+        self.script, self.on_resume, self.router = list(script), list(on_resume), _Router()
+        self._client = SimpleNamespace(_sync=SimpleNamespace(_router=self.router), thread_read=self._read)
+        self.handle = _Scripted(self.script)
+
+    async def _read(self, thread_id, include_turns=False):
+        return _Dump({"thread": {}})
+
+    async def thread_resume(self, thread_id, **kwargs):
+        self.resumed = kwargs
+        for notification in self.on_resume:
+            self.router.route_notification(notification)
+        return self._thread(thread_id)
+
+    async def thread_start(self, **kwargs):
+        self.started = kwargs
+        return self._thread("t1")
+
+    def _thread(self, thread_id):
+        async def turn(prompt, **kwargs):
+            return self.handle
+        return SimpleNamespace(id=thread_id, turn=turn)
+
+
+def _wire(monkeypatch, fake):
+    monkeypatch.setenv("CODEX_ENABLED", "true")
+    monkeypatch.setattr(codex_engine, "_sdk", lambda: (
+        _FakeCodex, SimpleNamespace(deny_all="deny_all"), SimpleNamespace(full_access="full", read_only="read")))
+    monkeypatch.setattr(codex_engine, "client", lambda env=None, account=None: fake)
+
+    async def start(codex, thread_id):
+        return fake.handle
+
+    monkeypatch.setattr(codex_engine, "_start_compaction", start)
+
+
+def _ledger(tmp_path):
+    path = tmp_path / "codex_usage.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.is_file() else []
+
+
+def _engine(tmp_path, prompt, *, resume="t1", noted=None, **kwargs):
+    ctx = {"running": {}, "DATA": tmp_path}
+    if noted is not None:
+        ctx["note_compaction"] = lambda *args: noted.append(args)
+    return codex_engine.run_codex_engine(
+        project_name="demo", cwd=str(tmp_path), prompt=prompt, session_key="chat:demo", model="gpt-test",
+        resume_thread_id=resume, ctx=ctx, **kwargs)
+
+
+async def _events(tmp_path, prompt, **kwargs):
+    return [event async for event in _engine(tmp_path, prompt, **kwargs)]
+
+
+def _types(events):
+    return [event["type"] for event in events]
+
+
+def _old_size(total=200_000):
+    return [_usage(total, turn="u0")]                    # what the server re-sends on resume
+
+
+@pytest.mark.asyncio
+async def test_manual_compaction_events_and_ledger(monkeypatch, tmp_path):
+    fake = _Codex([
+        _compaction("started", 1000), _usage(200_000), _usage(150_123), _usage(10_702, inp=0),
+        _compaction("completed", 4500), _done(),
+    ], on_resume=_old_size())
+    _wire(monkeypatch, fake)
+    noted = []
+
+    events = await _events(tmp_path, "/compact", noted=noted)
+
+    size = codex_engine.context_fields(10_702, 258_400)
+    compact = {"type": "compact", "trigger": "manual", "pre_tokens": 200_000, "post_tokens": 10_702,
+               "post_approx": False, "duration_ms": 3500, "item_id": "c1"}
+    assert events[:-1] == [
+        {"type": "compact_start", "trigger": "manual", "pre_tokens": 200_000, "started_at": 1.0},
+        compact,
+        {"type": "context", **size},
+        {"type": "context", **size},
+    ]
+    result = events[-1]
+    assert result["type"] == "result" and result["context_tokens"] == 10_702
+    assert result["prompt_tokens"] is None
+    assert noted == [("chat:demo", "codex", compact)]
+    (row,) = _ledger(tmp_path)
+    assert row["total_tokens"] == 10_702 and row["input_tokens"] == 0 and row["context_window"] == 258_400
+    assert row["compactions"] == [
+        {"item": "c1", "trigger": "manual", "pre": 200_000, "post": 10_702, "ms": 3500}]
+
+
+@pytest.mark.asyncio
+async def test_the_old_size_comes_from_the_ledger_when_nothing_is_re_sent(monkeypatch, tmp_path):
+    (tmp_path / "codex_usage.jsonl").write_text(
+        json.dumps({"thread_id": "t1", "total_tokens": 123_000, "context_window": 258_400}) + "\n")
+    _wire(monkeypatch, _Codex([_compaction("started"), _failure("no luck"), _done("failed", "no luck")]))
+
+    events = await _events(tmp_path, "/compact")
+
+    assert _types(events) == ["compact_start", "compact_failed", "context", "result"]
+    assert events[0]["pre_tokens"] == 123_000
+    assert events[-1]["context_tokens"] == 123_000 and events[-1]["usage"]["total_tokens"] == 0
+
+
+@pytest.mark.parametrize("script, error, cancelled", [
+    # The error names the failure; the turn's own end adds nothing.
+    ([_compaction, "fail"], "no luck", False),
+    ([_compaction, "stop"], None, True),
+    ([_compaction, "bare-fail"], "it broke", False),
+    ([_compaction, "bare-end"], "Codex ended the turn before the compaction finished", False),
+    # Never got as far as the item.
+    (["fail"], "no luck", False),
+    (["stop"], None, True),
+    (["bare-end"], "Codex ended the turn before the compaction finished", False),
+])
+@pytest.mark.asyncio
+async def test_a_manual_compaction_that_does_not_finish(monkeypatch, tmp_path, script, error, cancelled):
+    steps = {
+        _compaction: lambda: [_compaction("started"), _usage(150_123)],
+        "fail": lambda: [_failure("no luck"), _done("failed", "no luck")],
+        "stop": lambda: [_done("interrupted")],
+        "bare-fail": lambda: [_done("failed", "it broke")],
+        "bare-end": lambda: [_done()],
+    }
+    _wire(monkeypatch, _Codex([n for step in script for n in steps[step]()], on_resume=_old_size()))
+
+    events = await _events(tmp_path, "/compact")
+
+    assert _types(events) == ["compact_start", "compact_failed", "context", "result"]
+    assert events[1] == {"type": "compact_failed", "trigger": "manual", "error": error, "cancelled": cancelled}
+    assert events[-1]["context_tokens"] == 200_000                 # never the summarizer's 150,123
+    assert "compactions" not in "".join(map(json.dumps, _ledger(tmp_path)))
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_whose_turn_never_opens_is_a_failed_compaction(monkeypatch, tmp_path):
+    fake = _Codex(on_resume=_old_size())
+    _wire(monkeypatch, fake)
+
+    async def refuse(codex, thread_id):
+        raise codex_engine.CodexUnavailableError("Codex did not start the compaction in time")
+
+    monkeypatch.setattr(codex_engine, "_start_compaction", refuse)
+    events = await _events(tmp_path, "/compact")
+    assert _types(events) == ["compact_start", "compact_failed", "context", "result"]
+    assert "did not start" in events[1]["error"] and events[-1]["context_tokens"] == 200_000
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_failure_from_another_account_is_explained(monkeypatch, tmp_path):
+    message = "invalid_request: could not verify encrypted_content"
+    _wire(monkeypatch, _Codex([_compaction("started"), _failure(message), _done("failed", message)]))
+    events = await _events(tmp_path, "/compact")
+    assert "another ChatGPT account" in events[1]["error"]
+
+
+@pytest.mark.asyncio
+async def test_an_automatic_failure_reports_the_compaction_first_and_then_the_error(monkeypatch, tmp_path):
+    _wire(monkeypatch, _Codex([
+        _compaction("started"), _usage(150_123), _failure("no luck"), _done("failed", "no luck"),
+    ], on_resume=_old_size()))
+
+    events = await _events(tmp_path, "go on")
+
+    assert _types(events) == ["compact_start", "compact_failed", "error", "context", "result"]
+    assert events[1]["trigger"] == "auto" and str(events[2]["exc"]) == "no luck"
+    assert events[-1]["context_tokens"] == 200_000
+
+
+def _die():
+    raise RuntimeError("transport closed")
+
+
+@pytest.mark.parametrize("prompt, types", [
+    ("/compact", ["compact_start", "compact_failed", "context", "result"]),
+    ("go on", ["compact_start", "compact_failed", "error"]),
+])
+@pytest.mark.asyncio
+async def test_a_dead_process_mid_compaction(monkeypatch, tmp_path, prompt, types):
+    _wire(monkeypatch, _Codex([_compaction("started"), _die], on_resume=_old_size()))
+
+    events = await _events(tmp_path, prompt)
+
+    assert _types(events) == types
+    assert events[1]["error"] == "transport closed"
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_is_early_only_after_the_final_answer(monkeypatch, tmp_path):
+    def run(before):
+        return [_usage(210_000), *before, _compaction("started"), _usage(150_123), _usage(9_000, inp=0),
+                _compaction("completed", 2000), _done()]
+
+    remark = _item("completed", {"type": "agentMessage", "id": "m0", "text": "Reading.", "phase": "commentary"})
+    for before, trigger in (([], "auto"), ([remark], "auto"), ([_answer()], "early")):
+        _wire(monkeypatch, _Codex(run(before), on_resume=_old_size()))
+        events = await _events(tmp_path, "go on")
+        compact = next(e for e in events if e["type"] == "compact")
+        assert compact["trigger"] == trigger and compact["pre_tokens"] == 210_000
+        assert next(e for e in events if e["type"] == "compact_start")["trigger"] == trigger
+        # The meter never saw the summarizer's request; the answer's request describes the cache.
+        assert [e["context_tokens"] for e in events if e["type"] in ("context", "result")] == [
+            210_000, 9_000, 9_000, 9_000]
+        assert events[-1]["prompt_tokens"] == 210_000
+        assert events[-1]["usage"] == {"input_tokens": 210_000, "output_tokens": 0, "cached_input_tokens": 0,
+                                       "reasoning_output_tokens": 0, "total_tokens": 9_000,
+                                       "context_window": 258_400}
+
+
+@pytest.mark.asyncio
+async def test_the_meter_speaks_only_when_the_size_changes(monkeypatch, tmp_path):
+    _wire(monkeypatch, _Codex([_usage(10_000), _usage(10_000), _usage(11_000), _done()]))
+    events = await _events(tmp_path, "go on", resume=None)
+    assert [e["context_tokens"] for e in events if e["type"] == "context"] == [10_000, 11_000, 11_000]
+
+
+@pytest.mark.asyncio
+async def test_a_reading_with_no_input_tokens_has_no_cache_line(monkeypatch, tmp_path):
+    _wire(monkeypatch, _Codex([_usage(10_000, inp=0), _done()]))
+    result = (await _events(tmp_path, "go on", resume=None))[-1]
+    assert result["type"] == "result" and result["context_tokens"] == 10_000
+    assert result["prompt_tokens"] is None and result["cache_hit_pct"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_measures_nothing_reports_the_old_size(monkeypatch, tmp_path):
+    _wire(monkeypatch, _Codex([_done()], on_resume=_old_size()))
+    events = await _events(tmp_path, "go on")
+    assert _types(events) == ["context", "result"]
+    assert events[0]["context_tokens"] == events[1]["context_tokens"] == 200_000
+    assert events[1]["usage"]["total_tokens"] == 0             # not this turn's request
+
+
+def _finished_compaction():
+    return [_compaction("started"), _usage(9_000, inp=0), _compaction("completed", 2000)]
+
+
+@pytest.mark.parametrize("tail", [[_die], []])
+@pytest.mark.asyncio
+async def test_a_finished_compaction_is_recorded_once_even_when_the_turn_then_dies(monkeypatch, tmp_path, tail):
+    _wire(monkeypatch, _Codex([*_finished_compaction(), *(tail or [_done()])], on_resume=_old_size()))
+    events = await _events(tmp_path, "go on")
+    assert events[-1]["type"] == ("error" if tail else "result")
+    (row,) = _ledger(tmp_path)
+    assert [c["item"] for c in row["compactions"]] == ["c1"] and row["total_tokens"] == 9_000
+
+
+@pytest.mark.asyncio
+async def test_a_consumer_that_walks_away_after_a_compaction_still_leaves_the_row(monkeypatch, tmp_path):
+    _wire(monkeypatch, _Codex([*_finished_compaction(), _done()], on_resume=_old_size()))
+    generator = _engine(tmp_path, "go on")
+    async for event in generator:
+        if event["type"] == "compact":
+            break
+    assert _ledger(tmp_path) == []
+    await generator.aclose()
+    assert len(_ledger(tmp_path)) == 1
+
+
+@pytest.mark.asyncio
+async def test_focus_text_is_reported_as_ignored(monkeypatch, tmp_path):
+    for prompt, notes in (("/compact keep the schema", 1), ("/compact", 0)):
+        _wire(monkeypatch, _Codex([*_finished_compaction(), _done()], on_resume=_old_size()))
+        events = await _events(tmp_path, prompt, plan_mode=True)
+        found = [e for e in events if e["type"] == "text"]
+        assert len(found) == notes
+        assert all(e["note"] is True and "ignored" in e["text"] for e in found)
+
+
+@pytest.mark.asyncio
+async def test_compact_without_a_thread_is_refused_before_any_process(monkeypatch, tmp_path):
+    fake = _Codex()
+    _wire(monkeypatch, fake)
+    monkeypatch.setattr(codex_engine, "client", lambda *a: pytest.fail("no process for nothing"))
+    events = await _events(tmp_path, "/compact", resume=None)
+    assert _types(events) == ["error"] and "no Codex thread" in str(events[0]["exc"])
+
+
+@pytest.mark.asyncio
+async def test_compaction_still_refuses_an_api_key(monkeypatch, tmp_path):
+    fake = _Codex()
+
+    async def account():
+        return _Dump({"account": {"type": "apiKey"}})
+
+    fake.account = account
+    _wire(monkeypatch, fake)
+    events = await _events(tmp_path, "/compact")
+    assert _types(events) == ["error"] and "subscription" in str(events[0]["exc"])
+    assert fake.resumed is None                          # refused before the thread is touched
+
+
+@pytest.mark.asyncio
+async def test_early_compact_is_a_thread_setting_on_start_and_resume(monkeypatch, tmp_path):
+    for resume in (None, "t1"):
+        for early in (True, False):
+            fake = _Codex([_done()])
+            _wire(monkeypatch, fake)
+            await _events(tmp_path, "go", resume=resume, early_compact=early)
+            sent = (fake.resumed if resume else fake.started).get("config")
+            assert sent == ({"model_post_turn_compact_threshold_percent": 80} if early else None)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_sdk_piece_is_a_readable_refusal_not_a_message_to_the_model():
+    with pytest.raises(codex_engine.CodexUnavailableError, match="cannot compact"):
+        await codex_engine._start_compaction(SimpleNamespace(_client=SimpleNamespace()), "t1")
+
+
+def _activity(phase, kind="started", child="child-1"):
+    return _item(phase, {"type": "subAgentActivity", "id": f"a-{kind}", "kind": kind, "agentThreadId": child,
+                         "agentPath": "/root/reviewer"})
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_shows_its_own_size_and_never_moves_the_parents_meter(monkeypatch, tmp_path):
+    fake = _Codex()
+
+    def child(total, thread="child-1"):
+        return lambda: fake.router.route_notification(_usage(total, thread=thread, turn="c"))
+
+    fake.script.extend([
+        _usage(50_000),
+        child(20_000),                     # before the item that names the child: held until then
+        child(30_000, "stranger"),         # a thread nobody announced gets no row
+        _activity("started"),
+        child(20_900), _usage(51_000),     # moved by less than a step
+        child(22_000), _usage(52_000),
+        _activity("completed", "completed"),
+        child(40_000), _done(),
+    ])
+    _wire(monkeypatch, fake)
+
+    events = await _events(tmp_path, "go", resume=None)
+
+    sizes = [(e["task_id"], e["context_tokens"], e["status"]) for e in events
+             if e["type"] == "subagent" and "context_tokens" in e]
+    assert sizes == [("child-1", 20_000, "running"), ("child-1", 22_000, "running"),
+                     ("child-1", 40_000, "completed")]
+    assert all(e["context_window"] == 258_400 and e["subtype"] == "progress" for e in events
+               if e["type"] == "subagent" and "context_tokens" in e)
+    assert {e["context_tokens"] for e in events if e["type"] in ("context", "result")} == {50_000, 51_000, 52_000}
+    assert fake.router.seen                                      # the SDK's own routing still happens
+
+
+@pytest.mark.asyncio
+async def test_a_quiet_parent_still_reports_its_subagent(monkeypatch, tmp_path):
+    monkeypatch.setattr(codex_engine, "_CHILD_FLUSH_SEC", 0.02)
+    fake = _Codex()
+    release = asyncio.Event()
+
+    async def quiet():
+        fake.router.route_notification(_usage(20_000, thread="child-1", turn="c"))
+        await asyncio.wait_for(release.wait(), 2)       # the parent says nothing until the row is seen
+
+    fake.script.extend([_activity("started"), quiet, _usage(50_000), _done()])
+    _wire(monkeypatch, fake)
+
+    seen = []
+    async for event in _engine(tmp_path, "go", resume=None):
+        seen.append(event["type"])
+        if event.get("context_tokens") == 20_000:
+            release.set()
+    assert release.is_set() and seen[-1] == "result"
+
+
+@pytest.mark.asyncio
+async def test_tearing_down_a_silent_turn_closes_its_subscription():
+    closed = asyncio.Event()
+
+    async def silent():
+        try:
+            await asyncio.Event().wait()
+            yield
+        finally:
+            closed.set()
+
+    ticks = codex_engine._with_ticks(silent(), 0.01)
+    assert await anext(ticks) is None
+    assert await anext(ticks) is None and not closed.is_set()        # a tick does not cancel the read
+    await ticks.aclose()
+    assert closed.is_set()
 
 
 @pytest.mark.asyncio

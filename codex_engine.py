@@ -6,16 +6,18 @@ web layer selects this adapter only for provider-pinned Codex chats/cards.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-import math
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import AsyncGenerator, Iterable
 
 import adapter_env
 import codex_accounts
+import context_meter
 from grok_jsonl import iter_jsonl
 
 
@@ -33,6 +35,10 @@ _LIMITS_TIMEOUT_SEC = 20.0
 _limits_state: dict = {"checked": 0.0, "task": None, "error": ""}
 _registry_epoch = 0
 _extra_limits: "dict[str, dict]" = {}      # the same three keys per account that is not the default
+_COMPACT_START_TIMEOUT_SEC = 60.0          # for the turn to open; the compaction itself is not timed
+_CHILD_FLUSH_SEC = 3.0                     # how often a silent parent turn still reports its sub-agents
+_CHILD_STEP_TOKENS = 1000                  # a sub-agent row is updated when its size moved by more
+_LEDGER_MAX_LINE = 64 * 1024               # one turn's row, its compactions included
 
 
 def _configured_extra_models() -> list[str]:
@@ -257,6 +263,8 @@ def _capabilities() -> dict:
         "skills": True,
         "plugins": True,
         "interrupt": True,
+        "compact": True,
+        "early_compact": True,
     }
 
 
@@ -346,14 +354,12 @@ def _subagent_event(item, *, completed: bool) -> dict | None:
 
 
 def normalize_notification(notification) -> Iterable[dict]:
-    """Translate one SDK notification into Cardloop's provider-neutral events."""
+    """Translate one SDK notification into Cardloop's provider-neutral events. Token usage and
+    compaction need the turn's history, so `_ContextTracker` handles those."""
     payload = notification.payload
     kind = type(payload).__name__
     if kind == "AgentMessageDeltaNotification":
         yield {"type": "text_delta", "text": payload.delta}
-    elif kind == "ThreadTokenUsageUpdatedNotification":
-        usage = payload.token_usage
-        yield {"type": "context", **context_fields(usage.last.total_tokens, usage.model_context_window)}
     elif kind in {"ItemStartedNotification", "ItemCompletedNotification"}:
         completed = kind == "ItemCompletedNotification"
         item = _item_root(payload.item)
@@ -366,9 +372,6 @@ def normalize_notification(notification) -> Iterable[dict]:
                 yield tool
         elif type(item).__name__ == "AgentMessageThreadItem" and getattr(item, "text", ""):
             yield {"type": "text", "text": item.text}
-        elif type(item).__name__ == "ContextCompactionThreadItem":
-            # The size comes in its own tokenUsage update, sometimes before item/completed.
-            yield {"type": "compact", "trigger": "auto", "pre_tokens": None, "post_tokens": None}
     elif kind == "ErrorNotification" and not payload.will_retry:
         message = getattr(payload.error, "message", None) or str(payload.error)
         yield {"type": "error", "exc": RuntimeError(message)}
@@ -377,32 +380,35 @@ def normalize_notification(notification) -> Iterable[dict]:
 
 
 def context_fields(tokens, window) -> dict:
-    """One scale for live updates, the final frame and a reopened thread."""
-    window = window if type(window) is int and window > 0 else None
-    return {
-        "context_tokens": tokens if type(tokens) is int and tokens >= 0 else None,
-        "context_window": window,
-        "context_warn_at": math.ceil(window * 0.75) if window else None,
-        "context_warn_red": math.ceil(window * 0.90) if window else None,
-    }
+    """The meter's reading of a Codex thread: one policy for live updates, the final frame and a
+    reopened thread (context_meter)."""
+    return context_meter.reading(PROVIDER, tokens, window)
 
 
-def _usage_dict(usage) -> dict:
-    if usage is None:
-        return {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "reasoning_output_tokens": 0, "total_tokens": 0}
-    last = usage.last
-    return {
-        "input_tokens": last.input_tokens,
-        "output_tokens": last.output_tokens,
-        "cached_input_tokens": last.cached_input_tokens,
-        "reasoning_output_tokens": last.reasoning_output_tokens,
-        "total_tokens": last.total_tokens,
-        "context_window": usage.model_context_window,
-    }
+def _usage_dict(request, total: "int | None", window: "int | None") -> dict:
+    """The counters of the last model request, plus the conversation's size as `total_tokens` (the two
+    differ after a compaction)."""
+    out = {name: getattr(request, name, 0) if request is not None else 0
+           for name in ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")}
+    out["total_tokens"] = total or 0
+    if window:
+        out["context_window"] = window
+    return out
+
+
+def _cache_fields(request) -> dict:
+    """The line under an answer, in Claude's terms. Codex counts cached tokens inside input tokens."""
+    prompt = getattr(request, "input_tokens", 0) if request is not None else 0
+    if not prompt:
+        return dict.fromkeys(("prompt_tokens", "cache_read_tokens", "fresh_tokens", "cache_hit_pct"))
+    read = request.cached_input_tokens
+    return {"prompt_tokens": prompt, "cache_read_tokens": read, "fresh_tokens": max(prompt - read, 0),
+            "cache_hit_pct": round(read / prompt * 100)}
 
 
 def _append_usage(data_dir: Path | None, *, thread_id: str, model: str, project_name: str,
-                  session_key: str, entrypoint: str, usage: dict, duration_ms: int | None) -> None:
+                  session_key: str, entrypoint: str, usage: dict, duration_ms: int | None,
+                  compactions: "list[dict] | None" = None) -> None:
     if data_dir is None:
         return
     try:
@@ -412,6 +418,8 @@ def _append_usage(data_dir: Path | None, *, thread_id: str, model: str, project_
             "project": project_name, "session_key": session_key, "entrypoint": entrypoint,
             "model": model, "duration_ms": duration_ms, **usage,
         }
+        if compactions:
+            row["compactions"] = compactions
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     except Exception as exc:
@@ -580,15 +588,268 @@ def rate_limits_for_ui(data_dir: Path | None, account: "str | None" = None) -> d
     }
 
 
+async def _start_compaction(codex, thread_id: str):
+    """Ask for `thread/compact/start` and return the handle of the turn it opens. The ACK names no turn
+    and the router drops the events of a turn nobody subscribed to, so this subscribes the way the SDK's
+    own turn start does, through its private pieces (the SDK version is pinned)."""
+    unsupported = ("This version of the Codex SDK cannot compact a thread in place (its turn router changed). "
+                   "Start a new session, or go back to the SDK version Cardloop pins.")
+    try:
+        from openai_codex.api import AsyncTurnHandle
+        sync = codex._client._sync
+        router = sync._router
+        thread_lock, send = sync._thread_start_lock, sync.thread_compact
+        pending_turn, prepare_turn = router.pending_turn, router.prepare_turn
+        condition, states = router._turn_condition, router._turn_states
+        failures = router._pending_turn_requests
+    except (ImportError, AttributeError) as exc:
+        raise CodexUnavailableError(unsupported) from exc
+
+    def opened():
+        with thread_lock(thread_id), pending_turn(thread_id) as cursors:
+            send(thread_id)
+            deadline = time.monotonic() + _COMPACT_START_TIMEOUT_SEC
+            with condition:
+                while True:
+                    # By `turn/started`, not by any event: a usage reading the server re-sends for an
+                    # older turn opens a state of this thread too, and that turn never completes again.
+                    turn_id = next((
+                        tid for tid, state in states.items()
+                        if state.thread_id == thread_id and tid not in cursors
+                        and any(getattr(event, "method", None) == "turn/started" for event in state.events.values())
+                    ), None)
+                    if turn_id is not None:
+                        return turn_id, prepare_turn(turn_id, thread_id, cursors, for_handle=True)
+                    # A process that died leaves its error here.
+                    if failures.get(thread_id) is not None:
+                        raise failures[thread_id]
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise CodexUnavailableError("Codex did not start the compaction in time")
+                    condition.wait(left)
+
+    try:
+        turn_id, subscription = await asyncio.to_thread(opened)
+        return AsyncTurnHandle(codex, thread_id, turn_id, _subscription=subscription)
+    except (AttributeError, TypeError) as exc:
+        raise CodexUnavailableError(unsupported) from exc
+
+
+class _RouterTee:
+    """The token readings of turns nobody subscribes to: the size the server re-sends on resume, and a
+    sub-agent's (a child thread). Written by the SDK's reader thread, read by the event loop."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._readings: "dict[tuple[str, str], tuple[int, int | None]]" = {}      # newest last
+
+    def install(self, codex) -> None:
+        router = getattr(getattr(getattr(codex, "_client", None), "_sync", None), "_router", None)
+        route = getattr(router, "route_notification", None)
+        if route is None:
+            return
+
+        def tee(notification):
+            try:
+                self.note(notification.payload)
+            except Exception:      # an exception here would kill the reader thread and the turn with it
+                pass
+            return route(notification)
+
+        router.route_notification = tee
+
+    def note(self, payload) -> None:
+        if type(payload).__name__ != "ThreadTokenUsageUpdatedNotification":
+            return
+        usage = payload.token_usage
+        key = (payload.thread_id, payload.turn_id)
+        with self._lock:
+            self._readings.pop(key, None)
+            self._readings[key] = (usage.last.total_tokens, usage.model_context_window)
+
+    def before(self, thread_id: str, turn_id: "str | None" = None) -> "tuple[int, int | None] | None":
+        """The newest reading of this thread that does not belong to `turn_id`."""
+        with self._lock:
+            return next((reading for (thread, turn), reading in reversed(self._readings.items())
+                         if thread == thread_id and turn != turn_id), None)
+
+    def others(self, thread_id: str) -> "dict[str, tuple[int, int | None]]":
+        """The newest reading of every other thread."""
+        with self._lock:
+            return {thread: reading for (thread, _), reading in self._readings.items() if thread != thread_id}
+
+
+def _ms_between(start, end) -> "int | None":
+    return end - start if type(start) is int and type(end) is int and end >= start else None
+
+
+class _ContextTracker:
+    """One turn's token readings and compaction items, turned into `context` / `compact*` events.
+    While a compaction runs the readings are held back: they include the summarizer's own request, and
+    only the last one before the item completes is the new size."""
+
+    def __init__(self, before, *, manual: bool):
+        self._before = before                  # () -> (tokens, window) as measured before this turn
+        self.manual = manual
+        self.request = None                    # token breakdown of the last request of the conversation
+        self.reading = None                    # (tokens, window), once this turn measured or outdated it
+        self.compactions: "list[dict]" = []
+        self._emitted = None
+        self._answered = False                 # the final answer is out: a compaction now is an early one
+        self._running: "dict | None" = None
+        self._held = None
+        self._ended = False                    # a compaction of this turn finished or failed
+
+    def size(self) -> tuple:
+        return self.reading if self.reading is not None else self._before()
+
+    def context_event(self) -> dict:
+        return {"type": "context", **context_fields(*self.size())}
+
+    def feed(self, payload) -> "list[dict]":
+        kind = type(payload).__name__
+        if kind == "ThreadTokenUsageUpdatedNotification":
+            usage = payload.token_usage
+            if self._running is not None:
+                self._held = usage
+                return []
+            self.request = usage.last
+            self.reading = (usage.last.total_tokens, usage.model_context_window)
+            if self.reading == self._emitted:
+                return []
+            self._emitted = self.reading
+            return [self.context_event()]
+        if kind in {"ItemStartedNotification", "ItemCompletedNotification"}:
+            completed = kind == "ItemCompletedNotification"
+            item = _item_root(payload.item)
+            item_kind = type(item).__name__
+            if item_kind == "ContextCompactionThreadItem":
+                if completed:
+                    return self._finish(item, getattr(payload, "completed_at_ms", None))
+                return [self._start(item.id, getattr(payload, "started_at_ms", None))]
+            if (completed and item_kind == "AgentMessageThreadItem"
+                    and _enum_value(getattr(item, "phase", None)) == "final_answer"):
+                self._answered = True
+        elif kind == "ErrorNotification" and not payload.will_retry:
+            return self.fail(getattr(payload.error, "message", None) or str(payload.error))
+        elif kind == "TurnCompletedNotification":
+            if _enum_value(getattr(payload.turn, "status", None)) == "interrupted":
+                return self.fail(None, cancelled=True)
+            message = getattr(getattr(payload.turn, "error", None), "message", None)
+            return self.fail(message or "Codex ended the turn before the compaction finished")
+        return []
+
+    def _start(self, item_id, started_ms) -> dict:
+        trigger = "manual" if self.manual else "early" if self._answered else "auto"
+        self._running = {"item": item_id, "trigger": trigger, "pre": self.size()[0], "started_ms": started_ms}
+        self._held = None
+        return {"type": "compact_start", "trigger": trigger, "pre_tokens": self._running["pre"],
+                "started_at": started_ms / 1000 if started_ms else time.time()}
+
+    def _finish(self, item, completed_ms) -> "list[dict]":
+        events = [] if self._running else [self._start(item.id, getattr(item, "started_at_ms", None))]
+        running, held = self._running, self._held
+        post = held.last.total_tokens if held is not None else None
+        # No reading of the new size: unknown. The old size is certainly wrong now.
+        self.reading = (post, (held.model_context_window if held is not None else None) or self.size()[1])
+        self._running = self._held = None
+        self._ended = True
+        ms = _ms_between(running["started_ms"], completed_ms)
+        self.compactions.append(
+            {"item": item.id, "trigger": running["trigger"], "pre": running["pre"], "post": post, "ms": ms})
+        events.append({"type": "compact", "trigger": running["trigger"], "pre_tokens": running["pre"],
+                       "post_tokens": post, "post_approx": False, "duration_ms": ms, "item_id": item.id})
+        self._emitted = self.reading
+        events.append(self.context_event())
+        return events
+
+    def fail(self, error: "str | None", *, cancelled: bool = False) -> "list[dict]":
+        """End a compaction that did not finish. A `/compact` turn that never got as far as its item
+        reports one too: the operator asked for it."""
+        events = []
+        if self._running is None:
+            if not self.manual or self._ended:
+                return events
+            events.append(self._start(None, None))
+        if error:
+            error = str(_explain(RuntimeError(error)))
+        events.append({"type": "compact_failed", "trigger": self._running["trigger"], "error": error,
+                       "cancelled": cancelled})
+        self._running = self._held = None
+        self._ended = True
+        return events
+
+
+async def _stored_reading(codex, thread_id: str, data_dir: Path | None) -> tuple:
+    """(tokens, window) of a resumed thread from its rollout, then our ledger."""
+    try:
+        response = await codex._client.thread_read(thread_id, include_turns=False)
+        thread = response.model_dump(mode="json", by_alias=True).get("thread") or {}
+    except Exception:
+        thread = {}
+    reading = (await asyncio.to_thread(thread_contexts, {thread_id: thread}, data_dir))[thread_id]
+    return reading["context_tokens"], reading["context_window"]
+
+
+async def _with_ticks(stream, every: float):
+    """`stream`, plus a None whenever it stayed silent for `every` seconds. A tick never cancels the
+    pending read."""
+    iterator = stream.__aiter__()
+    pending = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(iterator.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=every)
+            if not done:
+                yield None
+                continue
+            read, pending = pending, None
+            try:
+                item = read.result()
+            except StopAsyncIteration:
+                return
+            yield item
+    finally:
+        if pending is not None:            # torn down mid-read: the stream closes its own subscription
+            pending.cancel()
+            await asyncio.wait({pending})
+        await iterator.aclose()
+
+
+def _child_progress(tee: _RouterTee, parent: str, children: dict, sent: dict) -> "Iterable[dict]":
+    """A `subagent` progress event for every sub-agent of this turn whose context moved."""
+    for thread_id, (tokens, window) in tee.others(parent).items():
+        if thread_id not in children or abs(tokens - sent.get(thread_id, 0)) <= _CHILD_STEP_TOKENS:
+            continue
+        sent[thread_id] = tokens
+        description, status = children[thread_id]
+        yield {"type": "subagent", "subtype": "progress", "task_id": thread_id, "task_type": "local_agent",
+               "description": description, "status": status, "summary": None, "last_tool_name": None,
+               "context_tokens": tokens, "context_window": window}
+
+
+def _note_compaction(ctx: "dict | None", session_key: str, event: dict) -> None:
+    note = (ctx or {}).get("note_compaction")
+    if note is None:
+        return
+    try:
+        note(session_key, PROVIDER, dict(event))
+    except Exception as exc:
+        print(f"[codex] compaction note failed: {exc}")
+
+
 async def run_codex_engine(
     *, project_name: str, cwd: str, prompt: str, session_key: str, model: str | None = None,
     resume_thread_id: str | None = None, ctx: dict | None = None, ephemeral: bool = False,
     effort: str | None = None, plan_mode: bool = False, multi_agent: bool = False,
     chat_id: str | None = None, entrypoint: str = "chat", env: dict | None = None,
-    codex_account: str | None = None, **_ignored,
+    codex_account: str | None = None, early_compact: bool = False, **_ignored,
 ) -> AsyncGenerator[dict, None]:
     """Run one Codex turn and yield Cardloop-normalized events. `env` is the project's environment
-    (secrets.env + the cockpit media vars), handed to the Codex process as a Claude turn gets it."""
+    (secrets.env + the cockpit media vars), handed to the Codex process as a Claude turn gets it.
+    A `/compact` prompt compacts the resumed thread instead of being sent to the model;
+    `early_compact` has Codex compact by itself right after an answer past the early point."""
     if not codex_enabled():
         yield {"type": "error", "exc": CodexUnavailableError("Codex is disabled by CODEX_ENABLED=false")}
         return
@@ -598,6 +859,11 @@ async def run_codex_engine(
         yield {"type": "error", "exc": CodexUnavailableError(
             "The selected Codex subscription is signed out or removed. Choose another in the limits menu.")}
         return
+    manual = context_meter.is_compact_command(prompt)
+    if manual and not resume_thread_id:
+        yield {"type": "error", "exc": CodexUnavailableError("Nothing to compact: this chat has no Codex thread yet.")}
+        return
+    data_dir = (ctx or {}).get("DATA")
     login = codex_accounts.login_key(account_id)
     selected_model = model or default_model()
     selected_effort = effort if effort in CODEX_REASONING_LEVELS else None
@@ -606,9 +872,38 @@ async def run_codex_engine(
         project_name, cwd, plan_mode=plan_mode, multi_agent=multi_agent, media=adapter_env.media_hint(env),
     )
     codex = client(env, account_id)
-    turn = None
+    tee = _RouterTee()
+    thread = turn = tracker = final_turn = None
+    finished = recorded = False
+
+    def record() -> None:
+        """The ledger row of this turn, written once: before `result`, or on the way out of a turn that
+        failed or was stopped."""
+        nonlocal recorded
+        if recorded or tracker is None or not (finished or tracker.request or tracker.compactions):
+            return
+        recorded = True
+        total = tracker.reading[0] if tracker.reading else 0
+        _append_usage(
+            data_dir, thread_id=thread.id, model=selected_model, project_name=project_name,
+            session_key=session_key, entrypoint=entrypoint,
+            usage=_usage_dict(tracker.request, total, tracker.size()[1]),
+            duration_ms=getattr(final_turn, "duration_ms", None), compactions=tracker.compactions,
+        )
+
+    def result() -> dict:
+        tokens, window = tracker.size()
+        total = tracker.reading[0] if tracker.reading else 0
+        return {
+            "type": "result", "thread_id": thread.id, "session_id": None,
+            "model": selected_model, "duration_ms": getattr(final_turn, "duration_ms", None),
+            **context_fields(tokens, window), **_cache_fields(tracker.request),
+            "usage": _usage_dict(tracker.request, total, window),
+        }
+
     try:
         await codex.__aenter__()
+        tee.install(codex)                      # before the resume, which re-sends the old size
         authenticated, auth_type, _ = _account_auth(await codex.account())
         if not authenticated:
             raise CodexUnavailableError(
@@ -627,63 +922,95 @@ async def run_codex_engine(
             "model": selected_model,
             "sandbox": sandbox,
         }
+        if early_compact:
+            # Per thread and per process: the operator's config.toml is never written.
+            thread_kwargs["config"] = {
+                "model_post_turn_compact_threshold_percent": context_meter.CODEX_EARLY_PERCENT}
         if resume_thread_id:
             thread = await codex.thread_resume(resume_thread_id, **thread_kwargs)
         else:
             thread = await codex.thread_start(ephemeral=ephemeral, **thread_kwargs)
-        turn = await thread.turn(
-            prompt,
-            approval_mode=ApprovalMode.deny_all,
-            cwd=cwd,
-            effort=selected_effort,
-            model=selected_model,
-            sandbox=sandbox,
-        )
+        # The old size is loaded before the turn: a compaction needs it, and so does a turn that
+        # measures nothing. Read now, the rollout cannot yet hold the summarizer's request.
+        stored = (None, None)
+        if resume_thread_id and tee.before(thread.id) is None:
+            stored = await _stored_reading(codex, thread.id, data_dir)
+        # Made before the turn starts: a `/compact` that cannot even open its turn is a failed compaction
+        # (`compact_failed` and a normal result), not an error.
+        tracker = _ContextTracker(
+            lambda: tee.before(thread.id, getattr(turn, "id", None)) or stored, manual=manual)
+        if manual:
+            if context_meter.compact_focus(prompt):
+                yield {"type": "text", "note": True, "text":
+                       "Codex takes no instructions for compaction: the text after /compact was ignored."}
+            turn = await _start_compaction(codex, thread.id)
+        else:
+            turn = await thread.turn(
+                prompt,
+                approval_mode=ApprovalMode.deny_all,
+                cwd=cwd,
+                effort=selected_effort,
+                model=selected_model,
+                sandbox=sandbox,
+            )
         if ctx is not None:
             ctx["running"][session_key] = turn
         final_text = ""
-        final_turn = None
-        usage = None
-        async for notification in turn.stream():
-            for event in normalize_notification(notification):
-                if event["type"] == "text":
-                    final_text = event.get("text", "")
-                elif event["type"] == "rate_limit" and event.get("snapshot"):
-                    _save_rate_limits((ctx or {}).get("DATA"), event["snapshot"], account_id, login)
-                elif event["type"] == "error" and event.get("exc") is not None:
-                    event = {**event, "exc": _explain(event["exc"])}
-                yield event
-            payload = notification.payload
-            payload_kind = type(payload).__name__
-            if payload_kind == "ThreadTokenUsageUpdatedNotification":
-                usage = payload.token_usage
-            elif payload_kind == "TurnCompletedNotification":
-                final_turn = payload.turn
+        children: "dict[str, tuple]" = {}      # child thread id -> (description, status)
+        child_sizes: "dict[str, int]" = {}
+        async with contextlib.aclosing(_with_ticks(turn.stream(), _CHILD_FLUSH_SEC)) as ticks:
+            async for notification in ticks:
+                if notification is not None:
+                    payload = notification.payload
+                    events = tracker.feed(payload)
+                    # A failed `/compact` lost nothing: it ends in `compact_failed` and a normal result.
+                    swallow = manual and any(event["type"] == "compact_failed" for event in events)
+                    for event in events:
+                        if event["type"] == "compact":
+                            _note_compaction(ctx, session_key, event)
+                        yield event
+                    if type(payload).__name__ == "TurnCompletedNotification":
+                        final_turn = payload.turn
+                    for event in normalize_notification(notification):
+                        if event["type"] == "text":
+                            final_text = event.get("text", "")
+                        elif event["type"] == "rate_limit" and event.get("snapshot"):
+                            _save_rate_limits(data_dir, event["snapshot"], account_id, login)
+                        elif event["type"] == "error" and event.get("exc") is not None:
+                            if swallow:
+                                continue
+                            event = {**event, "exc": _explain(event["exc"])}
+                        elif event["type"] == "subagent" and event.get("task_id"):
+                            children[event["task_id"]] = (event.get("description"), event.get("status"))
+                        yield event
+                for event in _child_progress(tee, thread.id, children, child_sizes):
+                    yield event
+        finished = True
         # A chat can spend a different subscription from the global default.
         state = _limits_state if account_id == codex_accounts.active_id() else _extra_limits.get(account_id)
         if state is not None:
             state["checked"] = 0.0
-        usage_data = _usage_dict(usage)
-        duration_ms = getattr(final_turn, "duration_ms", None)
-        _append_usage(
-            (ctx or {}).get("DATA"), thread_id=thread.id, model=selected_model,
-            project_name=project_name, session_key=session_key, entrypoint=entrypoint,
-            usage=usage_data, duration_ms=duration_ms,
-        )
+        record()
         if plan_mode and ctx is not None and final_text:
             create_plan = ctx.get("create_pending_plan")
             if callable(create_plan):
                 create_plan(ctx, session_key, chat_id, final_text, provider=PROVIDER,
                             codex_thread_id=thread.id, model=selected_model)
-        yield {
-            "type": "result", "thread_id": thread.id, "session_id": None,
-            "model": selected_model, "duration_ms": duration_ms,
-            **context_fields(usage_data["total_tokens"] if usage else None, usage_data.get("context_window")),
-            "usage": usage_data,
-        }
+        yield tracker.context_event()
+        yield result()
     except Exception as exc:
-        yield {"type": "error", "exc": _explain(exc)}
+        exc = _explain(exc)
+        events = tracker.fail(str(exc) or type(exc).__name__) if tracker is not None else []
+        for event in events:
+            yield event
+        if manual and events:
+            record()
+            yield tracker.context_event()
+            yield result()
+        else:
+            yield {"type": "error", "exc": exc}
     finally:
+        record()
         if ctx is not None and turn is not None and ctx.get("running", {}).get(session_key) is turn:
             # The web handler owns final lock removal. Restore its sentinel so a
             # concurrently arriving request still observes the slot as occupied.
@@ -745,7 +1072,8 @@ def thread_contexts(threads: dict[str, dict], data_dir: Path | None) -> dict[str
     readings = {tid: _thread_context(tid, thread) for tid, thread in threads.items()}
     missing = {tid for tid, reading in readings.items() if reading["context_tokens"] is None}
     if missing and data_dir:
-        for _, row in iter_jsonl(data_dir / "codex_usage.jsonl", max_bytes=4 * 1024 * 1024, max_line=8192):
+        for _, row in iter_jsonl(data_dir / "codex_usage.jsonl", max_bytes=4 * 1024 * 1024,
+                                 max_line=_LEDGER_MAX_LINE):
             tid = row.get("thread_id")
             if isinstance(tid, str) and tid in missing:
                 reading = context_fields(row.get("total_tokens"), row.get("context_window"))
@@ -754,7 +1082,22 @@ def thread_contexts(threads: dict[str, dict], data_dir: Path | None) -> dict[str
     return readings
 
 
-def history_messages(thread_payload: dict) -> list[dict]:
+def compaction_ledger(data_dir: Path | None, thread_id: str) -> dict[str, dict]:
+    """item id -> {trigger, pre, post, ms} of one thread's compactions, for `history_messages`.
+    Blocking IO: call it off the event loop."""
+    out: dict[str, dict] = {}
+    if data_dir:
+        for _, row in iter_jsonl(data_dir / "codex_usage.jsonl", max_bytes=16 * 1024 * 1024,
+                                 max_line=_LEDGER_MAX_LINE):
+            if row.get("thread_id") != thread_id or not isinstance(row.get("compactions"), list):
+                continue
+            for entry in row["compactions"]:
+                if isinstance(entry, dict) and isinstance(entry.get("item"), str):
+                    out[entry["item"]] = entry
+    return out
+
+
+def history_messages(thread_payload: dict, compactions: "dict[str, dict] | None" = None) -> list[dict]:
     thread = thread_payload.get("thread") or {}
     out: list[dict] = []
     for turn in thread.get("turns") or []:
@@ -771,8 +1114,15 @@ def history_messages(thread_payload: dict) -> list[dict]:
             elif kind == "agentMessage" and item.get("text"):
                 out.append({"role": "assistant", "text": item["text"], "tools": [], "uuid": item.get("id")})
             elif kind == "contextCompaction":
-                out.append({"role": "compact", "text": "", "tools": [], "uuid": item.get("id"),
-                            "ts": item.get("completedAtMs")})
+                started, completed = item.get("startedAtMs"), item.get("completedAtMs")
+                if completed is None and started is not None:
+                    continue                    # still running, or it never finished
+                known = (compactions or {}).get(item.get("id")) or {}
+                ms = _ms_between(started, completed)
+                out.append({"role": "compact", "text": "", "tools": [], "uuid": item.get("id"), "ts": completed,
+                            "trigger": known.get("trigger"), "pre_tokens": known.get("pre"),
+                            "post_tokens": known.get("post"), "post_approx": False,
+                            "duration_ms": ms if ms is not None else known.get("ms")})
     return out  # session-history pages these after filtering service messages
 
 
