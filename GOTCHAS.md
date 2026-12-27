@@ -103,6 +103,15 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
   repeated input. Counting visible characters misses tool results and includes compacted text.
   A post-compaction reading can have zero input and output but a positive total. Keep the most
   recent reading even when it shrinks. See `codex_engine.thread_contexts` and `tests/e2e/test_codex_context.py`.
+- **Codex CLI commands and app-server requests take different paths.** On 0.180, sending
+  `/compact` as `turn/start` text creates an ordinary user message. For in-place compaction
+  the SDK has `await thread.compact()` (`thread/compact/start`). Its empty reply only acknowledges
+  the request. Keep the client open for the matching thread's `contextCompaction` and terminal
+  turn status. The last usage update can precede the completed item. In a local replay,
+  `model_post_turn_compact_threshold_percent` in `thread/resume` config ran compaction after the
+  assistant message but **before** `turn/completed`. A second compact queued at that point
+  would summarize the result again. See the [app-server protocol](https://developers.openai.com/codex/app-server/)
+  and [configuration reference](https://developers.openai.com/codex/config-reference/).
 - **A Claude chat compacts in place; our handoff digest is for engine switches (2026-12-19).** The ↺
   button of a Claude chat runs `/compact` and the opt-in auto-rotate toggle queues one
   (`_maybe_auto_rotate`, three guards against compacting twice), instead of a new session seeded
