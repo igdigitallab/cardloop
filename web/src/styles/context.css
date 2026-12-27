@@ -1,0 +1,165 @@
+/* spec-102: the context meter, its panel, the session dialog and the compaction rows.
+   Status colours are a signal only: --ctx-level is neutral until the reading says otherwise. */
+.ctx-ok   { --ctx-level: var(--text2); }
+.ctx-warn { --ctx-level: var(--yellow); }
+.ctx-red  { --ctx-level: var(--red); }
+
+/* ── The chip ── */
+.ctx-wrap { display: inline-flex; flex-shrink: 0; }
+.ctx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 2px 6px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--ctx-level) 85%, var(--text));
+  cursor: pointer;
+}
+.ctx-chip:hover, .ctx-chip[aria-expanded='true'] { background: var(--bg3); border-color: var(--border); }
+.ctx-chip:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+.ctx-bar {
+  position: relative;
+  display: block;
+  flex-shrink: 0;
+  width: 40px;
+  height: 5px;
+  background: var(--border2);
+  border-radius: var(--radius-sm);
+}
+.ctx-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: var(--ctx-level);
+  border-radius: inherit;
+  transition: width var(--transition), background var(--transition);
+}
+/* Where the engine compacts by itself. Sticks out above and below so it reads over the fill. */
+.ctx-notch {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 1px;
+  margin-left: -1px;
+  background: var(--text);
+}
+.ctx-bar-wide { width: auto; height: 6px; }
+
+/* ── The panel ── fixed, because the session bar clips its children. */
+.ctx-pop {
+  position: fixed;
+  z-index: 10050;
+  width: 320px;
+  max-width: calc(100vw - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  background: var(--bg2);
+  border: 1px solid var(--border2);
+  border-radius: var(--radius);
+}
+.ctx-pop.ctx-sheet { width: auto; max-width: none; }
+/* The bar is its own stacking context (z-index 5): lift it while its panel is open. */
+.chat-session-bar:has(.ctx-pop) { z-index: 200; }
+
+/* The panel sits inside rows that set nowrap and small grey text: reset what it inherits. */
+.ctx-panel {
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  white-space: normal;
+  color: var(--text);
+  cursor: default;
+}
+.ctx-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 8px 10px 6px; }
+.ctx-title { font-weight: 600; }
+.ctx-head-value { white-space: nowrap; color: color-mix(in srgb, var(--ctx-level) 85%, var(--text)); }
+.ctx-panel > .ctx-bar { margin: 0 10px 8px; }
+.ctx-rows { padding: 0 10px 8px; }
+.ctx-row { display: grid; grid-template-columns: 116px minmax(0, 1fr); gap: 10px; padding: 1px 0; }
+.ctx-row dt { color: var(--text2); }
+.ctx-row dd { overflow-wrap: anywhere; }
+
+.ctx-actions { border-top: 1px solid var(--border); }
+.ctx-act {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  font: inherit;
+  text-align: left;
+  color: var(--text);
+  cursor: pointer;
+}
+.ctx-act:hover:not(:disabled) { background: var(--bg3); }
+.ctx-act:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
+.ctx-act:disabled { cursor: not-allowed; }
+.ctx-act:disabled .ctx-act-name { color: var(--text3); }
+.ctx-act-name { font-weight: 500; }
+.ctx-act-hint { grid-column: 1 / -1; font-size: 11px; color: var(--text2); }
+.ctx-switch {
+  position: relative;
+  width: 26px;
+  height: 14px;
+  background: var(--bg4);
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-pill);
+}
+.ctx-switch::after {
+  content: '';
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text2);
+  transition: transform var(--transition);
+}
+.ctx-act[aria-checked='true'] .ctx-switch { background: var(--accent); border-color: var(--accent); }
+.ctx-act[aria-checked='true'] .ctx-switch::after { background: var(--accent-fg); transform: translateX(12px); }
+.ctx-foot { padding: 6px 10px 8px; font-size: 11px; color: var(--text2); }
+.ctx-sheet .ctx-act { padding-top: 10px; padding-bottom: 10px; }
+
+/* ── The session dialog ── (below 641px modal.css makes every modal a bottom sheet) */
+@media (min-width: 641px) {
+  .run-modal.ctx-dialog { width: min(460px, 94vw); }
+}
+.ctx-dialog-wrap { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.ctx-choices { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+.btn.ctx-choice {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 10px 12px;
+  text-align: left;
+}
+.ctx-choice-hint { font-size: 11px; font-weight: 400; line-height: 1.45; opacity: 0.8; }
+/* A disabled choice still has to be read: it says why. */
+.btn.ctx-choice:disabled { opacity: 1; background: transparent; border-color: var(--border); color: var(--text3); }
+.btn.ctx-choice:disabled .ctx-choice-hint { opacity: 1; color: var(--text2); }
+.ctx-dialog-foot { display: flex; justify-content: flex-end; }
+
+/* ── The compaction row ── on top of .chat-session-break (chat.css). */
+.chat-compact-row { font-variant-numeric: tabular-nums; }
+.chat-compact-row .chat-session-break-body > span { min-width: 0; overflow-wrap: anywhere; }
+.ctx-row-failed .chat-session-break-body > span:first-child { color: color-mix(in srgb, var(--red) 75%, var(--text)); }
+.ctx-summary-text { white-space: pre-wrap; overflow-wrap: anywhere; }
