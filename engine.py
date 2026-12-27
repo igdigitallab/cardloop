@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import dataclasses
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -49,6 +50,8 @@ from claude_agent_sdk.types import HookContext, PostToolUseHookInput, PreCompact
 from second_opinion import build_antigravity_server
 import modules as _modules                # spec-065: module enable/disable registry
 import accounts as _accounts              # multi-subscription switch (CLAUDE_CONFIG_DIR per run)
+import context_meter as _context_meter      # spec-102: the context reading every engine reports
+import transcript_stats as _transcript_stats  # size of a resumed session, cache TTL of a usage
 import browser_tools as _browser_tools    # spec-065: agent browser tools (built per-run)
 import roles                              # spec-091: declarative sub-agent role registry
 import command_guard as _command_guard   # tokenizer-based classifier behind the Bash deny hook
@@ -1206,28 +1209,269 @@ def _model_fallback_event(msg, requested: "str | None") -> "dict | None":
     }
 
 
+def _count(value) -> "int | None":
+    """A token count or a duration off the wire: a non-negative int (bool is not one), else None."""
+    return value if type(value) is int and value >= 0 else None
+
+
 def _compact_event(msg) -> "dict | None":
     """A `compact` engine event for the CLI's `compact_boundary` system message, or None.
 
     The CLI sends it when it has replaced the conversation with a summary in the SAME session:
     its own auto-compaction (trigger `auto`, at the CLAUDE_CODE_AUTO_COMPACT_WINDOW threshold,
     possibly in the middle of a turn) or a `/compact` (trigger `manual`). Field names are the
-    CLI's wire names (`compact_metadata.pre_tokens` / `post_tokens`)."""
+    CLI's wire names (`compact_metadata.pre_tokens` / `post_tokens`).
+
+    ⚠️ `post_tokens` here is the CLI's number: the summary without instructions, tools and memory.
+    `_ContextState.compaction_done` replaces it with the real size (spec-102 M2)."""
     if getattr(msg, "subtype", None) != "compact_boundary":
         return None
     data = msg.data if isinstance(getattr(msg, "data", None), dict) else {}
     meta = data.get("compact_metadata") if isinstance(data.get("compact_metadata"), dict) else {}
-
-    def _tokens(key: str) -> "int | None":
-        v = meta.get(key)
-        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
-
+    segment = meta.get("preserved_segment")
+    anchor = segment.get("anchor_uuid") if isinstance(segment, dict) else None
     return {
         "type": "compact",
         "trigger": str(meta.get("trigger") or "auto"),
-        "pre_tokens": _tokens("pre_tokens"),
-        "post_tokens": _tokens("post_tokens"),
+        "pre_tokens": _count(meta.get("pre_tokens")),
+        "post_tokens": _count(meta.get("post_tokens")),
+        "post_approx": True,
+        "duration_ms": _count(meta.get("duration_ms")),
+        "item_id": anchor if isinstance(anchor, str) and anchor else None,
     }
+
+
+# ─────────────────────── spec-102: context size and compaction state ───────────────────────────
+
+# `get_context_usage()` costs no model call and answers in under half a second (measured). The
+# message loop waits for it, so it is always bounded and a failure only costs precision.
+CONTEXT_USAGE_BOUNDARY_TIMEOUT_SEC: float = 3.0   # right after a compaction
+CONTEXT_USAGE_LIMITS_TIMEOUT_SEC: float = 1.5     # once per live client, at its first result
+SUBAGENT_CONTEXT_STEP: int = 1000                 # a sub-agent's size is re-sent past this change
+
+_SUBAGENT_DATA_KEYS = ("parent_tool_use_id", "agent_id", "agentId", "subagent_type", "isSidechain")
+
+
+def _prompt_size(usage: dict) -> int:
+    """Size of the request one usage object describes (verified == get_context_usage total)."""
+    return ((usage.get("input_tokens") or 0)
+            + (usage.get("cache_read_input_tokens") or 0)
+            + (usage.get("cache_creation_input_tokens") or 0))
+
+
+def _of_subagent(msg) -> bool:
+    """True for a system message about a sub-agent's own context, not this conversation's."""
+    data = getattr(msg, "data", None)
+    return isinstance(data, dict) and any(data.get(k) for k in _SUBAGENT_DATA_KEYS)
+
+
+def _compaction_status(msg) -> "tuple[str | None, str | None]":
+    """("compacting", None), ("failed", error) or (None, None) for a `status` system message.
+    A successful compaction reports nothing here: its boundary message follows."""
+    data = msg.data if isinstance(getattr(msg, "data", None), dict) else {}
+    if data.get("status") == "compacting":
+        return "compacting", None
+    if data.get("compact_result") == "failed":
+        return "failed", str(data.get("compact_error") or "") or None
+    return None, None
+
+
+def _env_context_window(env: dict) -> "int | None":
+    """The window the service env configures, for a meter the CLI has not answered yet; None when
+    nothing says (never a guess). CONTEXT_WINDOW wins; CLAUDE_CODE_AUTO_COMPACT_WINDOW is read the
+    way the CLI reads it (k = 1,000, M = 1,000,000, raised to 100K, never past the model's 1M)."""
+    def _value(name: str) -> str:
+        return env.get(name) or os.environ.get(name) or ""
+
+    explicit = _value("CONTEXT_WINDOW").strip()
+    if explicit.isdigit() and int(explicit) > 0:
+        return int(explicit)
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", _value("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+    if not m:
+        return None
+    n = int(float(m.group(1)) * {"": 1, "k": 1_000, "m": 1_000_000}[m.group(2).lower()])
+    return min(max(n, 100_000), 1_000_000) if n > 0 else None
+
+
+async def _context_usage(client, timeout: float) -> "dict | None":
+    """{tokens, window, compact, fixed} from the CLI's own account of the context, or None when
+    the client cannot say, raises, or takes longer than `timeout`."""
+    ask = getattr(client, "get_context_usage", None)
+    if ask is None:
+        return None
+    try:
+        usage = await asyncio.wait_for(ask(), timeout)
+        total = _count(usage.get("totalTokens")) if isinstance(usage, dict) else None
+        if not total:
+            return None
+        messages = next((_count(c.get("tokens")) for c in usage.get("categories") or []
+                         if isinstance(c, dict) and c.get("name") == "Messages"), None)
+        return {
+            "tokens": total,
+            "window": _count(usage.get("maxTokens")) or None,
+            "compact": (_count(usage.get("autoCompactThreshold")) or None
+                        if usage.get("isAutoCompactEnabled", True) else None),
+            # what compaction cannot remove: instructions, tools, memory
+            "fixed": total - messages if messages is not None and total > messages else None,
+        }
+    except Exception as exc:
+        print(f"[context] get_context_usage gave nothing: {exc!r}")
+        return None
+
+
+class _ContextState:
+    """What is known about one Claude session's context. One per turn; it stays on the live client,
+    so the between-turns drain and the next turn go on from it."""
+
+    def __init__(self, *, model: "str | None" = None, local: bool = False,
+                 window: "int | None" = None):
+        self.model = model
+        self.local = local
+        self.tokens = 0                  # size of the last request; 0 = not measured
+        self.approx = False
+        # a local model's window is what its server runs it in, never what the CLI assumes
+        self.window = window
+        self.compact: "int | None" = None
+        self.fixed: "int | None" = None
+        self.limits_asked = False
+        self.session_id: "str | None" = None
+        self.compacting: "dict | None" = None   # the open compact_start, until its end is emitted
+        self.stop_flag: list = [False]          # see _watch_interrupt
+
+    def take_limits(self, facts: "dict | None") -> None:
+        """Adopt the window, compaction point and fixed part that `facts` knows."""
+        if not facts:
+            return
+        if not self.local:
+            if facts.get("window"):
+                self.window, self.compact = facts["window"], facts.get("compact")
+        elif self.window and facts.get("compact") and facts["compact"] <= self.window:
+            self.compact = facts["compact"]
+        if facts.get("fixed") is not None:
+            self.fixed = facts["fixed"]
+
+    def fields(self) -> dict:
+        """The ContextReading (spec-102 §4.1): 0 = no session yet, None = not measured."""
+        tokens = self.tokens or (None if self.session_id else 0)
+        return _context_meter.reading(
+            "claude", tokens, self.window, compact=self.compact, local=self.local,
+            fixed=self.fixed, approx=bool(self.approx and self.tokens))
+
+    def event(self) -> dict:
+        return {"type": "context", **self.fields()}
+
+    def measured(self, tokens: "int | None") -> bool:
+        """Take the size of a model request; True when the meter has to move."""
+        if not tokens or (tokens == self.tokens and not self.approx):
+            return False
+        self.tokens, self.approx = tokens, False
+        return True
+
+    def compaction_started(self, trigger: str) -> "dict | None":
+        if self.compacting is not None:
+            return None
+        self.stop_flag[0] = False
+        self.compacting = {"trigger": trigger, "pre_tokens": self.tokens or None,
+                           "started_at": time.time()}
+        return {"type": "compact_start", **self.compacting}
+
+    def compaction_failed(self, error: "str | None", cancelled: bool = False) -> "dict | None":
+        """The `compact_failed` that closes an open compaction, or None when none is open."""
+        if self.compacting is None:
+            return None
+        trigger, self.compacting = self.compacting["trigger"], None
+        low = (error or "").lower()
+        cancelled = bool(cancelled or self.stop_flag[0]
+                         or any(word in low for word in ("abort", "cancel", "interrupt")))
+        return {"type": "compact_failed", "trigger": trigger, "error": error,
+                "cancelled": cancelled}
+
+    def compaction_done(self, event: dict, usage: "dict | None") -> dict:
+        """Finish a `_compact_event` with the real size: the CLI's own context account, else its
+        `post_tokens` plus the fixed part last seen, marked as an estimate."""
+        self.compacting = None
+        self.take_limits(usage)
+        if usage:
+            self.tokens, self.approx = usage["tokens"], False
+        else:
+            post = event.get("post_tokens")
+            self.tokens = post + (self.fixed or 0) if post is not None else 0
+            self.approx = True
+        return {**event, "post_tokens": self.tokens or None, "post_approx": self.approx}
+
+
+def _load_context(data_dir, cwd: str, session_id: "str | None", model: "str | None",
+                  local: bool) -> "tuple[int, bool, dict | None]":
+    """(size, is an estimate, stored limits) known before a turn. Blocking IO.
+
+    The size is the one a compaction starts from and a turn that measures nothing reports: the
+    stored reading of the resumed session, else its transcript. A reading older than what the
+    transcript last recorded (the session went on somewhere that stored nothing) does not count."""
+    facts = _context_meter.limits_for(data_dir, "claude", session_id, model, local)
+    if not session_id:
+        return 0, False, facts
+    record = _context_meter.recall(data_dir, "claude", session_id)
+    stats = _transcript_stats.stats(_turn_marks.transcript_path(cwd, session_id))
+    tokens, approx = stats["context_tokens"], stats["compacted_since_reply"]
+    if record and record.get("tokens"):
+        last_ms = (_transcript_stats._ts_ms(stats["compactions"][-1]["ts"])
+                   if approx and stats["compactions"] else stats["last_turn_at_ms"])
+        if not tokens or record["ts"] * 1000 >= (last_ms or 0):
+            return record["tokens"], bool(record.get("approx")), facts
+    if tokens and approx:
+        tokens += (facts or {}).get("fixed") or 0
+    return tokens, approx, facts
+
+
+def _remember_compaction(data_dir, meter: "_ContextState", event: dict) -> None:
+    """Store the size right after a compaction: no file of the CLI holds it, and early compaction
+    counts the growth from it (`after_compact`). Only measured values are stored as limits; an
+    estimate keeps the ones already known. Blocking IO, never raises."""
+    measured = not event["post_approx"]
+    _context_meter.remember(
+        data_dir, "claude", meter.session_id, tokens=meter.tokens,
+        window=meter.window if measured else None,
+        compact=meter.compact if measured else None,
+        fixed=meter.fixed if measured else None,
+        approx=meter.approx, model=meter.model, local=meter.local,
+        after_compact=meter.tokens if measured else None)
+
+
+def _client_context(client) -> "_ContextState | None":
+    state = getattr(client, "_cardloop_context", None)
+    return state if isinstance(state, _ContextState) else None
+
+
+def _watch_interrupt(client) -> list:
+    """A one-item flag that turns True when somebody calls `client.interrupt()`: the Stop button
+    calls it on the client itself, past the engine."""
+    flag = getattr(client, "_cardloop_stop", None)
+    if isinstance(flag, list):
+        return flag
+    flag = [False]
+    original = getattr(client, "interrupt", None)
+    if not inspect.ismethod(original):   # only the client's own method: nothing else is replaced
+        return flag
+
+    async def _interrupt(*args, **kwargs):
+        flag[0] = True
+        return await original(*args, **kwargs)
+
+    with contextlib.suppress(AttributeError, TypeError):
+        client.interrupt = _interrupt
+        client._cardloop_stop = flag
+    return flag
+
+
+def _note_compaction(ctx: "dict | None", session_key: str, event: dict) -> None:
+    """Tell the server a compaction finished (timeline row, warning re-arm). Never raises."""
+    note = (ctx or {}).get("note_compaction")
+    if note is None:
+        return
+    try:
+        note(session_key, "claude", dict(event))
+    except Exception as exc:
+        print(f"[compact] {session_key}: note_compaction failed: {exc!r}")
 
 
 def _subagent_text_events(msg, tool_to_task: dict, counts: dict,
@@ -2193,8 +2437,9 @@ async def _dangerous_command_guard_hook(
 # ─────────────────────────── Spec-039: PreCompact observe hook ─────────────────────────────────
 
 def _make_pre_compact_hook(project_name: str, session_key: str):
-    """Return an async HookCallback that emits an audit line + bus/SSE event when native
-    auto-compact fires inside a long-lived ClaudeSDKClient (PERSISTENT_CLIENT=1).
+    """Return an async HookCallback that writes an audit line when the CLI compacts and re-arms
+    the per-turn context. The cockpit hears of a compaction from the engine events (spec-102),
+    not from here.
 
     Observe-only: the hook returns an empty dict, which is a valid SyncHookJSONOutput and
     does NOT block or alter the compaction.  A crash inside the hook is silenced so it
@@ -2205,27 +2450,16 @@ def _make_pre_compact_hook(project_name: str, session_key: str):
         tool_use_id: "str | None",
         context: "HookContext",
     ) -> dict:
-        """Record native auto-compact to audit log and cockpit activity bus. Never raises."""
+        """Record a compaction in the audit log. Never raises."""
         try:
             trigger = (
                 hook_input.get("trigger", "auto")
                 if isinstance(hook_input, dict)
                 else getattr(hook_input, "trigger", "auto")
             )
-            audit(project_name, "COMPACT", f"native auto-compact trigger={trigger}", session_key=session_key)
+            audit(project_name, "COMPACT", f"native compact trigger={trigger}", session_key=session_key)
             # The summary need not keep the card list or the ultracode complement.
             reset_turn_context(session_key)
-
-            # Publish to the cockpit activity bus / SSE so the UI can show a toast.
-            try:
-                if _bus_publish_cb:
-                    _bus_publish_cb(session_key, {
-                        "kind": "compact",
-                        "trigger": trigger,
-                        "project": project_name,
-                    })
-            except Exception:
-                pass  # webapp not initialised or publish error — never break a turn
         except Exception:
             pass  # entire hook body is guarded — never propagate to the SDK
 
@@ -2888,6 +3122,40 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
     session_key = entry.session_key
     client = entry.client
     bg_open = False  # an autonomous CLI turn is being surfaced as a background run
+    moved = False    # ... and it changed the context size
+    meter = _client_context(client)
+    if meter is None:
+        meter = _ContextState(local=bool(entry.backend))
+
+    def _open_run() -> None:
+        nonlocal bg_open
+        if not bg_open and _bg_run_cb:
+            _bg_run_cb(session_key, "start")
+            bg_open = True
+
+    def _emit(event: "dict | None") -> None:
+        """A context/compaction event into the background run. Sync: the drain can be cancelled
+        at any await, so nothing may be awaited between a boundary and its event."""
+        if event is None or not _bg_run_cb:
+            return
+        try:
+            _open_run()
+            _bg_run_cb(session_key, "event", event=event)
+        except Exception:
+            pass
+
+    def _close_run(error: "str | None" = None, cancelled: bool = False) -> None:
+        nonlocal bg_open, moved
+        _emit(meter.compaction_failed(error, cancelled))
+        if moved and bg_open:
+            _emit(meter.event())
+        if bg_open and _bg_run_cb:
+            try:
+                _bg_run_cb(session_key, "end")
+            except Exception:
+                pass
+        bg_open = moved = False
+
     try:
         async for msg in client.receive_messages():
             if isinstance(msg, (TaskNotificationMessage, TaskUpdatedMessage)):
@@ -2962,11 +3230,13 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                         texts.append((blk.text, False))
                     elif PROGRESS_NOTES and not entry.backend and _progress_note(blk):
                         texts.append((_progress_note(blk), True))
+                _usage = getattr(msg, "usage", None)
+                if isinstance(_usage, dict) and meter.measured(_prompt_size(_usage)):
+                    moved = True
+                    _emit(meter.event())
                 if _bg_run_cb:
                     try:
-                        if not bg_open:
-                            _bg_run_cb(session_key, "start")
-                            bg_open = True
+                        _open_run()
                         for _t, _is_note in texts:
                             if _is_note:
                                 _bg_run_cb(session_key, "text", _t, note=True)
@@ -2976,12 +3246,27 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                         pass
             elif isinstance(msg, ResultMessage):
                 print(f"[live-drain] {session_key}: autonomous turn finished")
-                if bg_open and _bg_run_cb:
-                    try:
-                        _bg_run_cb(session_key, "end")
-                    except Exception:
-                        pass
-                bg_open = False
+                _close_run()
+            elif (isinstance(msg, SystemMessage)
+                  and getattr(msg, "subtype", None) in ("status", "compact_boundary")
+                  and not _of_subagent(msg)):
+                # spec-102: a compaction the CLI runs between turns. It opens the background run
+                # itself, so the cockpit reads the CLI as busy and queues what is sent meanwhile.
+                if msg.subtype == "status":
+                    _kind, _err = _compaction_status(msg)
+                    if _kind == "compacting":
+                        _emit(meter.compaction_started("auto"))
+                    elif _kind == "failed":
+                        _emit(meter.compaction_failed(_err))
+                    continue
+                _cev = meter.compaction_done(_compact_event(msg), None)
+                print(f"[compact] {session_key}: {_cev['trigger']} between turns "
+                      f"{_cev['pre_tokens']} -> ~{_cev['post_tokens']} tokens")
+                _emit(_cev)
+                moved = True
+                _emit(meter.event())
+                _note_compaction(ctx, session_key, _cev)
+                _remember_compaction((ctx or {}).get("DATA", DATA), meter, _cev)
             elif isinstance(msg, SystemMessage):
                 # Task lifecycle (TaskStarted/TaskProgress) and newer subtypes
                 # (background_tasks_changed, status, …) reach the drain too. Until spec-088
@@ -2991,24 +3276,18 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                 if _st not in _UNKNOWN_SUBTYPES_SEEN:
                     _UNKNOWN_SUBTYPES_SEEN.add(_st)
                     print(f"[live-drain] {session_key}: unhandled {_st} between turns — logged once")
+        if meter.compacting:   # the CLI closed its stream in the middle of a compaction
+            _close_run(error="the CLI stream ended")
     except asyncio.CancelledError:
         # Normal pause path (turn starting / eviction) — close a half-open background run
-        # so the cockpit strip doesn't dangle.
-        if bg_open and _bg_run_cb:
-            try:
-                _bg_run_cb(session_key, "end")
-            except Exception:
-                pass
+        # so the cockpit strip doesn't dangle, and end a compaction nobody will report now.
+        _close_run(cancelled=True)
         raise
     except Exception as exc:
         # Close a half-open background run here too. The cockpit now treats a live bg run as
         # "CLI busy" (it gates /chat and the chat-queue drain), so leaking one on a reader
         # error would wedge the project as permanently busy.
-        if bg_open and _bg_run_cb:
-            try:
-                _bg_run_cb(session_key, "end")
-            except Exception:
-                pass
+        _close_run(error=str(exc) or type(exc).__name__)
         # Only a dead process marks the entry gone: a reader that stopped on anything else
         # leaves a live CLI, and reconnecting it would SIGTERM its background sub-agents.
         if isinstance(exc, (ProcessError, CLIConnectionError)):
@@ -3697,6 +3976,12 @@ def _forget_dead_session(ctx: "dict | None", session_key: str, dead_sid: str) ->
 # Event schema:
 #   {"type": "tool",       "name": str, "input": dict}        — tool invoked by the agent
 #   {"type": "text",       "text": str}                        — text block from model response
+#   spec-102 §4.2 (the context meter and compaction):
+#   {"type": "context",       **ContextReading}  — after a request whose size changed; before result
+#   {"type": "compact_start", "trigger", "pre_tokens", "started_at"}
+#   {"type": "compact",       "trigger", "pre_tokens", "post_tokens", "post_approx", "duration_ms",
+#                             "item_id"}
+#   {"type": "compact_failed","trigger", "error", "cancelled"}
 #   {"type": "result",     "session_id": str|None,
 #                          "cost_usd": float|None}             — final ResultMessage
 #   {"type": "rate_limit", "rate_limit_type": str, "windows": {key: {utilization, resetsAt, status}}|None, ...} — RateLimitEvent (passive)
@@ -4226,7 +4511,12 @@ async def run_engine(  # type: ignore[return]
     # `running` dict — behaviour is identical to pre-028.
     _running: dict = ctx["running"] if ctx is not None and "running" in ctx else running
 
-    last_ctx_tokens = 0   # real context size = prompt tokens of the last AssistantMessage
+    # spec-102: the context meter. Its size is the prompt tokens of the last request.
+    _data_dir = ctx["DATA"] if ctx is not None and "DATA" in ctx else DATA
+    _local = bool(backend)
+    _meter = _ContextState(model=resolved_model, local=_local,
+                           window=_local_window if _local else _env_context_window(_effective_env))
+    _meter.session_id = resume_session_id
     # Spec-022: track per-turn usage for cost visibility
     last_usage: dict = {}
     _turn_start_ms: float = 0.0  # wall-clock fallback when SDK duration_ms is absent
@@ -4250,12 +4540,19 @@ async def run_engine(  # type: ignore[return]
         except Exception:
             pass
 
+    # spec-102: a finished `compact` event still waiting for the uuid of its history row.
+    _held: list = []
+
+    def _held_compaction() -> list:
+        """The events of a finished compaction that have not been sent yet."""
+        return [_held.pop(), _meter.event()] if _held else []
+
     # Shared inner generator: processes SDK messages and yields engine events.
     # Extracted so both the live-client branch and the `async with` branch share
     # identical event-processing logic with no duplication.
     async def _process_messages(client):
         """Read messages from `client` and yield engine events."""
-        nonlocal last_ctx_tokens, last_usage, _turn_start_ms
+        nonlocal last_usage, _turn_start_ms
         _turn_start_ms = __import__("time").monotonic() * 1000
         served_model: "str | None" = None  # FIX 1: populated from SDK init SystemMessage
         _mark_pending_new = False
@@ -4273,6 +4570,22 @@ async def run_engine(  # type: ignore[return]
                     _mark_pending_new = True
         except Exception:
             pass
+        # spec-102 §4.2: the old size is loaded before the turn — a compaction starts from it,
+        # and a turn that measures nothing (a stopped `/compact`) still reports it.
+        _before = _client_context(client)
+        try:
+            _meter.tokens, _meter.approx, _stored = await asyncio.to_thread(
+                _load_context, _data_dir, cwd, resume_session_id, resolved_model, _local)
+            _meter.take_limits(_stored)
+        except Exception as exc:
+            print(f"[context] {session_key}: could not load the last reading: {exc!r}")
+        if _before is not None and (_before.model, _before.local) == (resolved_model, _local):
+            _meter.take_limits({"window": _before.window, "compact": _before.compact,
+                                "fixed": _before.fixed})
+            _meter.limits_asked = _before.limits_asked
+        _meter.stop_flag = _watch_interrupt(client)
+        with contextlib.suppress(AttributeError, TypeError):
+            client._cardloop_context = _meter
         # What belongs to this turn rather than to the session (see _turn_context): the board,
         # in full for a new session and as changes afterwards, and the ultracode complement the
         # first time the toggle is on. Queued here so the hook finds it when the prompt lands.
@@ -4316,10 +4629,20 @@ async def run_engine(  # type: ignore[return]
         # sub-agent's own tool executions as tasks too — without this the cockpit could not tell
         # "an agent" from "a bash call inside an agent" and drew a lane row for each.
         _sub_task_types: dict = {}
+        # spec-102 §5.4: task_id -> size last sent, and what its row last said about itself.
+        _sub_sizes: dict = {}
+        _sub_rows: dict = {}
         # A resumed turn can carry two init messages (see _turn_messages); say a model
         # mismatch once per turn, not once per init.
         _mismatch_told = False
         async for msg in _turn_messages(client, session_key):
+            # spec-102: without a preserved segment (a `/compact` that kept no messages) the
+            # history row is the summary line, and that is the message after the boundary.
+            if _held and not getattr(msg, "parent_tool_use_id", None):
+                if isinstance(msg, UserMessage):
+                    _held[0]["item_id"] = getattr(msg, "uuid", None)
+                for _ev in _held_compaction():
+                    yield _ev
             # Background sub-agent traffic: the CLI forwards sub-agents' AssistantMessages
             # (and their stream events) on the SAME stdout with parent_tool_use_id set.
             # Without this guard their tool/text blocks interleave with the orchestrator's
@@ -4331,6 +4654,21 @@ async def run_engine(  # type: ignore[return]
                 for _sub_ev in _subagent_text_events(msg, _sub_tool_to_task, _sub_text_counts,
                                                      notes=_surface_notes):
                     yield _sub_ev
+                # A sub-agent fills its own context: shown on its row, never on the meter.
+                _tid = _sub_tool_to_task.get(msg.parent_tool_use_id)
+                _usage = getattr(msg, "usage", None)
+                if _tid and isinstance(msg, AssistantMessage) and isinstance(_usage, dict):
+                    _size = _prompt_size(_usage)
+                    if _size and abs(_size - _sub_sizes.get(_tid, 0)) > SUBAGENT_CONTEXT_STEP:
+                        _sub_sizes[_tid] = _size
+                        _row = _sub_rows.get(_tid) or {}
+                        yield {
+                            "type": "subagent", "subtype": "progress", "task_id": _tid,
+                            "description": _row.get("description"), "status": None,
+                            "summary": None, "last_tool_name": _row.get("last_tool_name"),
+                            "task_type": _sub_task_types.get(_tid) or None,
+                            "context_tokens": _size,
+                        }
                 continue
             if isinstance(msg, UserMessage):
                 # A delivery from another session/peer, surfaced live instead of only in history.
@@ -4352,11 +4690,11 @@ async def run_engine(  # type: ignore[return]
                     # Usage object IS present on this message (even if all counts are 0).
                     # Track the maximum so the final full-context message wins over any
                     # preceding partial/zero values from intermediate tool-use messages.
-                    pt = (u.get("input_tokens", 0)
-                          + u.get("cache_read_input_tokens", 0)
-                          + u.get("cache_creation_input_tokens", 0))
+                    pt = _prompt_size(u)
                     _turn_max_pt = pt if _turn_max_pt is None else max(_turn_max_pt, pt)
                     last_usage = u  # capture for the result event (last-seen wins for cost math)
+                    if _meter.measured(_turn_max_pt):
+                        yield _meter.event()
                 for blk in msg.content:
                     if isinstance(blk, TextBlock) and blk.text.strip():
                         yield {"type": "text", "text": blk.text}
@@ -4386,17 +4724,12 @@ async def run_engine(  # type: ignore[return]
             elif isinstance(msg, RateLimitEvent):
                 yield _rate_limit_event(msg.rate_limit_info)
             elif isinstance(msg, ResultMessage):
-                # Spec-043 C: commit the best (max) pt seen from AssistantMessages this turn.
-                # _turn_max_pt is None only when NO AssistantMessage had a usage object at all
-                # (e.g. error-only turns) — in that case we leave last_ctx_tokens unchanged
-                # rather than overwriting it with a stale 0.
-                if _turn_max_pt is not None:
-                    last_ctx_tokens = _turn_max_pt
+                _meter.session_id = getattr(msg, "session_id", None) or _meter.session_id
                 # Spec-022: per-turn cost visibility fields
                 _u = last_usage
                 _cache_read = _u.get("cache_read_input_tokens", 0) or 0
                 _fresh = (_u.get("input_tokens", 0) or 0) + (_u.get("cache_creation_input_tokens", 0) or 0)
-                _pt = _cache_read + _fresh  # == last_ctx_tokens when >0
+                _pt = _cache_read + _fresh  # == _meter.tokens when >0
                 _cache_hit_pct = round((_cache_read / _pt) * 100) if _pt > 0 else 0
                 # Duration: prefer SDK attribute, fall back to wall-clock measurement.
                 # SDK may expose duration_ms or duration_api_ms on ResultMessage.
@@ -4420,7 +4753,7 @@ async def run_engine(  # type: ignore[return]
                         "model_served": served_model,
                         "effort": _eff_effort,
                         "ultracode": ultracode,
-                        "context_tokens": last_ctx_tokens,
+                        "context_tokens": _meter.tokens,
                         "fresh_tokens": _fresh,
                         "cache_read_tokens": _cache_read,
                         "cache_hit_pct": _cache_hit_pct,
@@ -4466,18 +4799,30 @@ async def run_engine(  # type: ignore[return]
                             run_id=_end_rid, session_id=_end_sid)
                 except Exception:
                     pass
+                # spec-102: a turn that ends while compacting has to close what it opened.
+                _errs = getattr(msg, "errors", None)
+                _failed = _meter.compaction_failed(
+                    "; ".join(map(str, _errs)) if _errs else None,
+                    cancelled=_tr in ("aborted_streaming", "aborted_tools"))
+                if _failed:
+                    yield _failed
+                if not ephemeral and not _meter.limits_asked:
+                    _meter.limits_asked = True
+                    _meter.take_limits(await _context_usage(client, CONTEXT_USAGE_LIMITS_TIMEOUT_SEC))
+                yield _meter.event()
                 yield {
                     "type": "result",
                     "session_id": getattr(msg, "session_id", None),
                     "cost_usd": getattr(msg, "total_cost_usd", None),
-                    "context_tokens": last_ctx_tokens,
+                    **_meter.fields(),
+                    "cache_ttl_sec": _transcript_stats.cache_ttl_sec(last_usage),
                     # api_error_status: HTTP status when run failed (e.g. 429 = rate-limited).
                     # None on success. Available since SDK v2.1.110.
                     "api_error_status": getattr(msg, "api_error_status", None),
                     # Spec-022: per-turn cache/token metrics (facts from SDK usage)
                     "cache_read_tokens": _cache_read,
                     "fresh_tokens": _fresh,
-                    "prompt_tokens": _pt if _pt > 0 else last_ctx_tokens,
+                    "prompt_tokens": _pt if _pt > 0 else _meter.tokens,
                     "cache_hit_pct": _cache_hit_pct,
                     "duration_ms": _dur,
                     # Spec-029 item 3: structured output from ResultMessage (None when not requested
@@ -4519,6 +4864,7 @@ async def run_engine(  # type: ignore[return]
                     if getattr(msg, "tool_use_id", None):
                         _sub_tool_to_task[msg.tool_use_id] = msg.task_id
                     _sub_task_types[msg.task_id] = getattr(msg, "task_type", None) or ""
+                    _sub_rows[msg.task_id] = {"description": msg.description}
                     # spec-088: the durable per-agent row (monitors registry) — the chat lane
                     # below is client state and is wiped on run_end.
                     _ld = _task_lifecycle_monitor_delta(msg)
@@ -4544,6 +4890,9 @@ async def run_engine(  # type: ignore[return]
                             _monitor_update_cb(session_key, _ld, only_existing=True)
                         except Exception:
                             pass
+                    _sub_rows[msg.task_id] = {
+                        "description": msg.description,
+                        "last_tool_name": getattr(msg, "last_tool_name", None)}
                     yield {
                         "type": "subagent",
                         "subtype": "progress",
@@ -4605,6 +4954,8 @@ async def run_engine(  # type: ignore[return]
                     except Exception:
                         pass
                 elif msg.subtype == "init":
+                    if isinstance(msg.data, dict) and msg.data.get("session_id"):
+                        _meter.session_id = msg.data["session_id"]
                     if _mark_pending_new:
                         _mark_pending_new = False
                         try:
@@ -4652,27 +5003,34 @@ async def run_engine(  # type: ignore[return]
                         except Exception:
                             pass
                         yield _fb
-                elif msg.subtype == "compact_boundary":
-                    _cev = _compact_event(msg)
-                    if _cev is not None:
-                        # From here the session goes on from the summary. The turn's size is the
-                        # MAX usage seen, so without this reset a mid-turn auto-compaction kept
-                        # reporting the pre-compaction peak, and a `/compact` turn (no assistant
-                        # message at all) left the meter where it was.
-                        _turn_max_pt = None
-                        if _cev.get("post_tokens") is not None:
-                            last_ctx_tokens = _cev["post_tokens"]
-                        print(f"[compact] {session_key}: {_cev['trigger']} "
-                              f"{_cev.get('pre_tokens')} -> {_cev.get('post_tokens')} tokens")
-                        try:
-                            if _timeline_append_cb:
-                                _timeline_append_cb(session_key, {
-                                    "kind": "session_compacted", "trigger": _cev["trigger"],
-                                    "pre_tokens": _cev.get("pre_tokens"),
-                                    "post_tokens": _cev.get("post_tokens")})
-                        except Exception:
-                            pass
-                        yield _cev
+                elif msg.subtype == "status" and not _of_subagent(msg):
+                    _kind, _err = _compaction_status(msg)
+                    _ev = None
+                    if _kind == "compacting":
+                        _ev = _meter.compaction_started(
+                            "manual" if _context_meter.is_compact_command(prompt) else "auto")
+                    elif _kind == "failed":
+                        _ev = _meter.compaction_failed(_err)
+                        print(f"[compact] {session_key}: not compacted: {_err}")
+                    if _ev:
+                        yield _ev
+                elif msg.subtype == "compact_boundary" and not _of_subagent(msg):
+                    # From here the session goes on from the summary. The segment's size is the
+                    # MAX usage seen, so it starts over — and the pre-compaction usage must not
+                    # describe what follows.
+                    _turn_max_pt = None
+                    last_usage = {}
+                    _facts = await _context_usage(client, CONTEXT_USAGE_BOUNDARY_TIMEOUT_SEC)
+                    _meter.limits_asked = _meter.limits_asked or _facts is not None
+                    _cev = _meter.compaction_done(_compact_event(msg), _facts)
+                    print(f"[compact] {session_key}: {_cev['trigger']} "
+                          f"{_cev['pre_tokens']} -> {_cev['post_tokens']} tokens")
+                    _note_compaction(ctx, session_key, _cev)
+                    await asyncio.to_thread(_remember_compaction, _data_dir, _meter, _cev)
+                    _held.append(_cev)
+                    if _cev["item_id"]:
+                        for _ev in _held_compaction():
+                            yield _ev
                 else:
                     # Other SystemMessage subtypes remain silent toward the UI, but a NEW
                     # subtype from a newer CLI must not vanish from observability entirely —
@@ -4682,6 +5040,33 @@ async def run_engine(  # type: ignore[return]
                         _UNKNOWN_SUBTYPES_SEEN.add(_st)
                         print(f"[engine] unhandled SystemMessage subtype {_st!r} observed "
                               f"({session_key}) — logged once for observability")
+
+        # The stream closed without a result: a compaction still open ends here.
+        if _meter.compacting or _held:
+            for _ev in _end_compaction("the CLI stream ended")[0]:
+                yield _ev
+
+    def _end_compaction(error: str, cancelled: bool = False) -> "tuple[list, bool]":
+        """spec-102 §4.2: the turn died while compacting. -> (events to yield first, whether the
+        error itself is swallowed). A manual compaction that failed lost nothing: it ends with a
+        normal result that keeps the old size. An automatic one is followed by the error."""
+        held = _held_compaction()     # it finished; only its event was still waiting
+        failed = _meter.compaction_failed(error, cancelled)
+        if failed is None:
+            return held, False
+        if failed["trigger"] != "manual":
+            return [failed], False
+        fields = _meter.fields()
+        return [failed, _meter.event(), {
+            "type": "result", "session_id": _meter.session_id, "cost_usd": None, **fields,
+            "cache_ttl_sec": None, "api_error_status": None, "cache_read_tokens": 0,
+            "fresh_tokens": 0, "prompt_tokens": _meter.tokens, "cache_hit_pct": 0,
+            "duration_ms": (round(time.monotonic() * 1000 - _turn_start_ms)
+                            if _turn_start_ms else None),
+            "structured_output": None, "model_served": None, "stop_reason": None,
+            "terminal_reason": None, "is_error": False, "origin": None, "errors": None,
+            "model_requested": resolved_model, "canonical_served": None, "model_usage": None,
+        }], True
 
     # ── Spec-028 Phase 2: live-client branch (flag-gated, ephemeral=False only) ──────────────────
     # When PERSISTENT_CLIENT=0 (default) _get_or_create_live_client returns None immediately and
@@ -4738,6 +5123,8 @@ async def run_engine(  # type: ignore[return]
                 # Log concisely and do not propagate; avoids asyncio "never retrieved" noise.
                 print(f"[engine] subprocess terminated (143) — expected on interrupt/shutdown ({session_key})")
                 _record_turn_abort(session_key, "terminated", str(exc))
+                for _ev in _end_compaction(str(exc), cancelled=True)[0]:
+                    yield _ev
             else:
                 # Subprocess state is unknown after an error — evict so the next turn reconnects fresh.
                 _hint = _buffer_overflow_hint(exc)
@@ -4748,7 +5135,11 @@ async def run_engine(  # type: ignore[return]
                 _record_turn_abort(session_key, _reason, str(exc),
                                    sdk_subtype=_sub, sdk_errors=_errs)
                 await _evict_live_client(session_key, ctx)
-                yield {"type": "error", "exc": exc}
+                _events, _swallow = _end_compaction(str(exc))
+                for _ev in _events:
+                    yield _ev
+                if not _swallow:
+                    yield {"type": "error", "exc": exc}
         except Exception as exc:
             # Subprocess state is unknown after an error — evict so the next turn reconnects fresh.
             _hint = _buffer_overflow_hint(exc)
@@ -4759,7 +5150,11 @@ async def run_engine(  # type: ignore[return]
             _record_turn_abort(session_key, _reason, str(exc),
                                sdk_subtype=_sub, sdk_errors=_errs)
             await _evict_live_client(session_key, ctx)
-            yield {"type": "error", "exc": exc}
+            _events, _swallow = _end_compaction(str(exc) or type(exc).__name__)
+            for _ev in _events:
+                yield _ev
+            if not _swallow:
+                yield {"type": "error", "exc": exc}
         finally:
             # DO NOT disconnect — the live client must survive for the next turn.
             # The adapter (safe_run / api_project_chat finally) clears running[k] separately;
@@ -4836,6 +5231,8 @@ async def run_engine(  # type: ignore[return]
                 # Log concisely and do not propagate; avoids asyncio "never retrieved" noise.
                 print(f"[engine] subprocess terminated (143) — expected on interrupt/shutdown ({session_key})")
                 _record_turn_abort(session_key, "terminated", str(exc))
+                for _ev in _end_compaction(str(exc), cancelled=True)[0]:
+                    yield _ev
             else:
                 _hint = _buffer_overflow_hint(exc)
                 if _hint:
@@ -4843,7 +5240,11 @@ async def run_engine(  # type: ignore[return]
                 _reason, _sub, _errs = _abort_reason_for(exc, _hint)
                 _record_turn_abort(session_key, _reason, str(exc),
                                    sdk_subtype=_sub, sdk_errors=_errs)
-                yield {"type": "error", "exc": exc}
+                _events, _swallow = _end_compaction(str(exc))
+                for _ev in _events:
+                    yield _ev
+                if not _swallow:
+                    yield {"type": "error", "exc": exc}
         except Exception as exc:
             _hint = _buffer_overflow_hint(exc)
             if _hint:
@@ -4851,7 +5252,11 @@ async def run_engine(  # type: ignore[return]
             _reason, _sub, _errs = _abort_reason_for(exc, _hint)
             _record_turn_abort(session_key, _reason, str(exc),
                                sdk_subtype=_sub, sdk_errors=_errs)
-            yield {"type": "error", "exc": exc}
+            _events, _swallow = _end_compaction(str(exc) or type(exc).__name__)
+            for _ev in _events:
+                yield _ev
+            if not _swallow:
+                yield {"type": "error", "exc": exc}
 
 
 def _build_ctx(*, web_port: int = None, web_password: str = None) -> dict:
