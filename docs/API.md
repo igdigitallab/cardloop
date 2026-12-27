@@ -228,6 +228,17 @@ including across a switch to a fresh provider thread. Read it with its own provi
 parameter. A missing `prev_session.provider` means Claude. This link is for display only.
 The model receives a summary only through the separate handoff flow.
 
+Codex sends `type: "context"` during a turn. Each update, the final result and the history response
+report the same fields. `context_tokens` measures the last request in the thread. `context_window`
+is the capacity reported by Codex. An unavailable measurement is `null`. The two warning levels
+(`context_warn_at` and `context_warn_red`) are 75% and 90% of that window. Native compaction
+keeps the thread and appears as a `compact` row in history.
+
+For Codex, `POST /api/projects/{id}/rotate` starts a new thread on the next send.
+With `{"handoff":true}`, Cardloop prepares a local digest and returns 409 if it cannot prepare one,
+leaving the current thread active. With `{"handoff":false}`, the new thread starts without the digest.
+Both choices retain the previous thread for scroll-back.
+
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
 | `GET` | `/api/projects/{id}/sessions` | List SDK sessions for project — `[{id, preview, ts}, ...]`. Grok chat: `{sessions:[{session_id, grok_session_id, provider:"grok", last_used, label, preview, message_count, context_tokens:null, is_active}], provider:"grok"}` — `message_count` is approximate or `null`; a failed read is `{sessions:[], provider:"grok", error}` | Yes |

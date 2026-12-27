@@ -161,6 +161,23 @@
 }
 .chat-session-bar::-webkit-scrollbar { display: none; }
 
+/* On a narrow desktop split, keep the meter in view below the scrollable chat tabs. */
+.chat-session-nav { display: contents; }
+.chat-session-bar.with-live-context { flex-wrap: wrap; }
+.with-live-context .chat-session-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.with-live-context .chat-session-right {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
 /* Prevent any direct child of the session bar from shrinking to nothing —
    each control must stay at its natural width; the bar scrolls instead. */
 .chat-session-bar > * {
@@ -305,6 +322,12 @@
   line-height: 1.5;
   white-space: nowrap;
   z-index: 50;
+}
+.composer-meta-popover.live-context {
+  left: -2rem;
+  right: auto;
+  width: min(222px, 60vw);
+  white-space: normal;
 }
 
 /* Model selector in the chat header */

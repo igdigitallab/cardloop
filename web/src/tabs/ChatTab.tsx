@@ -26,6 +26,7 @@ import {
   Chat,
   ChatMessage,
   ChatEventResult,
+  ContextReading,
   ChatToolCall,
   HistoryMessage,
   Project,
@@ -46,7 +47,7 @@ import { MonitorsPanel } from '../components/MonitorsPanel'
 import { parseSseLine, readSseStream } from '../hooks/useChatStream'
 import { MODELS, modelLabel } from '../lib/models'
 import {
-  PROVIDER_IDS, canForgetTurn, continuityField, isAdapterProvider, providerLabel, providerUnavailableReason, selectableProviders,
+  PROVIDERS, PROVIDER_IDS, canForgetTurn, continuityField, isAdapterProvider, providerLabel, providerUnavailableReason, selectableProviders,
 } from '../lib/providers'
 import {
   ForgetAnchor, chatForgottenAffectsMe, composerAfterForget, deletedChatSession, forgetAnchorFor, forgottenToast,
@@ -1659,23 +1660,48 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const olderAnchorRef = useRef<{ height: number; top: number } | null>(null)
   const [pendingHandoff, setPendingHandoff] = useState<string | null>(null)
   const [contextTokens, setContextTokens] = useState<number | null>(null)
-  // What the server reports for the cloud runtimes; a local chat reads `localWindow` instead, and
-  // never writes here, so switching back to a cloud chat finds its own numbers.
-  const [servedWindow, setContextWindow] = useState<number>(1_000_000)
-  const contextWindow = localWindow ?? servedWindow
-  const contextMax = localWindow === null ? '?' : formatMax(contextWindow)
-  // Two-tier cost-management thresholds (delivered by the backend; defaults match webapp.py).
-  // CONTEXT_WARN_YELLOW = 300K (yellow banner), CONTEXT_WARN_RED = 500K (red banner).
-  // These are ABSOLUTE cost values, NOT fractions of the 1M window.
-  // Mirrors webapp.py CONTEXT_WARN_YELLOW / CONTEXT_WARN_RED (1M-window era: 500K / 700K).
-  const CONTEXT_WARN_YELLOW_DEFAULT = 500_000
-  const CONTEXT_WARN_RED_DEFAULT    = 700_000
-  const [servedWarnAt, setContextWarnAt] = useState<number>(CONTEXT_WARN_YELLOW_DEFAULT)
-  const [servedWarnRed, setContextWarnRed] = useState<number>(CONTEXT_WARN_RED_DEFAULT)
-  const contextWarnAt = localWindow ? Math.round(localWindow * LOCAL_WARN_AT) : servedWarnAt
-  const contextWarnRed = localWindow ? Math.round(localWindow * LOCAL_WARN_RED) : servedWarnRed
-  // Auto-compaction threshold (CONTEXT_ROTATE_AT, opt-in per chat) — named on the composer toggle.
+  // The provider reports the size of the last request, including tools and hidden instructions.
+  // Visible message length cannot stand in for that number, especially after compaction.
+  const liveContext = PROVIDERS[activeProvider]?.liveContext
+  const [servedWindow, setContextWindow] = useState<number | null>(null)
+  const [servedWarnAt, setContextWarnAt] = useState<number | null>(null)
+  const [servedWarnRed, setContextWarnRed] = useState<number | null>(null)
   const [contextRotateAt, setContextRotateAt] = useState<number>(750_000)
+  const contextWindow = localWindow !== undefined ? localWindow : servedWindow ?? (liveContext ? null : 1_000_000)
+  const contextMax = contextWindow ? formatMax(contextWindow) : '?'
+  const contextWarnAt = localWindow ? Math.round(localWindow * LOCAL_WARN_AT) : servedWarnAt ?? (liveContext ? Infinity : 500_000)
+  const contextWarnRed = localWindow ? Math.round(localWindow * LOCAL_WARN_RED) : servedWarnRed ?? (liveContext ? Infinity : 700_000)
+  const measured = contextTokens != null && (contextTokens > 0 || (liveContext && contextWindow != null))
+  const tokens = measured ? contextTokens : liveContext ? 0 : estimateTokens(messages)
+  const contextLabel = measured ? formatTokens(tokens) : liveContext ? '—' : `~${formatTokens(tokens)}`
+  const fillFrac = contextWindow ? Math.min(tokens / contextWindow, 1) : 0
+  const contextPercent = liveContext && measured && contextWindow ? `${Math.round(fillFrac * 100)}%` : ''
+  const freeTokens = measured && contextWindow ? Math.max(0, contextWindow - tokens).toLocaleString('en') : null
+  const contextTitle = liveContext
+    ? measured
+      ? `${providerLabel(activeProvider)} used ${tokens.toLocaleString('en')} tokens` +
+        (contextWindow ? ` of ${contextWindow.toLocaleString('en')} (${contextPercent}). ${freeTokens} tokens free.` : '.') +
+        ' Includes instructions, messages and tool results. Earlier context is compacted automatically.'
+      : 'Waiting for a context reading from ' + providerLabel(activeProvider)
+    : measured ? t['chat.session_bar_tip'].replace('{tokens}', tokens.toLocaleString('en')) : t['chat.token_count_rough']
+  const resetTip = liveContext ? 'Start a new thread with a handoff or a blank context' : t['chat.reset_session_tip']
+  const applyContext = useCallback((reading: ContextReading) => {
+    setContextTokens(reading.context_tokens ?? null)
+    setContextWindow(reading.context_window || null)
+    setContextWarnAt(reading.context_warn_at || null)
+    setContextWarnRed(reading.context_warn_red || null)
+    setContextRotateAt(reading.context_rotate_at || 750_000)
+  }, [])
+  // Direct and broadcast streams can deliver the same reading in either order. A meter update
+  // must never advance the message cursor and skip a slower text frame.
+  const contextSeq = useRef(-1)
+  const applyLiveContext = useCallback((reading: ContextReading & { seq?: number }) => {
+    if (reading.seq != null) {
+      if (reading.seq <= contextSeq.current) return
+      contextSeq.current = reading.seq
+    }
+    applyContext(reading)
+  }, [applyContext])
   // Narrow-viewport flag: on mobile the context/model/think cluster is rendered inside
   // the composer bar (.composer-meta); on desktop it stays in the top session bar.
   const [isMobile, setIsMobile] = useState<boolean>(
@@ -2466,11 +2492,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       if (isCancelled() || streamingRef.current) return
       adoptHistoryWindow(histRes)
       setQueueItems(queueRes.items)
-      setContextTokens(histRes.context_tokens != null ? histRes.context_tokens : null)
-      if (histRes.context_window != null && histRes.context_window > 0) setContextWindow(histRes.context_window)
-      if (histRes.context_warn_at != null && histRes.context_warn_at > 0) setContextWarnAt(histRes.context_warn_at)
-      if (histRes.context_warn_red != null && histRes.context_warn_red > 0) setContextWarnRed(histRes.context_warn_red)
-      if (histRes.context_rotate_at != null && histRes.context_rotate_at > 0) setContextRotateAt(histRes.context_rotate_at)
+      const liveIsOurs = !liveRes.chat_id || !effectiveChatId || liveRes.chat_id === effectiveChatId
+      const latest = liveIsOurs && liveRes.running ? liveRes.events.findLast(e => e.type === 'context') : undefined
+      if (latest) applyLiveContext(latest as ContextReading)
+      else if (!liveRes.running || !liveIsOurs || contextSeq.current <= liveRes.cursor) applyContext(histRes)
       // Spec-033: seed cache freshness anchor from the persisted transcript data
       if (histRes.last_turn_at != null) setLastTurnEndMs(histRes.last_turn_at)
       if (histRes.last_cache_hit_pct != null) setLastCacheHitPct(histRes.last_cache_hit_pct)
@@ -2508,7 +2533,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // Multichat isolation: if the live buffer belongs to a different chat in this
       // project, don't adopt it — treat it as "not running for us". When chat_id is
       // absent (old server, card/TG run) fall through to normal logic (no regression).
-      const liveIsOurs = !liveRes.chat_id || !effectiveChatId || liveRes.chat_id === effectiveChatId
       if (liveIsOurs && liveRes.running && liveAnswerInHistory) {
         hydratedCompletedTurnRef.current = true
         setMessages([...histMsgs, ...boardRows])
@@ -2629,7 +2653,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // canvas before it hydrates, so keeping it is the same as the old reset there.
       if (!isCancelled()) setError('')
     })
-  }, [projectId, effectiveChatId, seedCursor, adoptHistoryWindow])
+  }, [projectId, effectiveChatId, seedCursor, adoptHistoryWindow, applyContext, applyLiveContext])
 
   // spec-098 P4: the chat's turns were cut from the transcript. Drop every row that came from
   // the old window (scroll-back pages, live rows of the forgotten range) and read the history
@@ -2702,7 +2726,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     busActiveRef.current = false
     hydratedCompletedTurnRef.current = false
     lastAppliedSeqRef.current = -1
-    setContextTokens(null)
+    contextSeq.current = -1
+    applyContext({})
     setPrevContextTokens(null)
     setAttachments([])
     setContextWarnFromBackend(false)
@@ -2925,6 +2950,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // have a `kind` and NO `type`, so they still reach the kind branches unchanged.
     const rec = evt as unknown as { type?: string; text?: string; error?: string; [k: string]: unknown }
     if (rec.type || !evt.kind) {
+      if (rec.type === 'context') {
+        applyLiveContext(rec as ContextReading)
+        return
+      }
       if (hydratedCompletedTurnRef.current && rec.type !== 'error') return
       if (rec.type === 'text_delta') {
         setRun(r => r ? { ...r, lastEventAt: now, currentTool: null } : r)
@@ -2967,8 +2996,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         if (typeof c.post_tokens === 'number') {
           const after = c.post_tokens
           setContextTokens(prev => { setPrevContextTokens(prev); return after })
-          setContextWarnFromBackend(false)
         }
+        setContextWarnFromBackend(false)
+        setWarnDismissedAtTokens(null)
         if (isCompactingRef.current) {
           if (compactFallbackTimerRef.current !== null) { clearTimeout(compactFallbackTimerRef.current); compactFallbackTimerRef.current = null }
           isCompactingRef.current = false
@@ -3189,8 +3219,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // Idempotent with handleRotate on the normal (non-remount) path.
       if (evt.trigger !== 'auto') {
         activeSessionIdRef.current = null
-        if (effectiveChatId) setChats(prev => prev.map(c => c.id === effectiveChatId ? { ...c, session_id: null } : c))
-        setContextTokens(null)
+        if (effectiveChatId) setChats(prev => prev.map(c => c.id === effectiveChatId
+          ? { ...c, [PROVIDERS[activeProvider].continuityField]: null } : c))
+        applyContext({})
         setPrevContextTokens(null)
         setContextWarnFromBackend(false)
         setWarnDismissedAtTokens(null)
@@ -3336,7 +3367,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     setQueueItems([])
     setQueueEditId(null)
     busActiveRef.current = false
-    setContextTokens(null)
+    applyContext({})
     setPrevContextTokens(null)
     setAttachments([])
     setContextWarnFromBackend(false)
@@ -3346,9 +3377,13 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // Session change means the backend already updated ctx["sessions"]; omit the
     // session_id param so we always read the freshly-activated session from the server.
     api.sessionHistory(projectId)
-      .then(res => { adoptHistoryWindow(res); setMessages(histToMessages(res.messages)); setContextTokens(res.context_tokens != null ? res.context_tokens : null); if (res.context_window != null && res.context_window > 0) setContextWindow(res.context_window); if (res.context_warn_at != null && res.context_warn_at > 0) setContextWarnAt(res.context_warn_at); if (res.context_warn_red != null && res.context_warn_red > 0) setContextWarnRed(res.context_warn_red); if (res.context_rotate_at != null && res.context_rotate_at > 0) setContextRotateAt(res.context_rotate_at) })
+      .then(res => {
+        adoptHistoryWindow(res)
+        setMessages(histToMessages(res.messages))
+        applyContext(res)
+      })
       .catch(() => setMessages([]))
-  }, [projectId, adoptHistoryWindow, clearFeed])
+  }, [projectId, adoptHistoryWindow, clearFeed, applyContext])
 
   async function uploadFile(file: File): Promise<{ path: string; url?: string }> {
     const form = new FormData()
@@ -3572,6 +3607,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           const evt = parseSseLine(line)
           if (!evt) return
           const frameSeq = (evt as unknown as { seq?: number }).seq
+          if (evt.type === 'context') {
+            if (effectiveChatIdRef.current === sendChatId) applyLiveContext(evt)
+            return
+          }
           if (evt.type === 'tool' && typeof frameSeq === 'number') lastPostToolSeq = frameSeq
           const toolSeqBefore = lastPostToolSeq
 
@@ -3588,25 +3627,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           if (evt.type === 'result') {
             gotResult = true
             const evtAny = evt as unknown as Record<string, unknown>
-            // Spec-043 C fix: update on any numeric context_tokens (including 0) so a fresh
-            // session with 0 tokens clears the stale large value instead of letting it linger.
-            // The old guard (`> 0`) caused the "104k stale value" bug after rotate.
-            if (typeof evtAny.context_tokens === 'number') {
-              // Snapshot the prior value before overwriting — feeds the growth delta badge.
-              setContextTokens(prev => { setPrevContextTokens(prev); return evtAny.context_tokens as number })
-            }
-            if (typeof evtAny.context_window === 'number' && (evtAny.context_window as number) > 0) {
-              setContextWindow(evtAny.context_window as number)
-            }
-            if (typeof evtAny.context_warn_at === 'number' && (evtAny.context_warn_at as number) > 0) {
-              setContextWarnAt(evtAny.context_warn_at as number)
-            }
-            if (typeof evtAny.context_warn_red === 'number' && (evtAny.context_warn_red as number) > 0) {
-              setContextWarnRed(evtAny.context_warn_red as number)
-            }
-            if (typeof evtAny.context_rotate_at === 'number' && (evtAny.context_rotate_at as number) > 0) {
-              setContextRotateAt(evtAny.context_rotate_at as number)
-            }
+            // A live reading already includes the final request. Its delta would describe just
+            // the last tool call, not growth since the previous turn.
+            if (!liveContext) setPrevContextTokens(contextTokens)
+            applyContext(evt)
             // Thread context_warn from backend → drive the banner's active flag. Do NOT wipe a
             // user dismissal here: the backend re-sends context_warn=true every turn while above
             // the threshold, which used to re-show the banner each turn (the ✕ felt broken). The
@@ -4106,6 +4130,14 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     if (targetCaps && !targetCaps.ask_mode && askModeRef.current) handleAskModeChange(false)
     const ok = await applyRuntimePatch(patch)
     if (!ok) return
+    applyContext({})
+    setPrevContextTokens(null)
+    setContextWarnFromBackend(false)
+    setWarnDismissedAtTokens(null)
+    setLastTurnEndMs(null)
+    setLastCacheHitPct(null)
+    setLastFreshTokens(null)
+    setSessionReloadKey(k => k + 1)
     let carried = false
     if (carry && draft.text.trim()) {
       try {
@@ -4127,7 +4159,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           : prev.filter(m => m.role === 'user' || m.role === 'assistant').length,
       },
     }])
-  }, [handoffDraft, applyRuntimePatch, projectId]) // eslint-disable-line react-hooks/exhaustive-deps -- reads live refs
+  }, [handoffDraft, applyRuntimePatch, applyContext, projectId]) // eslint-disable-line react-hooks/exhaustive-deps -- reads live refs
 
   // ─── spec-093: follow-default + publishing this chat to the shared pill ─────
   const runtimeChoicesRef = useRef<RuntimeChoice[]>([])
@@ -4309,7 +4341,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
 
   // Shared reset handler — called after the unified confirm modal resolves.
   // spec-042: accepts handoff flag forwarded to POST /api/projects/{id}/rotate {handoff}.
-  // handoff=true  → backend builds a cheap haiku summary seeded into the next session.
+  // handoff=true  → the adapter builds a local digest for the next session.
   // handoff=false → blank reset (prior behaviour).
   async function handleRotate(handoff: boolean) {
     setResetModalOpen(false)
@@ -4317,30 +4349,30 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     setRotatingKind(handoff ? 'handoff' : 'blank')
     // Immediately clear the stale session view so the UI is visibly responsive.
     clearFeed()
-    setContextTokens(0)
+    applyContext({ context_tokens: 0 })
     setPrevContextTokens(null)
     try {
       const data = await api.rotate(projectId, handoff)
       if (data.reset) {
         // Backend confirmed a real eviction and fresh session start.
-        // Keep contextTokens(0) set optimistically above; also clear cost-signal state.
         setPrevContextTokens(null)
         setContextWarnFromBackend(false)
         setWarnDismissedAtTokens(null)
         setLastCacheHitPct(null)
         setLastFreshTokens(null)
-        const toastMsg = handoff
+        const toastMsg = data.handoff
           ? 'New session — prior context will be handed off'
           : t['chat.reset_done']
         setRotateToast(toastMsg)
-        // The backend just cleared the active chat's session_id in chats.json. Mirror it in
+        // The backend just cleared this provider's resume id in chats.json. Mirror it in
         // client state AND update the ref SYNCHRONOUSLY so the hydrate below reads the now-empty
         // session — not the stale OLD session_id still sitting in `chats`. Hydrating with the old
         // id reloads the previous transcript, which makes `messages` non-empty and suppresses the
         // handoff summary card (it renders only when messages.length === 0). The operator then
         // sees the prior conversation and the carried-over summary appears "lost".
         activeSessionIdRef.current = null
-        setChats(prev => prev.map(c => c.id === effectiveChatId ? { ...c, session_id: null } : c))
+        setChats(prev => prev.map(c => c.id === effectiveChatId
+          ? { ...c, [PROVIDERS[activeProvider].continuityField]: null } : c))
         // Relabel the session selector immediately (don't wait for the session_rotated bus event).
         setSessionReloadKey(k => k + 1)
         // Spec-043 C: drive the counter from the backend so the displayed value reflects
@@ -4353,6 +4385,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       } else {
         // reset:false — no active session was present.
         setRotateToast(t['chat.reset_no_session'])
+        void hydrateFromServer(() => false)
       }
     } catch (e: unknown) {
       const reason = e instanceof Error ? e.message : String(e)
@@ -4537,7 +4570,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             errLow.includes('prompt_too_long') ||
             errLow.includes('prompt is too long') ||
             errLow.includes('context_length_exceeded') ||
-            (contextTokens != null && contextTokens >= contextWindow * 0.95)
+            (contextWindow != null && contextTokens != null && contextTokens >= contextWindow * 0.95)
           )
           if (isWallError) {
             return (
@@ -4623,7 +4656,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       {/* Spec-045: merged toolbar — chat tabs (left) + session controls + right cluster in ONE row.
           Layout: [tab…] [+]  [↺] [◉ session ▾]  ·(auto)·  [▬ ctx] [♨️ cache] [◆ model ▾] [🧠 think] [⟩]
           The ⟩ collapse button renders only when onToggleCollapse is provided (desktop-split). */}
-      <div className={`chat-session-bar${isMobile && chromeCollapsed ? ' collapsed' : ''}`}>
+      <div className={`chat-session-bar${isMobile && chromeCollapsed ? ' collapsed' : ''}${liveContext && !isMobile ? ' with-live-context' : ''}`}>
+        <div className="chat-session-nav">
         {/* Left: chat tabs inline — shown while SHOW_MULTICHAT_UI is true (see its declaration). */}
         {SHOW_MULTICHAT_UI && (<>
         {chats.map(chat => {
@@ -4718,17 +4752,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         {/* Left group: single reset + session selector, grouped together. */}
         <div className="chat-session-left">
           {(() => {
-            // Reset button prominence mirrors the two-tier cost warning:
-            // yellow at >= contextWarnAt (300K), red at >= contextWarnRed (500K).
-            // Uses absolute cost thresholds, NOT a fraction of the 1M window.
-            const realTokens = contextTokens != null && contextTokens > 0
-              ? contextTokens
-              : estimateTokens(messages)
-            const isProminent = realTokens >= contextWarnAt
-            const isRed       = realTokens >= contextWarnRed
-            // Bigger, labelled reset button (operator: "make it bigger & clearer, there's free space").
-            // Shows the full "↺ Reset session" text instead of a bare icon. Escalates to a yellow/red
-            // outline as context fills (>=300K / >=500K), same two-tier signal as before.
+            const isProminent = tokens >= contextWarnAt
+            const isRed = tokens >= contextWarnRed
             const wrapBtnStyle: React.CSSProperties = isProminent
               ? {
                   fontSize: 13, lineHeight: 1, padding: '7px 14px', cursor: rotating ? 'wait' : 'pointer',
@@ -4748,7 +4773,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                 className="btn btn-sm chat-session-reset"
                 style={wrapBtnStyle}
                 disabled={rotating || streaming}
-                title={t['chat.reset_session_tip']}
+                title={resetTip}
                 onClick={() => setResetModalOpen(true)}
                 aria-label={t['chat.reset_session_btn']}
               >
@@ -4764,23 +4789,18 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             onToast={showForgetToast}
           />
         </div>
+        </div>
         {/* Right group: context health + cache badge + model + think + collapse.
             margin-left:auto (on .chat-session-right) pushes it to the right edge. */}
         <div className="chat-session-right">
           {/* Session health — context "used / max" + progress bar + cache badge.
               Desktop only: on mobile this lives in the composer bar (.composer-meta). */}
           {!isMobile && messages.length > 0 && (() => {
-            const real = contextTokens != null && contextTokens > 0
-            const tokens = real ? contextTokens! : estimateTokens(messages)
-
-            // Token badge color uses the two-tier cost thresholds (absolute, not % of window).
             const tokenColor =
               tokens >= contextWarnRed ? 'var(--red)' :
               tokens >= contextWarnAt  ? 'var(--yellow)' :
               'var(--text2)'
-
-            const fillFrac = Math.min(tokens / contextWindow, 1)
-            const barColor =
+            const barColor = liveContext && tokens >= contextWarnAt ? tokenColor :
               fillFrac >= 0.95 ? 'var(--red)' :
               fillFrac >= 0.75 ? 'var(--yellow)' :
               'var(--green)'
@@ -4790,7 +4810,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             )?.metrics
 
             const utilization = lastAssistantMetrics?.utilization ?? null
-            const deltaTokens = real && prevContextTokens != null ? tokens - prevContextTokens : null
+            const deltaTokens = !liveContext && measured && prevContextTokens != null ? tokens - prevContextTokens : null
             const deltaLabel = deltaTokens != null && deltaTokens !== 0
               ? `${deltaTokens > 0 ? '+' : '−'}${formatTokens(Math.abs(deltaTokens))}`
               : null
@@ -4809,7 +4829,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
               cacheIsWarm = false
             }
             const hasCacheInfo = lastTurnEndMs !== null || lastCacheHitPct != null || lastAssistantMetrics != null
-            const cacheLine = !hasCacheInfo
+            const cacheLine = liveContext || !hasCacheInfo
               ? null
               : isCacheRunning
                 ? t['chat.session_bar_cache_running']
@@ -4820,9 +4840,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                   : t['chat.session_bar_cache_cold']
 
             const tokenTipLines: string[] = [
-              real
-                ? t['chat.session_bar_tip'].replace('{tokens}', tokens.toLocaleString('en'))
-                : t['chat.token_count_rough'],
+              contextTitle,
               t['chat.session_bar_messages'].replace('{n}', messages.length.toLocaleString('en')),
             ]
             if (deltaLabel != null) {
@@ -4871,10 +4889,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                   }} />
                 </span>
                 <span style={{ color: tokenColor, cursor: 'default' }} title={tokenTip}>
-                  {real ? '' : '~'}{formatTokens(tokens)}
+                  {contextLabel}
                   <span style={{ color: 'var(--text2)' }}> / {contextMax}</span>
+                  {contextPercent && ` · ${contextPercent}`}
                 </span>
-                {(lastTurnEndMs !== null || lastCacheHitPct != null || lastAssistantMetrics != null) && (
+                {!liveContext && hasCacheInfo && (
                   <CacheCountdownBadge
                     lastTurnEndMs={lastTurnEndMs}
                     lastCacheHitPct={lastCacheHitPct}
@@ -5378,26 +5397,16 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             onClose={() => setShowSkills(false)}
           />
         )}
-        {/* Context early-warning banner — shown above the composer when context grows into the
-            real re-bill pain-zone. Two-tier thresholds (absolute, decoupled from the 1M window):
-            YELLOW at >= CONTEXT_WARN_YELLOW (default 300K), RED at >= CONTEXT_WARN_RED (500K).
-            The banner is persistent until dismissed; it re-arms if tokens keep climbing. */}
+        {/* Claude warns about cost, Codex about capacity. A local chat uses colour only. */}
         {(() => {
-          const warnTokens = contextTokens != null && contextTokens > 0
-            ? contextTokens
-            : estimateTokens(messages)
-          // Two-tier absolute cost thresholds from the backend.
-          // contextWarnAt  = CONTEXT_WARN_YELLOW (yellow, default 300K)
-          // contextWarnRed = CONTEXT_WARN_RED    (red,    default 500K)
-          // The banner is about re-billed tokens. A local turn costs nothing and compacts by
-          // itself, so there the meter's colour is the whole signal (spec-099 A2).
           if (isLocalChat) return null
+          const warnTokens = tokens
           const YELLOW_THRESHOLD = contextWarnAt
-          const RED_THRESHOLD    = contextWarnRed
+          const RED_THRESHOLD = contextWarnRed
           const isRed    = warnTokens >= RED_THRESHOLD
           const isYellow = warnTokens >= YELLOW_THRESHOLD && !isRed
           // Trigger: backend one-shot flag (first crossing) OR persistent token-count check.
-          const shouldWarn = contextWarnFromBackend || isYellow || isRed
+          const shouldWarn = (!liveContext && contextWarnFromBackend) || isYellow || isRed
           if (!shouldWarn) return null
           // Dismiss gate: the ✕ works in BOTH tiers. Re-arm when tokens climb materially or
           // first cross from yellow into the red tier after being dismissed in yellow.
@@ -5413,7 +5422,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           const bannerBg = isRed
             ? 'rgba(239,68,68,0.08)'
             : 'rgba(234,179,8,0.08)'
-          const bannerText = isRed
+          const bannerText = liveContext
+            ? `${contextPercent} of context used. ${providerLabel(activeProvider)} will compact earlier messages automatically and keep this thread.`
+            : isRed
             ? t['chat.ctx_warn_critical'].replace('{nK}', String(nK))
             : t['chat.ctx_warn_approaching'].replace('{nK}', String(nK))
           return (
@@ -5437,7 +5448,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                   flexShrink: 0,
                 }}
                 disabled={rotating || streaming}
-                title={t['chat.reset_session_tip']}
+                title={resetTip}
                 onClick={() => setResetModalOpen(true)}
               >
                 {rotating ? '…' : t['chat.reset_session_btn']}
@@ -5889,9 +5900,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             {isMobile && (
               <div className="composer-meta">
                 {(() => {
-                  const real = contextTokens != null && contextTokens > 0
-                  const tokens = real ? contextTokens! : estimateTokens(messages)
-                  // Color uses two-tier cost thresholds (absolute, not % of window).
                   const color = tokens >= contextWarnRed ? 'var(--red)' : tokens >= contextWarnAt ? 'var(--yellow)' : 'var(--green)'
                   const warm = run != null || (lastTurnEndMs != null && (Date.now() - lastTurnEndMs) < CACHE_TTL_MS)
                   return (
@@ -5900,16 +5908,18 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                         type="button"
                         className="composer-meta-ctx"
                         style={{ color }}
-                        title={`Context ${real ? '' : '~'}${formatTokens(tokens)} / ${contextMax} · cache ${warm ? 'warm' : 'cold'}`}
+                        title={liveContext ? contextTitle : `Context ${contextLabel} / ${contextMax} · cache ${warm ? 'warm' : 'cold'}`}
                         onClick={() => setCtxOpen(o => !o)}
                       >
-                        {warm ? <Flame size={15} /> : <Snowflake size={15} />}
-                        <span className="composer-meta-ctx-num">{real ? '' : '~'}{formatTokens(tokens)}</span>
+                        {!liveContext && (warm ? <Flame size={15} /> : <Snowflake size={15} />)}
+                        <span className="composer-meta-ctx-num">{contextPercent || contextLabel}</span>
                       </button>
                       {ctxOpen && (
-                        <div className="composer-meta-popover" onClick={() => setCtxOpen(false)}>
-                          <div>Context: {real ? '' : '~'}{formatTokens(tokens)} / {contextMax}</div>
-                          <div style={{ color: 'var(--text2)' }}>Cache: {warm ? 'warm' : 'cold'}</div>
+                        <div className={`composer-meta-popover${liveContext ? ' live-context' : ''}`} onClick={() => setCtxOpen(false)}>
+                          <div>Context: {contextLabel} / {contextMax}</div>
+                          <div style={{ color: 'var(--text2)' }}>{liveContext
+                            ? freeTokens ? `${tokens.toLocaleString('en')} tokens used · ${freeTokens} free` : contextTitle
+                            : `Cache: ${warm ? 'warm' : 'cold'}`}</div>
                         </div>
                       )}
                     </span>
@@ -6236,7 +6246,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           <ModalHead title={activeProvider === 'claude' ? t['chat.reset_modal_title_claude'] : 'New session'} onClose={() => setResetModalOpen(false)} />
           <div className="run-modal-body">
             <p style={{ margin: '0 0 16px', fontSize: 13, color: 'var(--text2)', lineHeight: 1.5 }}>
-              {activeProvider === 'claude' ? t['chat.reset_modal_lead_claude'] : 'Choose how to start the next session:'}
+              {activeProvider === 'claude' ? t['chat.reset_modal_lead_claude'] : liveContext
+                ? 'Codex automatically compacts long conversations in the same thread. Both options below start a new thread. You can still scroll back to this one.'
+                : 'Choose how to start the next session:'}
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 20 }}>
               {activeProvider === 'claude' ? (
@@ -6263,7 +6275,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                 >
                   <strong>New session + handoff</strong>
                   <span style={{ display: 'block', fontWeight: 400, fontSize: 11, marginTop: 2, opacity: 0.8 }}>
-                    A summary of the prior session is seeded into the new one.
+                    Cardloop adds a short digest of recent messages to your next prompt.
                   </span>
                 </button>
               )}

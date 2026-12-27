@@ -48,7 +48,8 @@ async def test_history_codex_active_chat_shape(aiohttp_client, fake_ctx, app, co
 
     async def read_thread(tid):
         seen["tid"] = tid
-        return {"thread": {"tokenUsage": {"total": {"totalTokens": 321}, "modelContextWindow": 9000}}}
+        return {"thread": {"tokenUsage": {"last": {"totalTokens": 321},
+                                          "total": {"totalTokens": 45000}, "modelContextWindow": 9000}}}
 
     monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
     monkeypatch.setattr(_webapp._codex, "history_messages", lambda payload: [
@@ -63,6 +64,7 @@ async def test_history_codex_active_chat_shape(aiohttp_client, fake_ctx, app, co
                      {"role": "assistant", "text": "<system-reminder>kept</system-reminder>", "tools": [], "idx": 1}],
         "session_id": None, "codex_thread_id": "thread-abc12345", "provider": "codex",
         "context_tokens": 321, "context_window": 9000, "last_cache_hit_pct": None,
+        "context_warn_at": 6750, "context_warn_red": 8100,
     }
     assert seen["tid"] == "thread-abc12345"
 
@@ -134,6 +136,8 @@ async def test_history_claude_branches(aiohttp_client, fake_ctx, app, tmp_path, 
 
 async def test_sessions_codex_rows(aiohttp_client, fake_ctx, app, codex_on, monkeypatch):
     _seed_chat(fake_ctx, provider="codex", codex_thread_id="T-ACTIVE")
+    (fake_ctx["DATA"] / "codex_usage.jsonl").write_text(
+        '{"thread_id":"T-ACTIVE","total_tokens":78342,"context_window":258400}\n')
     seen = {}
 
     async def list_threads(**kw):
@@ -153,7 +157,7 @@ async def test_sessions_codex_rows(aiohttp_client, fake_ctx, app, codex_on, monk
     assert body["sessions"] == [
         {"session_id": "T-ACTIVE", "codex_thread_id": "T-ACTIVE", "provider": "codex",
          "last_used": "2027-01-15T08:00:00+00:00", "preview": "p1", "is_active": True,
-         "label": "named", "message_count": 3, "context_tokens": None},
+         "label": "named", "message_count": 3, "context_tokens": 78342},
         {"session_id": "T-OLD", "codex_thread_id": "T-OLD", "provider": "codex",
          "last_used": "2023-11-14T22:13:20+00:00", "preview": "", "is_active": False,
          "label": None, "message_count": 0, "context_tokens": None},

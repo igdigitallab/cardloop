@@ -1612,6 +1612,24 @@ async def test_rotating_a_codex_chat_clears_the_codex_thread_and_arms_its_own_bl
     assert "PACK NOISE" not in rec["runtime_handoff"]["text"], "service blocks are cleaned like the history feed"
 
 
+@pytest.mark.parametrize("failed", [False, True])
+async def test_codex_handoff_failure_keeps_the_thread(aiohttp_client, rotate_ctx, app, codex_on, monkeypatch, failed):
+    _seed_chat(rotate_ctx, provider="codex", codex_thread_id="thread-rot12345")
+
+    async def read_thread(tid):
+        if failed:
+            raise RuntimeError("history unavailable")
+        return {"thread": {"turns": []}}
+
+    monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
+    client = await aiohttp_client(app)
+    status, body = await _rotate(client, rotate_ctx, handoff=True)
+    assert status == 409 and "still active" in body["error"]
+    assert _chat_record(rotate_ctx)["codex_thread_id"] == "thread-rot12345"
+    assert await _rotate(client, rotate_ctx, handoff=False) == (200, {"ok": True, "reset": True, "handoff": False})
+    assert _chat_record(rotate_ctx)["codex_thread_id"] is None
+
+
 async def test_the_rotation_timeline_event_and_state_resets_happen_for_an_adapter_chat(
     aiohttp_client, rotate_ctx, app, home, cwd, grok_on, monkeypatch
 ):

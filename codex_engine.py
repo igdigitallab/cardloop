@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import time
@@ -15,6 +16,7 @@ from typing import AsyncGenerator, Iterable
 
 import adapter_env
 import codex_accounts
+from grok_jsonl import iter_jsonl
 
 
 PROVIDER = "codex"
@@ -349,6 +351,9 @@ def normalize_notification(notification) -> Iterable[dict]:
     kind = type(payload).__name__
     if kind == "AgentMessageDeltaNotification":
         yield {"type": "text_delta", "text": payload.delta}
+    elif kind == "ThreadTokenUsageUpdatedNotification":
+        usage = payload.token_usage
+        yield {"type": "context", **context_fields(usage.last.total_tokens, usage.model_context_window)}
     elif kind in {"ItemStartedNotification", "ItemCompletedNotification"}:
         completed = kind == "ItemCompletedNotification"
         item = _item_root(payload.item)
@@ -361,11 +366,25 @@ def normalize_notification(notification) -> Iterable[dict]:
                 yield tool
         elif type(item).__name__ == "AgentMessageThreadItem" and getattr(item, "text", ""):
             yield {"type": "text", "text": item.text}
+        elif type(item).__name__ == "ContextCompactionThreadItem":
+            # The size comes in its own tokenUsage update, sometimes before item/completed.
+            yield {"type": "compact", "trigger": "auto", "pre_tokens": None, "post_tokens": None}
     elif kind == "ErrorNotification" and not payload.will_retry:
         message = getattr(payload.error, "message", None) or str(payload.error)
         yield {"type": "error", "exc": RuntimeError(message)}
     elif kind == "AccountRateLimitsUpdatedNotification":
         yield {"type": "rate_limit", "status": "updated", "snapshot": payload.rate_limits.model_dump(mode="json", by_alias=True)}
+
+
+def context_fields(tokens, window) -> dict:
+    """One scale for live updates, the final frame and a reopened thread."""
+    window = window if type(window) is int and window > 0 else None
+    return {
+        "context_tokens": tokens if type(tokens) is int and tokens >= 0 else None,
+        "context_window": window,
+        "context_warn_at": math.ceil(window * 0.75) if window else None,
+        "context_warn_red": math.ceil(window * 0.90) if window else None,
+    }
 
 
 def _usage_dict(usage) -> dict:
@@ -659,8 +678,8 @@ async def run_codex_engine(
         yield {
             "type": "result", "thread_id": thread.id, "session_id": None,
             "model": selected_model, "duration_ms": duration_ms,
-            "context_tokens": usage_data.get("total_tokens", 0),
-            "context_window": usage_data.get("context_window"), "usage": usage_data,
+            **context_fields(usage_data["total_tokens"] if usage else None, usage_data.get("context_window")),
+            "usage": usage_data,
         }
     except Exception as exc:
         yield {"type": "error", "exc": _explain(exc)}
@@ -680,6 +699,61 @@ async def read_thread(thread_id: str) -> dict:
         return response.model_dump(mode="json", by_alias=True)
 
 
+def _rollout_context(thread_id: str, raw_path: str) -> dict | None:
+    """Read only the recent token_count events of this thread's own rollout, off the event loop."""
+    try:
+        path = Path(raw_path).resolve()
+        home = codex_home()
+        if not (path.name.startswith("rollout-") and path.name.endswith(f"-{thread_id}.jsonl")
+                and any(path.is_relative_to((home / d).resolve()) for d in ("sessions", "archived_sessions"))):
+            return None
+        latest = None
+        for _, row in iter_jsonl(path, max_bytes=512 * 1024, max_line=16 * 1024):
+            payload = row.get("payload")
+            if row.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
+                continue
+            info = payload.get("info")
+            last = info.get("last_token_usage") if isinstance(info, dict) else None
+            if isinstance(last, dict):
+                reading = context_fields(last.get("total_tokens"), info.get("model_context_window"))
+                if reading["context_tokens"] is not None:
+                    latest = reading
+        return latest
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _thread_context(thread_id: str, thread: dict) -> dict:
+    """Current occupancy is the LAST request, never the sum of all requests in a thread.
+
+    thread/read on 0.180 omits tokenUsage. The rollout also covers interrupted turns and
+    compactions. If unavailable, our ledger records the same last-request counters per turn.
+    """
+    usage = thread.get("tokenUsage") or {}
+    current = context_fields((usage.get("last") or {}).get("totalTokens"), usage.get("modelContextWindow"))
+    if current["context_tokens"] is not None:
+        return current
+    if isinstance(thread.get("path"), str):
+        reading = _rollout_context(thread_id, thread["path"])
+        if reading:
+            return reading
+    return current
+
+
+def thread_contexts(threads: dict[str, dict], data_dir: Path | None) -> dict[str, dict]:
+    """Read one history window or a whole session picker with at most one ledger scan."""
+    readings = {tid: _thread_context(tid, thread) for tid, thread in threads.items()}
+    missing = {tid for tid, reading in readings.items() if reading["context_tokens"] is None}
+    if missing and data_dir:
+        for _, row in iter_jsonl(data_dir / "codex_usage.jsonl", max_bytes=4 * 1024 * 1024, max_line=8192):
+            tid = row.get("thread_id")
+            if isinstance(tid, str) and tid in missing:
+                reading = context_fields(row.get("total_tokens"), row.get("context_window"))
+                if reading["context_tokens"]:
+                    readings[tid] = reading
+    return readings
+
+
 def history_messages(thread_payload: dict) -> list[dict]:
     thread = thread_payload.get("thread") or {}
     out: list[dict] = []
@@ -696,6 +770,9 @@ def history_messages(thread_payload: dict) -> list[dict]:
                     out.append({"role": "user", "text": text, "tools": [], "uuid": item.get("id")})
             elif kind == "agentMessage" and item.get("text"):
                 out.append({"role": "assistant", "text": item["text"], "tools": [], "uuid": item.get("id")})
+            elif kind == "contextCompaction":
+                out.append({"role": "compact", "text": "", "tools": [], "uuid": item.get("id"),
+                            "ts": item.get("completedAtMs")})
     return out  # session-history pages these after filtering service messages
 
 

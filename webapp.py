@@ -13242,6 +13242,8 @@ async def api_project_sessions(req: web.Request) -> web.Response:
         try:
             active_thread = (active_chat or {}).get("codex_thread_id")
             rows = await _codex.list_threads(cwd=project["cwd"], limit=30)
+            readings = await asyncio.to_thread(_codex.thread_contexts,
+                                               {r["id"]: r for r in rows if r.get("id")}, ctx.get("DATA"))
             labels = _load_session_labels(ctx)
             sessions = [{
                 "session_id": row.get("id"), "codex_thread_id": row.get("id"),
@@ -13253,7 +13255,7 @@ async def api_project_sessions(req: web.Request) -> web.Response:
                 # provider) wins over the CLI's title
                 "label": labels.get(row.get("id")) or row.get("name"),
                 "message_count": len(row.get("turns") or []),
-                "context_tokens": None,
+                "context_tokens": readings.get(row.get("id"), {}).get("context_tokens"),
             } for row in rows]
             return web.json_response({"sessions": sessions, "provider": "codex"})
         except Exception as exc:
@@ -14788,13 +14790,11 @@ async def api_project_session_history(req: web.Request) -> web.Response:
             payload = await _codex.read_thread(thread_id)
             messages = _history_messages_for_display(_codex.history_messages(payload))
             thread = payload.get("thread") or {}
-            usage = thread.get("tokenUsage") or {}
-            total = usage.get("total") or {}
+            readings = await asyncio.to_thread(_codex.thread_contexts, {thread_id: thread}, ctx.get("DATA"))
             return web.json_response({
                 **_adapter_page("codex", thread_id, messages, thread.get("createdAt")), "session_id": None,
                 "codex_thread_id": thread_id, "provider": "codex",
-                "context_tokens": total.get("totalTokens", 0),
-                "context_window": usage.get("modelContextWindow"),
+                **readings[thread_id],
                 "last_cache_hit_pct": None,
             })
         except Exception as exc:
@@ -17324,6 +17324,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
             elif etype == "tool":
                 # tool_data already computed above for buffering — reuse it
                 await _send({"type": "tool", **tool_data, "seq": _live_ev.get("seq")})
+            elif etype == "context":
+                await _send(_live_ev)
             elif etype == "result":
                 _chat_last_result_event = event  # Phase D: capture for auto-resume
                 # Generation-level model check, per turn. The init-message strip catches a
@@ -17417,41 +17419,38 @@ async def api_project_chat(req: web.Request) -> web.Response:
                     # the plan window that matters now — not every plan has a 5-hour one
                     _lead = _lead_plan_window(_cached)
                     _utilization = _lead[1].get("utilization") if _lead else None
-                # Context early-warning: upward crossing of CONTEXT_WARN_AT (once per session).
-                # Only fires in the warn zone (>= CONTEXT_WARN_AT).
+                # Codex reports its own window. Claude's cost thresholds can exceed that
+                # entire window, and its configured maximum is not a fallback for Codex.
+                _ev_window = event.get("context_window")
+                if _provider_for_run == "codex":
+                    meter = _codex.context_fields(ctx_tokens, _ev_window)
+                else:
+                    meter = {
+                        "context_tokens": ctx_tokens,
+                        "context_window": (_ev_window if not _spec.is_default and type(_ev_window) is int
+                                           and _ev_window > 0 else CONTEXT_WINDOW),
+                        "context_warn_at": CONTEXT_WARN_AT,
+                        "context_warn_red": CONTEXT_WARN_RED,
+                        "context_rotate_at": CONTEXT_ROTATE_AT,
+                    }
                 _ctx_warn = False
                 try:
                     _ctx_warned: "set | None" = ctx.get("context_warned")
                     if (
                         _ctx_warned is not None
-                        and ctx_tokens >= CONTEXT_WARN_AT
+                        and meter["context_tokens"] is not None and meter["context_warn_at"] is not None
+                        and meter["context_tokens"] >= meter["context_warn_at"]
                         and session_key not in _ctx_warned
                     ):
                         _ctx_warn = True
                         _ctx_warned.add(session_key)
                 except Exception as _cw_exc:
                     print(f"[context-warn] state check failed: {_cw_exc}")
-                # An adapter engine reports the window of the model it actually ran (Grok 256K, Codex
-                # whatever app-server says), and the history endpoint serves that same number after
-                # a reload — so the live meter must not claim Claude's 1M for it. Claude is the
-                # default provider and keeps the configured window.
-                _ev_window = event.get("context_window")
-                _frame_window = (
-                    _ev_window
-                    if (not _spec.is_default and isinstance(_ev_window, int)
-                        and not isinstance(_ev_window, bool) and _ev_window > 0)
-                    else CONTEXT_WINDOW)
                 await _send({
                     "type": "result",
                     "provider": _provider_for_run,
                     **_id_fields,
-                    "context_tokens": ctx_tokens,
-                    "context_window": _frame_window,
-                    # Two-tier cost thresholds delivered to the frontend: yellow at 300K, red at 500K.
-                    # Decoupled from the 1M window — fire in the real re-bill pain-zone.
-                    "context_warn_at": CONTEXT_WARN_AT,
-                    "context_warn_red": CONTEXT_WARN_RED,
-                    "context_rotate_at": CONTEXT_ROTATE_AT,
+                    **meter,
                     "cache_read_tokens": event.get("cache_read_tokens"),
                     "fresh_tokens": event.get("fresh_tokens"),
                     "prompt_tokens": event.get("prompt_tokens"),
@@ -18008,8 +18007,12 @@ async def _rotate_adapter_chat(ctx: dict, project: dict, session_key: str, do_ha
                     rows, from_label=f"{spec.label} (previous session)",
                     to_label=f"{spec.label} (new session)", from_file=spec.name == "grok",
                 )["text"]
-        except Exception as exc:  # noqa: BLE001 - never block the reset on a summary failure
+        except Exception as exc:
+            if spec.name == "codex":
+                return {"refused": "Could not prepare the handoff. Your Codex thread is still active."}
             print(f"[{spec.name}] rotate: handoff build failed (continuing with a blank reset): {exc!r}")
+        if spec.name == "codex" and not text:
+            return {"refused": "No history available for a handoff. Your Codex thread is still active."}
 
     async with _chats_lock():
         fresh = _load_chats(ctx)
@@ -18018,6 +18021,8 @@ async def _rotate_adapter_chat(ctx: dict, project: dict, session_key: str, do_ha
         if target is not None:
             target[spec.continuity_field] = None
             target["rotated_from"] = _rotation_mark(session_id, trigger, context_tokens, bool(text), spec.name)
+            if not do_handoff and (target.get("runtime_handoff") or {}).get("for_provider") == spec.name:
+                target.pop("runtime_handoff", None)
             if text:
                 target["runtime_handoff"] = {
                     "text": text, "created_at": time.time(),
@@ -18044,6 +18049,7 @@ async def _rotate_adapter_chat(ctx: dict, project: dict, session_key: str, do_ha
     try:
         _bus_publish(session_key, {
             "kind": "session_rotated", "source": trigger, "trigger": trigger,
+            "chat_id": chat.get("id"),
             "context_tokens": context_tokens,
             "threshold": CONTEXT_ROTATE_AT if trigger == "auto" else None,
             "handoff": stored,

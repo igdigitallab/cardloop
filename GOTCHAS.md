@@ -96,6 +96,13 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
   ~367K) while the meter still divides by 1M. A fresh client's `get_context_usage()` says 967K —
   measure AFTER one reply (2026-12-19: every chat from 2026-12-12 compacted at 361–381K, with the
   window believed unset = 1M). `1M` keeps ~967K.
+- **Codex context after a reload.** On SDK 0.180, `thread/read` supplies the rollout path and
+  `contextCompaction` items but omits `tokenUsage`. Use the last `token_count.info.last_token_usage.total_tokens`
+  and `model_context_window` in that thread's rollout. The live equivalent is
+  `thread/tokenUsage/updated` → `last.totalTokens`. The thread total adds every request, including
+  repeated input. Counting visible characters misses tool results and includes compacted text.
+  A post-compaction reading can have zero input and output but a positive total. Keep the most
+  recent reading even when it shrinks. See `codex_engine.thread_contexts` and `tests/e2e/test_codex_context.py`.
 - **A Claude chat compacts in place; our handoff digest is for engine switches (2026-12-19).** The ↺
   button of a Claude chat runs `/compact` and the opt-in auto-rotate toggle queues one
   (`_maybe_auto_rotate`, three guards against compacting twice), instead of a new session seeded

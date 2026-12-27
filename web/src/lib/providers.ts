@@ -43,19 +43,21 @@ export interface ProviderMeta {
   /** Does the provider publish subscription windows the pill can show? A provider that does
    *  not is rendered muted ("limits not reported") — unknown is never green. */
   reportsLimits: boolean
+  /** Receives live window readings and in-place compaction events from the provider. */
+  liveContext: boolean
 }
 
 export const PROVIDERS = {
   claude: {
-    label: 'Claude Code', short: 'Claude', tag: null, adapter: false,
+    label: 'Claude Code', short: 'Claude', tag: null, adapter: false, liveContext: false,
     continuityField: 'session_id', modelField: 'model', subscription: 'Claude', servesDefaultModel: false, reportsLimits: true,
   },
   codex: {
-    label: 'Codex', short: 'Codex', tag: 'C', adapter: true,
+    label: 'Codex', short: 'Codex', tag: 'C', adapter: true, liveContext: true,
     continuityField: 'codex_thread_id', modelField: 'codex_model', subscription: 'ChatGPT', servesDefaultModel: false, reportsLimits: true,
   },
   grok: {
-    label: 'Grok', short: 'Grok', tag: 'G', adapter: true,
+    label: 'Grok', short: 'Grok', tag: 'G', adapter: true, liveContext: false,
     continuityField: 'grok_session_id', modelField: 'grok_model', subscription: 'SuperGrok', servesDefaultModel: false, reportsLimits: false,
   },
 } as const satisfies Record<string, ProviderMeta>

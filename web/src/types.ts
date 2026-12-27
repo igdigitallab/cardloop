@@ -685,15 +685,21 @@ export type RichTool = RichToolBash | RichToolEdit | RichToolWrite | RichToolRea
 
 export type ChatEventTool = RichTool & { type: 'tool'; seq?: number }
 
-export interface ChatEventResult {
+export interface ContextReading {
+  context_tokens?: number | null
+  context_window?: number | null
+  context_warn_at?: number | null
+  context_warn_red?: number | null
+  context_rotate_at?: number
+}
+
+export interface ChatEventResult extends ContextReading {
   type: 'result'
   /** The engine that ran the turn, and ITS resume id (the other two are null for it). */
   provider?: Provider
   session_id?: string | null
   codex_thread_id?: string | null
   grok_session_id?: string | null
-  context_tokens?: number
-  context_window?: number
   cache_read_tokens?: number | null
   fresh_tokens?: number | null
   prompt_tokens?: number | null
@@ -702,9 +708,6 @@ export interface ChatEventResult {
   utilization?: number | null
   /** Early-warning flag: backend sets true on first upward crossing of CONTEXT_WARN_AT. */
   context_warn?: boolean
-  /** Absolute cost-management thresholds (two-tier): yellow banner, red banner. */
-  context_warn_at?: number
-  context_warn_red?: number
 }
 
 export interface ChatEventError {
@@ -758,6 +761,7 @@ export interface ChatEventModelInfo {
 }
 
 export type ChatSSEEvent =
+  | (ContextReading & { type: 'context'; seq?: number })
   | ChatEventText
   | ChatEventTextDelta
   | ChatEventTool
@@ -789,18 +793,12 @@ export interface HistoryMessage {
 }
 
 /** Response shape for GET /api/projects/{id}/session-history */
-export interface SessionHistoryResponse {
+export interface SessionHistoryResponse extends ContextReading {
   messages: HistoryMessage[]
   session_id: string | null
   provider?: Provider
   codex_thread_id?: string | null
   grok_session_id?: string | null
-  context_tokens?: number
-  context_window?: number
-  /** Absolute cost-management thresholds (two-tier, decoupled from the window). */
-  context_warn_at?: number
-  context_warn_red?: number
-  context_rotate_at?: number
   /** Unix milliseconds of the last assistant turn (from transcript timestamp or file mtime). null if no assistant turn. */
   last_turn_at?: number | null
   /** Cache-hit % of the last assistant turn: round(cache_read / (cache_read + input_tokens) * 100). null if no usage. */

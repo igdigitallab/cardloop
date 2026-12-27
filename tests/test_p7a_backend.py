@@ -103,7 +103,7 @@ async def test_an_adapter_turn_reports_the_window_its_engine_reported(
 
 
 @pytest.mark.parametrize("provider,fixtures", [("codex", ("codex_on",)), ("grok", ("grok_on",))])
-async def test_an_adapter_turn_without_a_usable_window_keeps_the_configured_one(
+async def test_invalid_window_is_unknown_for_codex_and_keeps_the_configured_fallback_for_grok(
     aiohttp_client, fake_ctx, app, quiet_run, request, provider, fixtures
 ):
     for name in fixtures:
@@ -111,10 +111,20 @@ async def test_an_adapter_turn_without_a_usable_window_keeps_the_configured_one(
     client = await aiohttp_client(app)
     _on(provider, fake_ctx)
     frame = await _result_frame(client, fake_ctx, provider, {})
-    assert frame["context_window"] == CW                         # key absent
+    expected = None if provider == "codex" else CW
+    assert frame["context_window"] == expected
     for window in BAD:
         frame = await _result_frame(client, fake_ctx, provider, {"context_window": window})
-        assert frame["context_window"] == CW, repr(window)
+        assert frame["context_window"] == expected, repr(window)
+
+
+async def test_codex_warns_relative_to_its_own_window(aiohttp_client, fake_ctx, app, quiet_run, codex_on):
+    client = await aiohttp_client(app)
+    _on("codex", fake_ctx)
+    fake_ctx["context_warned"] = set()
+    frame = await _result_frame(client, fake_ctx, "codex", {"context_window": 258400, "context_tokens": 221473})
+    assert frame["context_warn_at"] == 193800 and frame["context_warn_red"] == 232560
+    assert frame["context_warn"] is True
 
 
 async def test_a_claude_turn_never_takes_the_window_from_its_event(aiohttp_client, fake_ctx, app, quiet_run):

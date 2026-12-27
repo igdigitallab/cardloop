@@ -1,6 +1,7 @@
 """Contract tests for the isolated Codex provider adapter."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -172,6 +173,8 @@ async def test_run_start_resume_usage_and_interrupt(monkeypatch, tmp_path):
     assert events[-1]["type"] == "result"
     assert events[-1]["thread_id"] == "thread-new-123"
     assert events[-1]["usage"]["total_tokens"] == 23
+    assert events[-2] == {"type": "context", "context_tokens": 23, "context_window": 200000,
+                          "context_warn_at": 150000, "context_warn_red": 180000}
     assert instance.closed is True
     assert (tmp_path / "codex_usage.jsonl").is_file()
 
@@ -183,6 +186,55 @@ async def test_run_start_resume_usage_and_interrupt(monkeypatch, tmp_path):
     assert resumed_instance.resumed["thread_id"] == "thread-existing-9"
     assert resumed_instance.resumed["sandbox"] == "read"
     assert resumed[-1]["thread_id"] == "thread-existing-9"
+
+
+def test_rollout_context_after_compaction_and_a_partial_write(tmp_path, monkeypatch):
+    home = tmp_path / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    sessions = home / "sessions"
+    sessions.mkdir(parents=True)
+    linked = tmp_path / "extra"
+    linked.symlink_to(sessions)
+    file = linked / "rollout-date-test-thread.jsonl"
+
+    def count(n):
+        return json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "last_token_usage": {"total_tokens": n}, "total_token_usage": {"total_tokens": 9_800_000},
+            "model_context_window": 258400}}}) + "\n"
+
+    file.write_text("x" * 550_000 + "\n" + count(245195) + count(24218) + count(True) + '{"type":')
+    thread = {"path": str(file)}
+    reading = codex_engine.thread_contexts({"test-thread": thread}, tmp_path)["test-thread"]
+    assert reading == {"context_tokens": 24218, "context_window": 258400,
+                       "context_warn_at": 193800, "context_warn_red": 232560}
+    assert codex_engine._thread_context("different-thread", thread)["context_tokens"] is None
+    elsewhere = tmp_path / file.name
+    elsewhere.write_text(count(11))
+    assert codex_engine._thread_context("test-thread", {"path": str(elsewhere)})["context_tokens"] is None
+
+
+def test_ledger_recovers_last_valid_reading_for_the_exact_thread(tmp_path):
+    rows = [
+        {"thread_id": "one", "total_tokens": 24218, "context_window": 258400},
+        {"thread_id": "one", "total_tokens": 221473, "context_window": 258400},
+        {"thread_id": "two", "total_tokens": 456, "context_window": 99000},
+        {"thread_id": "one", "total_tokens": 0},
+    ]
+    (tmp_path / "codex_usage.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    thread = {"tokenUsage": {"total": {"totalTokens": 33_089_513}}}
+    readings = codex_engine.thread_contexts(dict.fromkeys(("one", "two", "unknown"), thread), tmp_path)
+    assert readings["one"]["context_tokens"] == 221473
+    assert readings["two"]["context_window"] == 99000
+    assert readings["unknown"]["context_tokens"] is None
+
+
+def test_context_compaction_is_a_divider_live_and_on_reload():
+    item = _named("ContextCompactionThreadItem")
+    event = _named("ItemCompletedNotification", item=SimpleNamespace(root=item))
+    assert [e["type"] for e in codex_engine.normalize_notification(SimpleNamespace(payload=event))] == ["compact"]
+    history = {"thread": {"turns": [{"items": [{"type": "contextCompaction", "id": "c", "completedAtMs": 3000}]}]}}
+    assert codex_engine.history_messages(history) == [
+        {"role": "compact", "text": "", "tools": [], "uuid": "c", "ts": 3000}]
 
 
 @pytest.mark.asyncio
