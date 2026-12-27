@@ -210,3 +210,43 @@ def test_reset_clicked_in_an_open_chat_never_shows_an_older_session(logged_in_pa
     assert not shown_older, f"{len(shown_older)} of {len(seen)} polls showed the older session"
     # Once the reset lands, the ended session sits above the reset marker, whole.
     assert seen[-1] == [f"cur-q-{i:04d}" for i in range(20)] + [f"BREAK:{ended}"], seen[-1]
+
+
+def test_a_codex_thread_pages_back_into_claude_on_reload(logged_in_page, e2e_server):
+    """Only the Codex response is scripted. Earlier Claude pages come from the server."""
+    from urllib.parse import parse_qs, urlsplit
+    page = logged_in_page
+    sdk, pid = _sessions_dir(e2e_server, "e2e-switch-history")
+    old_sid = "old-claude-session"
+    _write(sdk / f"{old_sid}.jsonl", [(f"old-q-{i:04d}", f"old-a-{i:04d}") for i in range(70)],
+           datetime(2026, 10, 1, tzinfo=timezone.utc))
+
+    def history(route):
+        query = parse_qs(urlsplit(route.request.url).query)
+        if "session_id" in query:
+            assert query["session_id"] == [old_sid]
+            route.continue_()
+            return
+        if "before" in query:
+            assert query["codex_thread_id"] == ["new-thread"]
+        end = int(query.get("before", ["102"])[0])
+        rows = [{"role": "user", "text": f"codex-question-{i:04d}", "tools": [], "idx": i}
+                for i in range(max(0, end - 100), end)]
+        prev = {"session_id": old_sid, "provider": "claude", "next_provider": "codex",
+                "trigger": "manual", "carried": False, "available": True}
+        route.fulfill(json={"session_id": None, "provider": "codex", "codex_thread_id": "new-thread",
+                            "messages": rows, "prev_session": prev if end <= 100 else None})
+
+    page.route(f"**/api/projects/{pid}/session-history*", history)
+    open_project(page, "e2e-switch-history")
+    page.wait_for_selector("text=codex-question-0101")
+    _scroll_to_top_until(page, "old-q-0000")
+    assert "Claude → Codex" in page.locator(".chat-session-break").inner_text()
+    assert _feed_order(page) == [f"old-q-{i:04d}" for i in range(70)] + ["BREAK"]
+    assert page.locator(".chat-feed .chat-msg-user").count() == 172
+    page.reload()
+    page.wait_for_selector(".project-item")
+    open_project(page, "e2e-switch-history")
+    page.wait_for_selector("text=codex-question-0101")
+    _scroll_to_top_until(page, "old-q-0069")
+    assert page.locator(".chat-session-break").count() == 1

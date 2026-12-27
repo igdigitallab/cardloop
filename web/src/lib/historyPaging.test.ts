@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  breakReason, breakRow, continuesAfterReset, nextOlder, olderAfterHydrate, sinceFor,
+  breakReason, breakRow, continuesAfterReset, historyId, nextOlder, olderAfterHydrate, sinceFor,
   type PrevOf,
 } from './historyPaging'
 import type { ChatMessage, PrevSession } from '../types'
@@ -108,4 +108,19 @@ test('a break row says what reset the context', () => {
   assert.equal(row.role, 'session_break')
   assert.equal(row.ts, 1_790_000_000_000)
   assert.equal(row.sessionBreak?.next, 'S')
+})
+
+test('a Codex window keeps its own cursor across a switch and crosses into Claude', () => {
+  const sid = historyId({ provider: 'codex', codex_thread_id: 'T', session_id: null, messages: [] })
+  assert.equal(sid, 'T')
+  const p = prev('S', { provider: 'claude', next_provider: 'codex', trigger: 'manual' })
+  assert.equal(breakReason(p), 'Claude → Codex · Session reset by hand')
+  assert.equal(breakReason({ ...p, trigger: 'switch' }), 'Claude → Codex')
+  assert.deepEqual(nextOlder([], sid, 25, none), { kind: 'page', sid: 'T', before: 25 })
+  assert.deepEqual(nextOlder(range(0, 25, 'T'), sid, 25, links({ T: p })),
+    { kind: 'prev', from: 'T', prev: p })
+  // A bad link to the current thread cannot duplicate its window.
+  assert.equal(nextOlder([m(0, 'S'), breakRow(sid, p)], sid, 0, links({ S: prev('T') })), null)
+  assert.equal(historyId({ provider: 'grok', grok_session_id: 'G', session_id: null, messages: [] }), 'G')
+  assert.equal(historyId({ session_id: 'S', messages: [] }), 'S')
 })

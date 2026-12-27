@@ -682,7 +682,7 @@ def history_messages(thread_payload: dict) -> list[dict]:
                     out.append({"role": "user", "text": text, "tools": [], "uuid": item.get("id")})
             elif kind == "agentMessage" and item.get("text"):
                 out.append({"role": "assistant", "text": item["text"], "tools": [], "uuid": item.get("id")})
-    return out[-100:]
+    return out  # session-history pages these after filtering service messages
 
 
 async def list_threads(*, cwd: str | None = None, limit: int = 30, search_term: str | None = None) -> list[dict]:

@@ -60,7 +60,7 @@ import { t } from '../i18n'
 import { setAppBusy } from '../lib/appBusy'
 import { isLocalCliCommand } from '../localCommands'
 import {
-  OLDER_PAGE, OLDER_TRIGGER_PX, breakReason, breakRow, continuesAfterReset, nextOlder, olderAfterHydrate,
+  OLDER_PAGE, OLDER_TRIGGER_PX, breakReason, breakRow, continuesAfterReset, historyId, nextOlder, olderAfterHydrate,
   sinceFor,
 } from '../lib/historyPaging'
 import { streamErrorText } from '../lib/streamErrors'
@@ -790,7 +790,7 @@ const SessionBreakRow = memo(function SessionBreakRow({ prev }: { prev: PrevSess
       <div className="chat-session-break-body">
         <span>
           {breakReason(prev)} · {prev.carried ? 'context reset, handoff summary carried over' : 'context reset, nothing carried over'}
-          {!prev.available && ' · the earlier transcript is no longer on disk'}
+          {!prev.available && ' · the earlier transcript is unavailable'}
         </span>
         {prev.handoff && (
           <button className="chat-board-event-btn" onClick={() => setOpen(o => !o)} aria-expanded={open}>
@@ -1608,7 +1608,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const activeSessionIdRef = useRef<string | null>(null)
   useEffect(() => {
     const chat = chats.find(c => c.id === effectiveChatId)
-    activeSessionIdRef.current = chat?.session_id ?? null
+    // A switched chat retains Claude's id for switching back. Supplying it explicitly
+    // here would select the Claude reader even when another provider is active.
+    activeSessionIdRef.current = isAdapterProvider(chat?.provider) ? null : chat?.session_id ?? null
   }, [chats, effectiveChatId])
 
   // Always-fresh active chat id. A send may outlive a tab switch (the POST stream is
@@ -1632,6 +1634,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   }, [])
   // Session and first position of the last hydrated window — the cursor for the next page.
   const historySessionRef = useRef<string | null>(null)
+  const historyProviderRef = useRef<Provider>('claude')
   const windowStartRef = useRef<number | null>(null)
   // `prev_session` of every session whose first message the feed has reached ('' = the chat has
   // no session yet): where scrolling back crosses a context reset.
@@ -2248,18 +2251,22 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   // Record a freshly hydrated history window: its session and first position, and drop the
   // scroll-back pages that no longer sit directly above it.
   const adoptHistoryWindow = useCallback((res: SessionHistoryResponse) => {
-    const sid = res.session_id ?? null
+    const sid = historyId(res)
+    historyProviderRef.current = res.provider ?? 'claude'
     setForgetFromMs(typeof res.forget_from_ms === 'number' ? res.forget_from_ms : null)
     // An empty window starts at the session's first message.
     const first = res.messages.length ? res.messages[0].idx : 0
     const start = typeof first === 'number' ? first : null
     if (start === 0) prevOfRef.current.set(sid ?? '', res.prev_session ?? null)
-    const same = (sid != null && sid === historySessionRef.current)
-      || continuesAfterReset(olderRef.current, historySessionRef.current, res.prev_session)
+    const continued = continuesAfterReset(olderRef.current, historySessionRef.current, res.prev_session)
+    const same = (sid != null && sid === historySessionRef.current) || continued
     historySessionRef.current = sid
     windowStartRef.current = start
     const kept = olderAfterHydrate(olderRef.current, start, same)
-    if (kept !== olderRef.current) setOlder(kept)
+    if (continued && kept.length && res.prev_session) {
+      // The operator may have switched providers between the reset and the first turn.
+      setOlder([...kept.slice(0, -1), breakRow(sid, res.prev_session)])
+    } else if (kept !== olderRef.current) setOlder(kept)
   }, [setOlder])
 
   // Fetch what sits above everything shown and prepend it: the next page of the topmost session,
@@ -2269,25 +2276,34 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     const step = nextOlder(olderRef.current, historySessionRef.current, windowStartRef.current, prevOf)
     if (!step) return
     const sid = step.kind === 'page' ? step.sid : step.prev.session_id
+    const provider = step.kind === 'prev' ? step.prev.provider ?? 'claude'
+      : olderRef.current[0]?.sessionProvider ?? historyProviderRef.current
     const windowSid = historySessionRef.current
     const topBefore = olderRef.current[0]?.id
     loadingOlderRef.current = true
     setLoadingOlder(true)
     const req = step.kind === 'prev' && !step.prev.available
       ? Promise.resolve(null)
-      : api.sessionHistory(projectId, sid, undefined, undefined,
+      : api.sessionHistory(projectId, isAdapterProvider(provider) ? undefined : sid, undefined, { provider, id: sid },
         step.kind === 'page' ? { before: step.before, limit: OLDER_PAGE } : { limit: OLDER_PAGE })
     req
+      .catch(err => {
+        // A missing adapter thread is only discovered when its reader opens it. Stop at
+        // the divider so the short-feed effect cannot repeatedly request a missing thread.
+        if (step.kind === 'prev' && isAdapterProvider(provider) && [400, 502].includes(err?.status)) return null
+        throw err
+      })
       .then(res => {
         // A hydrate may have switched the session or replaced the pages while this was in flight.
         if (historySessionRef.current !== windowSid || olderRef.current[0]?.id !== topBefore) return
-        if (res && res.session_id !== sid) return
+        if (res && (historyId(res) !== sid || (res.provider ?? 'claude') !== provider)) return
         if (res && (!res.messages.length || res.messages[0].idx === 0)) {
           prevOfRef.current.set(sid, res.prev_session ?? null)
         }
         const page = res ? histToMessages(res.messages, sid !== windowSid ? sid : undefined)
-          .map(row => ({ ...row, sid })) : []
-        const rows = step.kind === 'prev' ? [...page, breakRow(step.from, step.prev)] : page
+          .map(row => ({ ...row, sid, sessionProvider: provider })) : []
+        const rows = step.kind === 'prev'
+          ? [...page, breakRow(step.from, res ? step.prev : { ...step.prev, available: false })] : page
         if (!rows.length) return
         const feed = feedRef.current
         olderAnchorRef.current = feed ? { height: feed.scrollHeight, top: feed.scrollTop } : null
@@ -5221,7 +5237,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                     )}
                     {/* spec-073: file undo — user messages loaded from history carry the
                         checkpoint uuid; rewind restores files to before this message ran. */}
-                    {msg.uuid && canRewindFiles && (
+                    {msg.uuid && canRewindFiles && (!msg.sid || msg.sid === historySessionRef.current) && (
                       <div className="msg-actions">
                         <RewindButton projectId={project.id} messageUuid={msg.uuid} />
                       </div>

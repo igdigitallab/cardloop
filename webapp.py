@@ -12749,6 +12749,7 @@ async def api_project_chats_patch(req: web.Request) -> web.Response:
                          "project_pinned": _proj_backend},
                         status=409,
                     )
+            _mark_provider_switch(chat, new_chat)
             idx = next(i for i, c in enumerate(entry["chats"]) if c["id"] == chat_id)
             entry["chats"][idx] = new_chat
             chat = new_chat
@@ -13549,7 +13550,10 @@ def _forget_lineage(ctx: dict, provider: str, session_id: str, with_ts: bool = F
         except (OSError, ValueError):
             links = {}
         for sid, rec in (links.items() if isinstance(links, dict) else []):
-            if isinstance(rec, dict) and rec.get("prev") == session_id:
+            # A feed link across providers is not evidence of a copied summary. Actual
+            # deliveries (including adapter rotations) come from session_lineage below.
+            if (isinstance(rec, dict) and rec.get("prev") == session_id
+                    and rec.get("provider", "claude") == rec.get("prev_provider", "claude") == "claude"):
                 seen.add(("claude", sid))
                 row = {"provider": "claude", "session_id": sid, "kind": "rotate",
                        "title": str(labels.get(sid) or "")}
@@ -13931,9 +13935,10 @@ async def api_project_set_session(req: web.Request) -> web.Response:
             _ss_active = _find_chat(_ss_data.get(project["id"]) or {})
             if _ss_active is not None:
                 _session_provider = _chat_provider(_ss_active)
-                if _session_provider == "claude" and _ss_active.get("session_id"):
+                ended = providers.get(_session_provider).resume_id(_ss_active)
+                if ended:
                     _ss_active["rotated_from"] = _rotation_mark(
-                        _ss_active["session_id"], "new", None, False)
+                        ended, "new", None, False, _session_provider)
                 # Each provider clears ITS OWN continuity id (Claude's session_id, Codex's
                 # thread, Grok's session) — never another provider's.
                 _ss_active[providers.get(_session_provider).continuity_field] = None
@@ -13973,6 +13978,7 @@ async def api_project_set_session(req: web.Request) -> web.Response:
                     return _active_chat_changed_response()
                 if _sr_active is not None:
                     _sr_active["codex_thread_id"] = session_id
+                    _sr_active.pop("rotated_from", None)
                     _save_chats(ctx, _sr_data)
             return web.json_response({"active": session_id, "provider": "codex"})
         if _session_provider == "grok":
@@ -13993,6 +13999,7 @@ async def api_project_set_session(req: web.Request) -> web.Response:
                     return _active_chat_changed_response()
                 if _sr_active is not None:
                     _sr_active[providers.get("grok").continuity_field] = session_id
+                    _sr_active.pop("rotated_from", None)
                     _save_chats(ctx, _sr_data)
             print(f"[grok] {_sk}: resumed session {session_id[:8]}")
             return web.json_response({"active": session_id, "provider": "grok"})
@@ -14350,6 +14357,12 @@ def _session_history_scan(jsonl_path: Path, limit: int = 100,
                         msgs.append(m)
     except OSError:
         pass
+    return _page_messages(msgs, limit, around_uuid, around_ts, before, since)
+
+
+def _page_messages(msgs: list[dict], limit: int, around_uuid: "str | None", around_ts: "int | None",
+                   before: "int | None", since: "int | None") -> list[dict]:
+    """Apply the feed cursors to a reader that returns its messages in memory."""
     for i, m in enumerate(msgs):
         m["idx"] = i
     if before is not None:
@@ -14378,29 +14391,50 @@ _prev_infer_miss: set[str] = set()
 
 
 def _rotation_mark(session_id: str, trigger: str, context_tokens: "int | None",
-                   handoff: bool) -> dict:
-    return {"session_id": session_id, "at": time.time(), "trigger": trigger,
+                   handoff: bool, provider: str = "claude") -> dict:
+    return {"session_id": session_id, "provider": provider, "at": time.time(), "trigger": trigger,
             "context_tokens": context_tokens, "handoff": bool(handoff)}
 
 
-def _bind_rotation(ctx: dict, chat: dict, new_sid: "str | None", fresh: bool) -> None:
-    """At a Claude turn's write-back, with the chat record about to be saved: the first session a
+def _mark_provider_switch(old: dict, new: dict) -> None:
+    """A switch into a fresh thread continues the feed, without replaying it to the model."""
+    source, target = _chat_provider(old), _chat_provider(new)
+    if source == target:
+        return
+    if providers.get(target).resume_id(new):
+        # Resuming an existing thread keeps its own ancestry. Never link it back to itself.
+        new.pop("rotated_from", None)
+        return
+    ended = providers.get(source).resume_id(old)
+    if ended:
+        new["rotated_from"] = _rotation_mark(ended, "switch", None, False, source)
+    # If the operator reset first, the reset already marked the last populated session.
+
+
+def _bind_rotation(ctx: dict, chat: dict, new_sid: "str | None", fresh: bool,
+                   provider: str = "claude", delivered: bool = False) -> None:
+    """At a turn's write-back, with the chat record about to be saved: the first session a
     reset chat starts is linked to the one the reset ended, and the mark is gone, so it can never
     attach to a later session. A resumed turn (not `fresh`) leaves the mark alone."""
     mark = chat.get("rotated_from")
-    if not isinstance(mark, dict) or not fresh or not new_sid:
+    if not isinstance(mark, dict) or not fresh or not new_sid or _chat_provider(chat) != provider:
         return
     chat.pop("rotated_from", None)
     prev = mark.get("session_id")
     if not prev or prev == new_sid:
         return
     try:
-        if mark.get("handoff"):
+        source = mark.get("provider", "claude")
+        # An armed Claude summary does not travel to an adapter. Adapter handoffs are
+        # recorded by _pop_delivered_handoff, independently of this display link.
+        claude_summary = source == provider == "claude" and bool(mark.get("handoff"))
+        if claude_summary:
             _session_lineage.record(ctx["DATA"], kind="rotate", from_provider="claude",
                                     from_session=prev, to_provider="claude", to_session=new_sid)
         _session_links.put(ctx["DATA"], new_sid, {
             "prev": prev, "trigger": mark.get("trigger"), "at": mark.get("at"),
-            "context_tokens": mark.get("context_tokens"), "handoff": bool(mark.get("handoff")),
+            "provider": provider, "prev_provider": source,
+            "context_tokens": mark.get("context_tokens"), "handoff": claude_summary or delivered,
             "inferred": False})
         print(f"[session] link {new_sid[:8]} <- {prev[:8]} ({mark.get('trigger')})")
     except Exception as exc:
@@ -14524,20 +14558,50 @@ def _infer_prev_session(sessions_dir: Path, sid: str, jsonl: Path, handoff: str)
 
 
 def _prev_session_payload(ctx: dict, sessions_dir: Path, rec: dict,
-                          handoff: "str | None") -> "dict | None":
-    prev = rec.get("prev") or rec.get("session_id")
-    if not prev or prev != Path(prev).name or prev in (".", ".."):
+                          handoff: "str | None", provider: str = "claude") -> "dict | None":
+    # A pending mark names the old provider. In a permanent link, provider is the new one.
+    linked = "prev" in rec
+    prev = rec.get("prev") if linked else rec.get("session_id")
+    source = rec.get("prev_provider" if linked else "provider", "claude")
+    if (not isinstance(prev, str) or not prev or prev != Path(prev).name or prev in (".", "..")
+            or not _is_registered_provider(source) or (linked and rec.get("provider", "claude") != provider)):
         return None
+    available = ((sessions_dir / f"{prev}.jsonl").is_file() if source == "claude"
+                 else bool(providers.get(source).enabled()))
     return {
         "session_id": prev,
+        **({"provider": source, "next_provider": provider} if source != "claude" or provider != "claude" else {}),
         "trigger": rec.get("trigger"),
         "at": rec.get("at"),
         "context_tokens": rec.get("context_tokens"),
-        "carried": bool(handoff) or bool(rec.get("handoff")),
+        "carried": bool(handoff) or (bool(rec.get("handoff")) and (linked or source == provider)),
         "handoff": handoff,
         "label": _load_session_labels(ctx).get(prev),
-        "available": (sessions_dir / f"{prev}.jsonl").is_file(),
+        "available": available,
     }
+
+
+def _adapter_predecessor(ctx: dict, cwd: str, chat: "dict | None", provider: str,
+                         sid: "str | None", created: "int | None") -> "dict | None":
+    rec = _session_links.get(ctx["DATA"], sid) if sid else None
+    if rec is None and chat and _chat_provider(chat) == provider and providers.get(provider).resume_id(chat) == sid:
+        mark = chat.get("rotated_from")
+        if isinstance(mark, dict):
+            if not sid:
+                rec = mark
+            elif (provider == "codex" and "provider" not in mark and not chat.get("session_id")
+                  and isinstance(created, (float, int)) and isinstance(mark.get("at"), (float, int))
+                  and created >= int(mark["at"])):
+                # Older builds left a Claude reset on the chat after the first Codex turn.
+                # Only recover the bound thread, never a search hit or a pre-existing thread.
+                rec = {"prev": mark.get("session_id"), "provider": provider, "prev_provider": "claude",
+                       "at": mark["at"], "trigger": mark.get("trigger"), "context_tokens": mark.get("context_tokens"),
+                       "handoff": False, "inferred": True}
+                try:
+                    _session_links.put(ctx["DATA"], sid, rec)
+                except OSError as exc:
+                    print(f"[session] could not cache recovered link for {sid[:8]}: {exc!r}")
+    return _prev_session_payload(ctx, _sdk_sessions_dir(cwd), rec, None, provider) if rec else None
 
 
 def _prev_session_info(ctx: dict, cwd: str, sid: str) -> "dict | None":
@@ -14630,80 +14694,6 @@ async def api_project_session_history(req: web.Request) -> web.Response:
 
     chats_entry = _load_chats(ctx).get(project["id"], {})
     active_chat = _find_chat(chats_entry)
-    explicit_codex_thread = req.rel_url.query.get("codex_thread_id", "")
-    # spec-095 P3: a Grok session is read from its files on disk (no agent process). An explicit
-    # `grok_session_id` wins, like the Codex id below; otherwise the active chat's own provider.
-    explicit_grok_session = req.rel_url.query.get("grok_session_id", "")
-    if explicit_grok_session or (not explicit_codex_thread and _chat_provider(active_chat) == "grok"):
-        grok_sid = explicit_grok_session or providers.get("grok").resume_id(active_chat)
-        if not grok_sid:
-            return web.json_response({
-                "messages": [], "session_id": None, "grok_session_id": None,
-                "provider": "grok", "context_tokens": 0,
-            })
-        try:
-            messages, info = await _grok_session_messages(ctx, project["cwd"], grok_sid)
-        except ValueError:  # the reader validates the id's shape and the cwd before any path join
-            return web.json_response({"error": "invalid grok_session_id"}, status=400)
-        except Exception as exc:
-            return web.json_response({"error": f"Grok history unavailable: {exc}"}, status=502)
-        return web.json_response({
-            "messages": messages, "session_id": None,
-            "grok_session_id": grok_sid, "provider": "grok",
-            "context_tokens": info.get("context_tokens") or 0,
-            "context_window": info.get("context_window"),
-            "last_cache_hit_pct": None,
-        })
-    if explicit_codex_thread or _chat_provider(active_chat) == "codex":
-        thread_id = explicit_codex_thread or (active_chat or {}).get("codex_thread_id")
-        if not thread_id:
-            return web.json_response({
-                "messages": [], "session_id": None, "codex_thread_id": None,
-                "provider": "codex", "context_tokens": 0,
-            })
-        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", thread_id):
-            return web.json_response({"error": "invalid codex_thread_id"}, status=400)
-        try:
-            payload = await _codex.read_thread(thread_id)
-            messages = _history_messages_for_display(_codex.history_messages(payload))
-            thread = payload.get("thread") or {}
-            usage = thread.get("tokenUsage") or {}
-            total = usage.get("total") or {}
-            return web.json_response({
-                "messages": messages, "session_id": None,
-                "codex_thread_id": thread_id, "provider": "codex",
-                "context_tokens": total.get("totalTokens", 0),
-                "context_window": usage.get("modelContextWindow"),
-                "last_cache_hit_pct": None,
-            })
-        except Exception as exc:
-            return web.json_response({"error": f"Codex history unavailable: {exc}"}, status=502)
-
-    # Resolve the session to read: explicit ?session_id wins; otherwise prefer the active
-    # chat from chats.json (spec-037 source of truth), then the legacy ctx["sessions"] mirror.
-    # Reading legacy-only returned EMPTY history for any project whose mirror was stale (a run
-    # then a restart) even though chats.json + the transcript were intact — history "vanished".
-    session_key = (project.get("session_key") or project.get("tg_thread", ""))
-    sid = (req.rel_url.query.get("session_id", "")
-           or _active_chat_session_id(ctx, project["id"])
-           or ctx["sessions"].get(session_key))
-    if not sid:
-        # A chat just reset has no session yet; the one the reset ended is still above it.
-        _mark = (active_chat or {}).get("rotated_from")
-        prev_session = (_prev_session_payload(ctx, _sdk_sessions_dir(project["cwd"]), _mark, None)
-                        if isinstance(_mark, dict) else None)
-        # Spec-043 C: explicit context_tokens:0 so the frontend can distinguish
-        # "fresh session (known zero)" from "no data yet (null/missing)".
-        return web.json_response({"messages": [], "session_id": None, "context_tokens": 0,
-                                  "last_cache_hit_pct": None, "prev_session": prev_session})
-    # Sanitise (basename-only)
-    if sid != Path(sid).name or sid in (".", ".."):
-        return web.json_response({"error": "invalid session_id"}, status=400)
-
-    jsonl = _sdk_sessions_dir(project["cwd"]) / f"{sid}.jsonl"
-    if not jsonl.is_file():
-        return web.json_response({"messages": [], "session_id": sid})
-
     # spec-079: opening a search hit asks for the window around the matched message
     # rather than the tail. Both anchors are optional and a miss degrades to the tail.
     around_uuid = req.rel_url.query.get("around_uuid") or None
@@ -14722,6 +14712,94 @@ async def api_project_session_history(req: web.Request) -> web.Response:
 
     before, since = _int_arg("before"), _int_arg("since")
     limit = min(max(_int_arg("limit") or 100, 1), _HISTORY_PAGE_MAX)
+
+    def _adapter_page(provider: str, sid: "str | None", messages: list[dict], created=None) -> dict:
+        page = _page_messages(messages, limit, around_uuid, around_ts, before, since)
+        result = {"messages": page}
+        if not page or page[0]["idx"] == 0:
+            prev = _adapter_predecessor(ctx, project["cwd"], active_chat, provider, sid, created)
+            if prev:
+                result["prev_session"] = prev
+        return result
+
+    # An explicit id selects its own reader, even when the active chat is on another provider.
+    # Search peeks can send both a generic session_id and the adapter's own id.
+    explicit_codex_thread = req.rel_url.query.get("codex_thread_id", "")
+    explicit_grok_session = req.rel_url.query.get("grok_session_id", "")
+    explicit_claude = req.rel_url.query.get("session_id", "")
+    reader = ("grok" if explicit_grok_session else "codex" if explicit_codex_thread else
+              "claude" if explicit_claude else _chat_provider(active_chat))
+    if reader == "grok":
+        grok_sid = explicit_grok_session or providers.get("grok").resume_id(active_chat)
+        if not grok_sid:
+            return web.json_response({
+                **_adapter_page("grok", None, []), "session_id": None, "grok_session_id": None,
+                "provider": "grok", "context_tokens": 0,
+            })
+        try:
+            messages, info = await _grok_session_messages(ctx, project["cwd"], grok_sid,
+                                                           limit=_grok_history.MAX_LIMIT)
+        except ValueError:  # the reader validates the id's shape and the cwd before any path join
+            return web.json_response({"error": "invalid grok_session_id"}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": f"Grok history unavailable: {exc}"}, status=502)
+        return web.json_response({
+            **_adapter_page("grok", grok_sid, messages), "session_id": None,
+            "grok_session_id": grok_sid, "provider": "grok",
+            "context_tokens": info.get("context_tokens") or 0,
+            "context_window": info.get("context_window"),
+            "last_cache_hit_pct": None,
+        })
+    if reader == "codex":
+        thread_id = explicit_codex_thread or (active_chat or {}).get("codex_thread_id")
+        if not thread_id:
+            return web.json_response({
+                **_adapter_page("codex", None, []), "session_id": None, "codex_thread_id": None,
+                "provider": "codex", "context_tokens": 0,
+            })
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", thread_id):
+            return web.json_response({"error": "invalid codex_thread_id"}, status=400)
+        try:
+            payload = await _codex.read_thread(thread_id)
+            messages = _history_messages_for_display(_codex.history_messages(payload))
+            thread = payload.get("thread") or {}
+            usage = thread.get("tokenUsage") or {}
+            total = usage.get("total") or {}
+            return web.json_response({
+                **_adapter_page("codex", thread_id, messages, thread.get("createdAt")), "session_id": None,
+                "codex_thread_id": thread_id, "provider": "codex",
+                "context_tokens": total.get("totalTokens", 0),
+                "context_window": usage.get("modelContextWindow"),
+                "last_cache_hit_pct": None,
+            })
+        except Exception as exc:
+            return web.json_response({"error": f"Codex history unavailable: {exc}"}, status=502)
+
+    # Resolve the session to read: explicit ?session_id wins; otherwise prefer the active
+    # chat from chats.json (spec-037 source of truth), then the legacy ctx["sessions"] mirror.
+    # Reading legacy-only returned EMPTY history for any project whose mirror was stale (a run
+    # then a restart) even though chats.json + the transcript were intact — history "vanished".
+    session_key = (project.get("session_key") or project.get("tg_thread", ""))
+    # A reset or switch to a fresh Claude session is authoritative even if the flat
+    # mirror still points at an older chat.
+    _mark = (active_chat or {}).get("rotated_from")
+    sid = (explicit_claude or _active_chat_session_id(ctx, project["id"])
+           or (None if _mark else ctx["sessions"].get(session_key)))
+    if not sid:
+        # A chat just reset has no session yet; the one the reset ended is still above it.
+        prev_session = (_prev_session_payload(ctx, _sdk_sessions_dir(project["cwd"]), _mark, None)
+                        if isinstance(_mark, dict) else None)
+        # Spec-043 C: explicit context_tokens:0 so the frontend can distinguish
+        # "fresh session (known zero)" from "no data yet (null/missing)".
+        return web.json_response({"messages": [], "session_id": None, "context_tokens": 0,
+                                  "last_cache_hit_pct": None, "prev_session": prev_session})
+    # Sanitise (basename-only)
+    if sid != Path(sid).name or sid in (".", ".."):
+        return web.json_response({"error": "invalid session_id"}, status=400)
+
+    jsonl = _sdk_sessions_dir(project["cwd"]) / f"{sid}.jsonl"
+    if not jsonl.is_file():
+        return web.json_response({"messages": [], "session_id": sid})
 
     # Both read the transcript (hundreds of MB for a long session): off the event loop. The
     # session before this one is looked up only once the feed reaches this one's first message.
@@ -15952,9 +16030,8 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                                     )
                                     if _wc is not None:
                                         _wc[spec.continuity_field] = _new_id
-                                        if spec.is_default:
-                                            _bind_rotation(ctx, _wc, _new_id,
-                                                           fresh=resume_id is None)
+                                        _bind_rotation(ctx, _wc, _new_id, fresh=resume_id is None,
+                                                       provider=spec.name, delivered=bool(_q_handoff_sent))
                                         # spec-092 P2: the engine answered — only now is the
                                         # handoff proven delivered (same rule as the direct
                                         # path; clearing at injection time would lose it on a
@@ -17244,9 +17321,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
                                     )
                                     if _cb_chat is not None:
                                         _cb_chat[_spec.continuity_field] = _new_id
-                                        if _spec.is_default:
-                                            _bind_rotation(ctx, _cb_chat, _new_id,
-                                                           fresh=resume_sid is None)
+                                        _bind_rotation(ctx, _cb_chat, _new_id, fresh=resume_sid is None,
+                                                       provider=_spec.name, delivered=bool(_delivered_handoff))
                                         # spec-092 P2: the engine answered and returned an
                                         # id — that, and nothing earlier, is proof the
                                         # handoff was actually delivered. Now it can go.
@@ -17849,7 +17925,7 @@ async def _adapter_rotation_source(ctx: dict, project: dict, spec: "providers.Pr
         return rows
     if spec.name == "codex":
         payload = await _codex.read_thread(session_id)
-        return _history_messages_for_display(_codex.history_messages(payload))
+        return _history_messages_for_display(_codex.history_messages(payload)[-100:])
     return None
 
 
@@ -17886,6 +17962,7 @@ async def _rotate_adapter_chat(ctx: dict, project: dict, session_key: str, do_ha
         target = next((c for c in entry.get("chats", []) if c.get("id") == chat.get("id")), None)
         if target is not None:
             target[spec.continuity_field] = None
+            target["rotated_from"] = _rotation_mark(session_id, trigger, context_tokens, bool(text), spec.name)
             if text:
                 target["runtime_handoff"] = {
                     "text": text, "created_at": time.time(),

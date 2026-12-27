@@ -59,8 +59,8 @@ async def test_history_codex_active_chat_shape(aiohttp_client, fake_ctx, app, co
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history", headers=_auth(fake_ctx))
     assert resp.status == 200
     assert await resp.json() == {
-        "messages": [{"role": "user", "text": "hi", "tools": []},
-                     {"role": "assistant", "text": "<system-reminder>kept</system-reminder>", "tools": []}],
+        "messages": [{"role": "user", "text": "hi", "tools": [], "idx": 0},
+                     {"role": "assistant", "text": "<system-reminder>kept</system-reminder>", "tools": [], "idx": 1}],
         "session_id": None, "codex_thread_id": "thread-abc12345", "provider": "codex",
         "context_tokens": 321, "context_window": 9000, "last_cache_hit_pct": None,
     }

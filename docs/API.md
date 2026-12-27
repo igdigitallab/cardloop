@@ -219,14 +219,21 @@ Global prompt templates stored in `data/prompts.json` (not in git). Supports cat
 Claude history is read from SDK transcripts under `~/.claude`. For an active Codex chat,
 the same endpoints use native Codex `thread_list`/`thread_read` data instead; for an active Grok
 chat they read Grok's session files under its own home (no agent process, works with
-`GROK_ENABLED=false`). The identifiers and histories are never mixed.
+`GROK_ENABLED=false`). Each request reads one provider's own transcript.
+
+`session-history` returns the last 100 rows by default. Each row's `idx` is its position in
+this session. Pass `before=N` for the page preceding N or `since=N` to refresh the tail from N.
+At the first row or immediately after a reset, `prev_session` can name the preceding session,
+including across a switch to a fresh provider thread. Read it with its own provider's query
+parameter. A missing `prev_session.provider` means Claude. This link is for display only.
+The model receives a summary only through the separate handoff flow.
 
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
 | `GET` | `/api/projects/{id}/sessions` | List SDK sessions for project — `[{id, preview, ts}, ...]`. Grok chat: `{sessions:[{session_id, grok_session_id, provider:"grok", last_used, label, preview, message_count, context_tokens:null, is_active}], provider:"grok"}` — `message_count` is approximate or `null`; a failed read is `{sessions:[], provider:"grok", error}` | Yes |
 | `POST` | `/api/projects/{id}/sessions/{sid}/label` | Set human-readable label on a session | Yes |
 | `POST` | `/api/projects/{id}/session` | Switch active session — `{"action":"new\|resume", "session_id":"..."}`. 409 if project is busy. On a Grok chat `new` clears `grok_session_id` and `resume` needs a real session of THIS project's directory (`400 invalid Grok session id` / `400 session not found`) | Yes |
-| `GET` | `/api/projects/{id}/session-history` | Active provider history. Accepts `session_id` for Claude, `codex_thread_id` for Codex or `grok_session_id` for Grok (an explicit id wins over the chat's own; an explicit `codex_thread_id` beats an active Grok chat). Grok answer: `{messages, session_id:null, grok_session_id, provider:"grok", context_tokens, context_window}`; at most 100 rows, no timestamps; every `user` row carries `verified` (true only if the text matches a prompt this cockpit sent — see Grok below); no id → `messages:[]`, `grok_session_id:null`. `400 invalid grok_session_id`, `502 Grok history unavailable: …` | Yes |
+| `GET` | `/api/projects/{id}/session-history` | Active provider history. Accepts `session_id` for Claude, `codex_thread_id` for Codex or `grok_session_id` for Grok (an explicit id wins over the chat's own; an explicit `codex_thread_id` beats an active Grok chat). Grok answer: `{messages, session_id:null, grok_session_id, provider:"grok", context_tokens, context_window}`; 100 rows by default, no timestamps; every `user` row carries `verified` (true only if the text matches a prompt this cockpit sent — see Grok below); no id → `messages:[]`, `grok_session_id:null`. `400 invalid grok_session_id`, `502 Grok history unavailable: …` | Yes |
 | `GET` | `/api/search` | `?q=…&limit=30[&project=id]` — ranked hits across chat/timeline/board plus live Codex and Grok session hits. A Grok hit is `{project_id, project_name, source:"chat", provider:"grok", ts, snippet, ref:{grok_session_id, provider:"grok"}}`; Grok is scanned per project the gate allows, with a 2.5 s wall-clock budget, only while `GROK_ENABLED=true` | Yes |
 | `GET` | `/api/projects/{id}/session-context` | Current session context summary (Feature A — context read) | Yes |
 

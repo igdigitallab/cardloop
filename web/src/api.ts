@@ -635,7 +635,7 @@ export const api = {
   // `continuity` (spec-095) names ONE thread of a non-default provider — a Codex thread or a
   // Grok session — by provider + its own resume id; `continuityQuery` owns the wire names so no
   // call site spells `codex_thread_id` / `grok_session_id` itself. Claude's id is `sessionId`.
-  // `page` pages a Claude feed by message position (HistoryMessage.idx): `before` = the `limit`
+  // `page` pages a session by message position (HistoryMessage.idx): `before` = the `limit`
   // messages just above that one (scrolling back), `since` = that message to the end.
   sessionHistory: (id: string, sessionId?: string, anchor?: { uuid?: string; ts?: number },
                    continuity?: { provider?: string; id?: string | null },

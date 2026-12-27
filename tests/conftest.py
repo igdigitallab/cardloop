@@ -85,6 +85,8 @@ def _one_codex_account(monkeypatch, tmp_path_factory):
     import codex_accounts
     path = tmp_path_factory.mktemp("codex-accounts") / "codex_accounts.json"
     monkeypatch.setattr(codex_accounts, "_state_path", lambda: path)
+    # The residue reader also enumerates homes no longer present in the registry.
+    monkeypatch.setenv("CODEX_ACCOUNTS_DIR", str(path.parent / "homes"))
 
 
 @pytest.fixture

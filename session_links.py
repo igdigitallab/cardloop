@@ -1,13 +1,13 @@
-"""Which Claude session a chat's session continued from, after its context was reset.
+"""Which session a chat continued from after a reset or a switch to a new provider thread.
 
 A rotation (↺, auto-rotation at the context limit, or "New session") clears a chat's session id;
 the next turn starts a session the SDK names only once it answers. The chat feed reads one
 transcript per session, so without a record of the predecessor it ends at the reset.
 
-`data/session_links.json` maps a session id to {prev, trigger, at, context_tokens, handoff,
+`data/session_links.json` maps a session id to {prev, provider, prev_provider, trigger, at, context_tokens, handoff,
 inferred}: written when the first turn of a fresh session names it (see webapp._bind_rotation),
 or when the predecessor of an older session is recognised from its handoff (inferred=true).
-Session ids are SDK UUIDs, unique across projects, so the map is flat.
+Absent provider fields mean Claude. Session ids are UUIDs, so the map is flat.
 
 Thread-safe; reads are cached until the file changes.
 """

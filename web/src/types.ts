@@ -779,7 +779,7 @@ export interface HistoryMessage {
   uuid?: string | null
   /** epoch ms from the transcript line's ISO timestamp — rendered next to the copy/save actions. */
   ts?: number | null
-  /** Position in the whole Claude feed; never changes (append-only), so it is the paging cursor. */
+  /** Position in this session's feed, used as the paging cursor. */
   idx?: number
   /** The row holds nothing but progress notes (commentary between tool calls). */
   note?: boolean
@@ -812,9 +812,12 @@ export interface SessionHistoryResponse {
 /** A chat session's predecessor across a context reset (GET session-history `prev_session`). */
 export interface PrevSession {
   session_id: string
+  /** Absent on legacy Claude-to-Claude links. */
+  provider?: Provider
+  next_provider?: Provider
   /** What reset the context: auto-rotation, ↺ by hand, "New session"; null when recognised from
    *  an older session's handoff rather than recorded at the reset. */
-  trigger: 'auto' | 'manual' | 'new' | null
+  trigger: 'auto' | 'manual' | 'new' | 'switch' | null
   /** Unix seconds of the reset, when recorded. */
   at: number | null
   /** Context size that triggered an auto-rotation. */
@@ -862,6 +865,7 @@ export interface ChatMessage {
   idx?: number
   /** Scroll-back rows only: the session the row was read from. */
   sid?: string
+  sessionProvider?: Provider
   /** role === 'session_break': the reset between `prev` and the session after it (`next`,
    *  null while that session has no id yet). */
   sessionBreak?: { prev: PrevSession; next: string | null }

@@ -11,7 +11,13 @@
 // context reset: a `session_break` row marks the reset, the previous session's pages go above it,
 // and so on back. Every scroll-back row carries the session it came from (`sid`); the rows after
 // the last break belong to the window's own session.
-import type { ChatMessage, PrevSession } from '../types'
+import type { ChatMessage, PrevSession, SessionHistoryResponse } from '../types'
+import { continuityId, providerShort } from './providers'
+
+/** Each history reader returns its own id. An adapter's session_id is always null. */
+export function historyId(res: SessionHistoryResponse): string | null {
+  return continuityId({ ...res })
+}
 
 export const OLDER_PAGE = 100
 
@@ -34,16 +40,17 @@ function lastBreak(older: ChatMessage[]): number {
 
 function crossInto(from: string | null, older: ChatMessage[], prevOf: PrevOf): OlderStep {
   const prev = prevOf(from)
-  if (!prev) return null
+  if (!prev || prev.session_id === from) return null
   // A link back into a session already on screen would loop forever.
-  if (older.some(m => m.sid === prev.session_id || m.sessionBreak?.prev.session_id === prev.session_id)) return null
+  if (older.some(m => m.sid === prev.session_id || m.sessionBreak?.prev.session_id === prev.session_id
+    || m.sessionBreak?.next === prev.session_id)) return null
   return { kind: 'prev', from, prev }
 }
 
 /**
  * The next thing to fetch above everything shown: a page of the topmost session, or — at a
  * session's first message — the session before it. `windowStart` is the first position of the
- * hydrated window: 0 when that window is empty, null when its positions are unknown (Codex, Grok).
+ * hydrated window: 0 when that window is empty, null when its positions are unknown.
  */
 export function nextOlder(older: ChatMessage[], windowSid: string | null, windowStart: number | null,
                           prevOf: PrevOf): OlderStep {
@@ -74,7 +81,7 @@ export function sinceFor(older: ChatMessage[]): number | undefined {
 
 /**
  * The loaded rows that still sit directly above a freshly hydrated window that starts at
- * `windowStart`. Another session, a window without positions (Codex, Grok) or a gap (the server
+ * `windowStart`. Another session, a window without positions or a gap (the server
  * fell back to the tail) drops them all; an overlap keeps only what is above the window. Earlier
  * sessions stay only while the window's own rows reach its first message.
  */
@@ -118,6 +125,14 @@ export function breakRow(from: string | null, prev: PrevSession): ChatMessage {
 
 /** One line on what reset the context, e.g. "Auto-rotation at 752K tokens". */
 export function breakReason(prev: PrevSession): string {
+  if (prev.provider && prev.next_provider && prev.provider !== prev.next_provider) {
+    const change = `${providerShort(prev.provider)} → ${providerShort(prev.next_provider)}`
+    return prev.trigger === 'switch' ? change : `${change} · ${resetReason(prev)}`
+  }
+  return resetReason(prev)
+}
+
+function resetReason(prev: PrevSession): string {
   if (prev.trigger === 'auto') {
     return prev.context_tokens
       ? `Auto-rotation at ${Math.round(prev.context_tokens / 1000)}K tokens`

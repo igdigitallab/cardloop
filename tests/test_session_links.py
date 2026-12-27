@@ -373,3 +373,143 @@ def test_handoff_quotes_are_read_from_both_forms():
     unanswered = ("x\nLast instruction (operator): line one\nline two\n"
                   "⚠️ The agent never answered this instruction — the session ended first.")
     assert _webapp._handoff_quotes(unanswered) == ("line one\nline two", "")
+
+
+def _codex_thread(size=1, created=1_791_000_000):
+    return {"thread": {"createdAt": created, "turns": [{"items": [
+        {"type": "agentMessage", "text": f"answer {i}", "id": f"a{i}"} for i in range(size)
+    ]}]}}
+
+
+@pytest.mark.asyncio
+async def test_legacy_claude_reset_survives_the_first_codex_turn_and_explicit_history(
+        aiohttp_client, fake_ctx, session_app, sdk, monkeypatch):
+    """Older servers left the mark behind after a reset followed by a switch to Codex."""
+    _write(sdk / "OLD-SID.jsonl", [_user("old question", time.time())])
+    _seed(fake_ctx, provider="codex", session_id=None, codex_thread_id="thread-first",
+          rotated_from={**MARK, "trigger": "manual", "handoff": False})
+    monkeypatch.setattr(_webapp._codex, "codex_enabled", lambda: True)
+
+    async def read_thread(tid):
+        return _codex_thread(125)
+
+    monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
+    client = await aiohttp_client(session_app)
+    body = await _history(client, fake_ctx)
+    assert body["messages"][0]["idx"] == 25 and not body.get("prev_session")
+    first = await _history(client, fake_ctx, "codex_thread_id=thread-first&before=25")
+    assert [m["idx"] for m in first["messages"]] == list(range(25))
+    prev = first["prev_session"]
+    assert prev["session_id"] == "OLD-SID" and prev["available"] and not prev["carried"]
+    assert (prev["provider"], prev["next_provider"]) == ("claude", "codex")
+    old = await _history(client, fake_ctx, "session_id=OLD-SID")
+    assert old["messages"][0]["text"] == "old question"
+    assert not (await _history(client, fake_ctx, "codex_thread_id=thread-other&before=25")).get("prev_session")
+    assert _chat_record(fake_ctx)["codex_thread_id"] == "thread-first"
+    assert _webapp._forget_lineage(fake_ctx, "claude", "OLD-SID") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [True, False])
+@pytest.mark.parametrize("queued", [True, False])
+async def test_switch_to_new_codex_thread_keeps_claude_scrollback_without_replaying_it(
+        aiohttp_client, fake_ctx, session_app, sdk, monkeypatch, reset, queued):
+    from test_spec092_runtime_wiring import _enable_codex
+    _seed(fake_ctx, session_id="OLD-SID")
+    _write(sdk / "OLD-SID.jsonl", [_user("private old question", time.time())])
+    fake_ctx["codex_provider_info"] = _enable_codex(monkeypatch)
+    session_app.router.add_patch("/api/projects/{id}/chats/{chat_id}", _webapp.api_project_chats_patch)
+    session_app.router.add_post("/api/projects/{id}/chat", _webapp.api_project_chat)
+    client = await aiohttp_client(session_app)
+    base = f"/api/projects/{PROJECT_ID}"
+    if reset:
+        r = await client.post(f"{base}/session", json={"action": "new"}, headers=_auth(fake_ctx))
+        assert r.status == 200
+    r = await client.patch(f"{base}/chats/{CHAT_ID}", headers=_auth(fake_ctx),
+                           json={"provider": "codex", "model": "gpt-5.6-sol", "expected_revision": 0})
+    assert r.status == 200, await r.text()
+    empty = await _history(client, fake_ctx)
+    assert not empty["messages"] and empty["prev_session"]["session_id"] == "OLD-SID"
+    assert empty["prev_session"]["trigger"] == ("new" if reset else "switch")
+    calls = []
+
+    async def fake(**kwargs):
+        calls.append(kwargs)
+        yield {"type": "result", "thread_id": "thread-first", "context_tokens": 7}
+
+    async def read_thread(tid):
+        return _codex_thread()
+
+    fake_ctx["run_codex_engine"] = fake
+    monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
+    with patch.object(_webapp, "_build_agents_kwargs", return_value={}), \
+         patch.object(_webapp, "_secrets_read", return_value={}):
+        if queued:
+            pinned = _webapp._pin_chat_runtime(fake_ctx, {"id": PROJECT_ID}, CHAT_ID)
+            assert _webapp._chat_queue_enqueue(SESSION_KEY, "hello", chat_id=CHAT_ID,
+                                               project_id=PROJECT_ID, pinned_runtime=pinned)
+            with patch.object(_webapp, "_spawn_bg", side_effect=asyncio.ensure_future):
+                assert await _webapp._chat_queue_drain_one(fake_ctx, SESSION_KEY)
+                await asyncio.sleep(0.05)
+        else:
+            r = await client.post(f"{base}/chat", json={"prompt": "hello", "chat_id": CHAT_ID},
+                                  headers=_auth(fake_ctx))
+            assert r.status == 200
+            await _sse_events(r)
+    assert len(calls) == 1 and "private old question" not in calls[0]["prompt"]
+    assert "rotated_from" not in _chat_record(fake_ctx)
+    body = await _history(client, fake_ctx)
+    assert body["prev_session"] == empty["prev_session"]
+    assert body["messages"][0]["text"] == "answer 0"
+    assert _webapp._forget_lineage(fake_ctx, "claude", "OLD-SID") == []
+
+
+@pytest.mark.asyncio
+async def test_a_codex_thread_older_than_the_legacy_reset_is_not_linked(
+        aiohttp_client, fake_ctx, session_app, monkeypatch):
+    _seed(fake_ctx, provider="codex", codex_thread_id="thread-existing", rotated_from=dict(MARK))
+    monkeypatch.setattr(_webapp._codex, "codex_enabled", lambda: True)
+
+    async def read_thread(tid):
+        return _codex_thread(created=MARK["at"] - 1000)
+
+    monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
+    client = await aiohttp_client(session_app)
+    assert not (await _history(client, fake_ctx)).get("prev_session")
+    assert session_links.get(fake_ctx["DATA"], "thread-existing") is None
+
+
+@pytest.mark.asyncio
+async def test_a_new_claude_session_can_page_back_through_codex_and_its_reset(
+        aiohttp_client, fake_ctx, session_app, sdk, monkeypatch):
+    monkeypatch.setattr(_webapp._codex, "codex_enabled", lambda: True)
+    _seed(fake_ctx, provider="codex", codex_thread_id="thread-first", session_id=None)
+    client = await aiohttp_client(session_app)
+    r = await client.post(f"/api/projects/{PROJECT_ID}/session", json={"action": "new"}, headers=_auth(fake_ctx))
+    assert r.status == 200
+    chat = _chat_record(fake_ctx)
+    _webapp._bind_rotation(fake_ctx, chat, "thread-second", True, provider="codex")
+    chat["codex_thread_id"] = "thread-second"
+    new = {**chat, "provider": "claude"}
+    _webapp._mark_provider_switch(chat, new)
+    _seed(fake_ctx, **new)
+    empty = await _history(client, fake_ctx)
+    assert empty["session_id"] is None and empty["prev_session"]["session_id"] == "thread-second"
+    _webapp._bind_rotation(fake_ctx, new, "C", True)
+    _write(sdk / "C.jsonl", [_user("new question", time.time())])
+    _seed(fake_ctx, **{**new, "session_id": "C"})
+    prev = (await _history(client, fake_ctx))["prev_session"]
+    assert prev["provider"] == "codex" and prev["next_provider"] == "claude"
+
+    async def read_thread(tid):
+        return _codex_thread()
+
+    monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
+    old = await _history(client, fake_ctx, "codex_thread_id=" + prev["session_id"])
+    assert old["prev_session"]["session_id"] == "thread-first"
+    assert old["prev_session"]["trigger"] == "new"
+    assert not old["prev_session"]["carried"]
+    # Switching back into a provider with an existing thread must not introduce a cycle.
+    resumed = {**new, "provider": "codex"}
+    _webapp._mark_provider_switch({**new, "session_id": "C"}, resumed)
+    assert "rotated_from" not in resumed
