@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import context_meter
 import forget
 import forget_claude  # noqa: F401 - registers the adapter
 import webapp
@@ -83,7 +84,8 @@ def check_world(world, before, ctx) -> "list[str]":
     bad += [f"still exists: {p.name}" for p in gone if p.exists()]
     # everything not expected to change must be byte-identical
     rewritten = {world.timeline_path, world.audit_path, d / "chats.json", d / "session_labels.json",
-                 d / "session_links.json", d / "session_lineage.jsonl", d / "search.db", d / "search.db-wal",
+                 d / "session_links.json", d / "session_lineage.jsonl", d / "context_readings.json",
+                 d / "search.db", d / "search.db-wal",
                  d / "search.db-shm", d / "usage.db", d / "usage.db-wal", d / "usage.db-shm",
                  h / ".claude" / "history.jsonl", h / ".claude-accounts" / "work" / "history.jsonl"}
     gone_prefixes = tuple(str(p) for p in gone)
@@ -113,6 +115,8 @@ def check_world(world, before, ctx) -> "list[str]":
     lin = (d / "session_lineage.jsonl").read_text()
     if T_SID in lin or K_SID not in lin:
         bad.append("session_lineage")
+    if context_meter.recall(d, "claude", T_SID) or not context_meter.recall(d, "claude", K_SID):
+        bad.append("context_readings")
     chats = json.loads((d / "chats.json").read_text())[PID]["chats"]
     c1, c2 = chats
     if c1.get("session_id") is not None or "runtime_handoff" in c1:
@@ -223,6 +227,7 @@ MUTATIONS = {
     "armed_handoff": (webapp._ForgetState, "drop_handoffs", _anoop),
     "runtime_rings": (webapp._ForgetState, "clear_runtime", lambda s, a, b: None),
     "lineage": (forget, "remove_lineage", lambda d, s: 0),
+    "context_reading": (context_meter, "drop", lambda d, p, s: 0),
     "media": (forget, "plan_media", lambda *a, **k: []),
     "timeline": (forget, "select_timeline_lines", lambda *a, **k: {"digests": [], "unattributed": 0, "runs": []}),
     "audit": (forget, "select_audit_lines", lambda *a, **k: {"digests": [], "unattributed": 0}),
@@ -295,6 +300,31 @@ async def test_crash_then_resume_reaches_the_same_final_state(world, n):
     # the crash happened in-process, so the flat mirror / in-memory rings follow the chats.json truth
     ctx["sessions"].pop(LOOP_KEY, None)
     assert check_world(world, before, ctx) == []
+
+
+@pytest.mark.parametrize("provider", ["codex", "grok"])
+async def test_resume_drops_the_context_reading_of_the_records_own_engine(world, monkeypatch, provider):
+    """spec-102: the reading is keyed by engine, and a delete resumed from the journal drops it."""
+    class Gone:
+        def delete(self, ctx, art):
+            return {}
+
+        def verify_gone(self, ctx, art):
+            return []
+
+    forget._load_adapters()
+    monkeypatch.setitem(forget._ADAPTERS, provider, Gone())
+    for who in (provider, "claude"):
+        context_meter.remember(world.data, who, K_SID, tokens=10, model="m")
+    d = world.data / "forget_pending"
+    d.mkdir()
+    (d / "x.json").write_text(json.dumps({
+        "token": "x", "provider": provider, "session_id": K_SID,
+        "art": {"provider": provider, "session_id": K_SID, "paths": []}}))
+    forget.configure(env_factory=webapp._forget_env)
+    assert await forget.resume_pending(world.ctx()) == ["x"]
+    assert context_meter.recall(world.data, provider, K_SID) is None
+    assert context_meter.recall(world.data, "claude", K_SID)
 
 
 async def test_resume_is_idempotent_and_ignores_unknown_provider(world):

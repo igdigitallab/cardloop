@@ -18,6 +18,7 @@ from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import context_meter
 import forget
 import forget_claude  # noqa: F401 - registers the adapter
 import search as _search
@@ -386,6 +387,37 @@ async def test_resume_never_cuts_a_transcript_that_grew_after_a_crash(world):
     assert world.cut["transcript"].read_bytes() == before
     assert not list((world.data / "forget_pending").glob("*.json"))
     assert "could not be finished" in (world.data / "inbox" / f"forget-{C_SID[:8]}.txt").read_text()
+
+
+def _readings(world) -> dict:
+    return {sid: context_meter.recall(world.data, "claude", sid) for sid in (C_SID, T_SID, K_SID)}
+
+
+@pytest.mark.parametrize("step", [3, 4])
+async def test_the_cut_drops_the_sessions_context_reading(world, step):
+    """spec-102: the stored size counted the dropped turns. It goes before step 4 is marked done, and
+    a resume from the journal drops it too."""
+    context_meter.remember(world.data, "claude", C_SID, tokens=90_000, window=1_000_000, model="opus")
+    ctx, env, adapter, plan = await cut_plan(world)
+    forget._CRASH_AFTER = step
+    with pytest.raises(forget.SimulatedCrash):
+        await forget.execute_plan(env, adapter, ctx, plan)
+    forget._CRASH_AFTER = None
+    assert (_readings(world)[C_SID] is None) is (step >= 4)
+    forget.configure(env_factory=webapp._forget_env)
+    assert await forget.resume_pending(ctx) == [plan.token]
+    got = _readings(world)
+    assert got[C_SID] is None and got[T_SID] and got[K_SID]
+
+
+async def test_a_refused_cut_keeps_the_context_reading(world):
+    context_meter.remember(world.data, "claude", C_SID, tokens=90_000, model="opus")
+    ctx, env, adapter, plan = await cut_plan(world)
+    with open(world.cut["transcript"], "ab") as f:                 # a turn ran since the preview
+        f.write(j({"type": "user", "uuid": "u9", "message": {"role": "user", "content": "new turn"}}))
+    with pytest.raises(forget.ForgetError):
+        await forget.execute_plan(env, adapter, ctx, plan)
+    assert _readings(world)[C_SID]["tokens"] == 90_000
 
 
 async def test_pending_record_holds_no_text(world):
