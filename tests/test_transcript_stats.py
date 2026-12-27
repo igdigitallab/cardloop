@@ -78,12 +78,14 @@ def test_counts_messages_and_reads_the_last_assistant_turn(tmp_path):
                _user("b"), _assistant(200, 200, 50, "2026-06-13T04:00:00.000Z")])
     got = ts.stats(p)
     assert got == {"message_count": 4, "context_tokens": 450,
-                   "last_turn_at_ms": 1781323200000, "last_cache_hit_pct": 50}
+                   "last_turn_at_ms": 1781323200000, "last_cache_hit_pct": 50,
+                   "compactions": [], "compacted_since_reply": False, "cache_ttl_sec": None}
 
 
 def test_a_missing_file_is_empty_stats(tmp_path):
     assert ts.stats(tmp_path / "nope.jsonl") == {
-        "message_count": 0, "context_tokens": 0, "last_turn_at_ms": None, "last_cache_hit_pct": None}
+        "message_count": 0, "context_tokens": 0, "last_turn_at_ms": None, "last_cache_hit_pct": None,
+        "compactions": [], "compacted_since_reply": False, "cache_ttl_sec": None}
 
 
 def test_odd_lines_are_skipped_and_do_not_end_the_scan(tmp_path):
@@ -285,3 +287,90 @@ def test_a_compaction_resets_the_context_to_the_size_after_it(tmp_path):
     usage2 = {"input_tokens": 10, "cache_read_input_tokens": 20_990, "cache_creation_input_tokens": 0}
     _jl(f, [{"type": "assistant", "message": {"role": "assistant", "content": [], "usage": usage2}}])
     assert ts.stats(f)["context_tokens"] == 21_000        # the next real turn wins again
+
+
+# ─────────────────────────── compactions and the cache lifetime (spec-102) ────
+
+
+def _boundary(uuid="b1", anchor="s1", **extra):
+    meta = {"trigger": "auto", "preTokens": 600_000, "postTokens": 15_000, "durationMs": 62_000}
+    if anchor:
+        meta["preservedSegment"] = {"headUuid": "h", "anchorUuid": anchor, "tailUuid": "t"}
+    return {"type": "system", "subtype": "compact_boundary", "uuid": uuid,
+            "timestamp": "2026-06-13T05:00:00.000Z", "compactMetadata": meta, **extra}
+
+
+def _summary(uuid="s1", parent="b1"):
+    return {"type": "user", "uuid": uuid, "parentUuid": parent, "isCompactSummary": True,
+            "message": {"role": "user", "content": "This session is being continued"}}
+
+
+def test_a_compaction_is_recorded_with_the_real_size_of_the_next_request(tmp_path):
+    p = tmp_path / "s.jsonl"
+    _write(p, [_user(), _assistant(590_000), _boundary(), _summary()])
+    first = ts.stats(p)
+    assert first["compacted_since_reply"] is True and first["context_tokens"] == 15_000
+    assert first["compactions"] == [{
+        "uuid": "b1", "anchor": "s1", "trigger": "auto", "pre": 600_000, "post_cli": 15_000,
+        "post_real": None, "ms": 62_000, "ts": "2026-06-13T05:00:00.000Z"}]
+
+    # the file grows between two calls: the reply, then one more
+    _write(p, [_assistant(64_000)], mode="a")
+    _write(p, [_assistant(70_000)], mode="a")
+    second = ts.stats(p)
+    assert second["compacted_since_reply"] is False and second["context_tokens"] == 70_000
+    assert second["compactions"][0]["post_real"] == 64_000
+    # ...and what was handed out before did not change under the reader
+    assert first["compactions"][0]["post_real"] is None
+
+
+def test_a_second_compaction_is_added_and_the_callers_copy_is_its_own(tmp_path):
+    p = tmp_path / "s.jsonl"
+    _write(p, [_boundary()])
+    first = ts.stats(p)
+    first["compactions"].append("scribble")
+    first["compactions"][0]["pre"] = 1
+    _write(p, [_assistant(64_000), _boundary("b2", "s2")], mode="a")
+    got = ts.stats(p)
+    assert [c["uuid"] for c in got["compactions"]] == ["b1", "b2"]
+    assert got["compactions"][0]["pre"] == 600_000
+    assert got["compactions"][1]["post_real"] is None
+
+
+@pytest.mark.parametrize("rows", [
+    [_boundary(anchor=None), _summary()],
+    [_summary(), _boundary(anchor=None)],
+], ids=["summary after", "summary before"])
+def test_without_a_preserved_segment_the_summary_is_found_by_its_parent(tmp_path, rows):
+    p = tmp_path / "s.jsonl"
+    _write(p, rows[:1])
+    ts.stats(p)
+    _write(p, rows[1:], mode="a")        # the other line arrives later
+    assert ts.stats(p)["compactions"][0]["anchor"] == "s1"
+
+
+def test_a_sidechain_boundary_and_a_canceled_compaction_change_nothing(tmp_path):
+    p = tmp_path / "s.jsonl"
+    _write(p, [_assistant(590_000), _boundary(isSidechain=True)])
+    got = ts.stats(p)
+    assert got["compactions"] == [] and got["context_tokens"] == 590_000
+    # "Compaction canceled." is an assistant line with an all-zero usage
+    _write(p, [_boundary(), _assistant(0)], mode="a")
+    assert ts.stats(p)["compacted_since_reply"] is True
+
+
+def test_the_cache_lifetime_is_the_last_written_one(tmp_path):
+    p = tmp_path / "s.jsonl"
+
+    def _turn(ttl):
+        row = _assistant(100, 400, 50 if ttl else 0)
+        if ttl:
+            row["message"]["usage"]["cache_creation"] = {f"ephemeral_{ttl}_input_tokens": 50}
+        return row
+
+    _write(p, [_turn("1h")])
+    assert ts.stats(p)["cache_ttl_sec"] == 3600
+    _write(p, [_turn(None)], mode="a")       # a pure cache read says nothing
+    assert ts.stats(p)["cache_ttl_sec"] == 3600
+    _write(p, [_turn("5m")], mode="a")
+    assert ts.stats(p)["cache_ttl_sec"] == 300

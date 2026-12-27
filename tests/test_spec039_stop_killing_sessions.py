@@ -6,7 +6,7 @@ Covers:
 - /reset (cmd_reset) evicts the live client
 - api_project_rotate performs a real reset + evict and returns {ok, reset:true}
 - SIGTERM handler saves sessions without self-killing (no os._exit, no kill)
-- PreCompact hook emits an audit line and a bus event
+- PreCompact hook emits an audit line
 - webapp.stop() cancels startup background loops promptly (regression: hang ≤12 s)
 - webapp.stop() calls runner.cleanup() to release the TCP socket
 - bounded teardown timeout backstop: _amain teardown never blocks past 12 s
@@ -181,13 +181,12 @@ async def test_graceful_shutdown_tolerates_disconnect_failure():
     assert "b:2" not in registry, "Healthy client must be evicted even when another fails"
 
 
-# ─────────────────────────── Test 4: PreCompact hook emits audit + bus event ────────────────────
+# ─────────────────────────── Test 4: PreCompact hook emits the audit line ────────────────────
 
 @pytest.mark.asyncio
-async def test_pre_compact_hook_emits_audit_and_bus_event():
-    """_make_pre_compact_hook must emit an audit line and call webapp._bus_publish
-    with kind='compact' when the native auto-compact event fires.
-    """
+async def test_pre_compact_hook_audits_and_publishes_nothing():
+    """_make_pre_compact_hook must write the audit line and re-arm the turn context. It publishes
+    no bus event: the cockpit hears of a compaction from the engine events (spec-102)."""
     project_name = "myproject"
     session_key = "chat:pre_compact"
     bus_events = []
@@ -196,6 +195,7 @@ async def test_pre_compact_hook_emits_audit_and_bus_event():
         bus_events.append((sk, event))
 
     audit_lines = []
+    reset = []
 
     def _fake_audit(project, kind, text, session_key=None):
         audit_lines.append((project, kind, text))
@@ -205,9 +205,8 @@ async def test_pre_compact_hook_emits_audit_and_bus_event():
     # Simulate the SDK calling the hook with a PreCompact event
     fake_input = {"hook_event_name": "PreCompact", "trigger": "auto"}
 
-    import webapp as _webapp
     with patch.object(engine, "audit", _fake_audit), \
-         patch.object(_webapp, "_bus_publish", _fake_bus_publish), \
+         patch.object(engine, "reset_turn_context", reset.append), \
          patch.object(engine, "_bus_publish_cb", _fake_bus_publish):
 
         result = await hook_fn(fake_input, None, None)
@@ -221,13 +220,8 @@ async def test_pre_compact_hook_emits_audit_and_bus_event():
     assert audit_lines[0][1] == "COMPACT"
     assert "auto" in audit_lines[0][2]
 
-    # Bus event must be published
-    assert len(bus_events) == 1, f"Expected 1 bus event; got {bus_events}"
-    published_sk, published_event = bus_events[0]
-    assert published_sk == session_key
-    assert published_event["kind"] == "compact"
-    assert published_event["trigger"] == "auto"
-    assert published_event["project"] == project_name
+    assert reset == [session_key]
+    assert bus_events == []
 
 
 @pytest.mark.asyncio

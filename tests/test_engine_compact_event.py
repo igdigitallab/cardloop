@@ -6,6 +6,8 @@ dropped the message: the feed learned of it only after a reload, and the context
 pre-compaction size (a `/compact` turn has no assistant message, and a mid-turn compaction left
 the turn's MAX usage at the peak before it). Wire shape measured on CLI 2.1.353 (2026-12-19):
 `{"subtype": "compact_boundary", "compact_metadata": {"trigger", "pre_tokens", "post_tokens", …}}`.
+
+The sizes and the rest of the compaction events: tests/test_engine_context_events.py (spec-102).
 """
 import sys
 from pathlib import Path
@@ -56,25 +58,29 @@ def _result():
                          num_turns=1, session_id="sid")
 
 
-async def _run(tmp_path, messages, timeline):
+async def _run(tmp_path, messages, timeline, noted=None):
     events = []
+    ctx = {"running": {}, "DATA": tmp_path,
+           "note_compaction": lambda *a: (noted if noted is not None else []).append(a)}
     with patch.object(_engine, "ClaudeSDKClient", return_value=_FakeTurnClient(messages)), \
          patch.object(_engine, "_timeline_append_cb", lambda sk, row: timeline.append(row)), \
          patch.object(_engine, "append_usage_ledger", lambda row: None):
         async for ev in _engine.run_engine(project_name="t", cwd=str(tmp_path), prompt="/compact",
-                                           session_key="chat:compact", model="opus", ctx=None):
+                                           session_key="chat:compact", model="opus", ctx=ctx):
             events.append(ev)
     return events
 
 
 @pytest.mark.asyncio
-async def test_a_manual_compact_reaches_the_feed_the_timeline_and_the_meter(tmp_path):
-    timeline = []
-    events = await _run(tmp_path, [_boundary("manual", 612_000, 14_500), _result()], timeline)
-    assert [e for e in events if e["type"] == "compact"] == [
-        {"type": "compact", "trigger": "manual", "pre_tokens": 612_000, "post_tokens": 14_500}]
-    assert {"kind": "session_compacted", "trigger": "manual",
-            "pre_tokens": 612_000, "post_tokens": 14_500} in timeline
+async def test_a_manual_compact_reaches_the_feed_the_server_and_the_meter(tmp_path):
+    timeline, noted = [], []
+    events = await _run(tmp_path, [_boundary("manual", 612_000, 14_500), _result()], timeline, noted)
+    compact = {"type": "compact", "trigger": "manual", "pre_tokens": 612_000, "post_tokens": 14_500,
+               "post_approx": True, "duration_ms": None, "item_id": None}
+    assert [e for e in events if e["type"] == "compact"] == [compact]
+    # The server writes the timeline row now (spec-102 §6.3); the engine only tells it.
+    assert noted == [("chat:compact", "claude", compact)]
+    assert [r for r in timeline if r.get("kind") == "session_compacted"] == []
     # No assistant message in a /compact turn: the size the turn reports is the one after it.
     result = next(e for e in events if e["type"] == "result")
     assert result["context_tokens"] == 14_500
@@ -98,5 +104,6 @@ def test_only_compact_boundary_is_a_compact_event_and_bad_sizes_are_dropped():
     assert _engine._compact_event(status) is None
     odd = SystemMessage(subtype="compact_boundary", data={
         "subtype": "compact_boundary", "compact_metadata": {"pre_tokens": "lots", "post_tokens": True}})
-    assert _engine._compact_event(odd) == {"type": "compact", "trigger": "auto",
-                                           "pre_tokens": None, "post_tokens": None}
+    assert _engine._compact_event(odd) == {
+        "type": "compact", "trigger": "auto", "pre_tokens": None, "post_tokens": None,
+        "post_approx": True, "duration_ms": None, "item_id": None}
