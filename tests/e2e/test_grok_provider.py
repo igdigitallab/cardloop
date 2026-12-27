@@ -240,7 +240,7 @@ def test_the_runtime_row_for_grok_is_muted_never_a_bar(e2e_grok_server, grok_pag
     assert "%" not in row.inner_text()                              # no number to mistake for headroom
     assert row.locator(".usage-barfill, .usage-bartrack").count() == 0
     expect(row).to_have_attribute("aria-selected", "true")           # this chat IS on Grok
-    expect(page.locator(".usage-dropdown")).to_contain_text("Grok · limits not reported")
+    expect(row.locator(".rt-note")).to_have_text("limits not reported")
 
 
 # ── (e) board ──────────────────────────────────────────────────────────────────────────────────

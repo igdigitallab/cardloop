@@ -341,3 +341,45 @@ async def test_a_run_with_no_model_anywhere_asks_the_live_registry(monkeypatch, 
     assert instance.started["model"] == "gpt-listed"
     assert instance.thread.turn_kwargs["model"] == "gpt-listed"
     assert events[-1]["type"] == "result" and events[-1]["model"] == "gpt-listed"
+
+
+@pytest.mark.asyncio
+async def test_chat_pick_reaches_the_codex_client_and_never_falls_back(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_ENABLED", "true")
+    monkeypatch.setattr(codex_engine, "_sdk", lambda: (
+        _FakeCodex, SimpleNamespace(deny_all="deny_all"), SimpleNamespace(full_access="full", read_only="read")))
+    monkeypatch.setattr(_FakeCodex, "notifications", _adapter_notifications())
+    seen = []
+
+    def client(env, account):
+        seen.append(account)
+        return _FakeCodex()
+
+    monkeypatch.setattr(codex_engine, "client", client)
+    monkeypatch.setattr(codex_engine.codex_accounts, "can_run", lambda aid: aid == "work")
+    for aid in ("work", "removed"):
+        events = [e async for e in codex_engine.run_codex_engine(
+            project_name="demo", cwd=str(tmp_path), prompt="hello", session_key="chat:demo", model="gpt-test",
+            codex_account=aid, ctx={"running": {}, "DATA": tmp_path})]
+        assert events[-1]["type"] == ("result" if aid == "work" else "error")
+    assert seen == ["work"]
+
+
+@pytest.mark.asyncio
+async def test_signed_out_default_does_not_hide_other_codex_choices(monkeypatch):
+    monkeypatch.setenv("CODEX_ENABLED", "true")
+    monkeypatch.setattr(codex_engine, "_sdk", lambda: (_FakeCodex, None, None))
+    monkeypatch.setattr(codex_engine.codex_accounts, "list_accounts", lambda: [
+        {"id": "main", "active": True, "signed_in": False},
+        {"id": "work", "active": False, "signed_in": True}])
+    probes = []
+
+    def client(account=None):
+        probes.append(account)
+        return _FakeCodex()
+
+    monkeypatch.setattr(codex_engine, "client", client)
+    info = await codex_engine.provider_info(force=True)
+    assert probes == ["work"] and info["available"] and info["models"]
+    assert info["plan_type"] is None
+    assert codex_engine.codex_accounts.active_id() == "main"

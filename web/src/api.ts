@@ -89,7 +89,8 @@ export interface CodexLimits {
 export interface UsageLimits {
   limits: Record<string, UsageLimitRow>
   codex?: CodexLimits | null
-  /** Every signed-in Codex subscription, only while there are several; `codex` is the default one's. */
+  codex_account?: string
+  /** Per-login readings when there are signed-in subscriptions beyond the default. */
   codex_accounts?: {
     id: string; label: string; active: boolean; plan_type?: string | null
     limits: Record<string, UsageLimitRow> | null; ts: number | null
@@ -509,6 +510,7 @@ export const api = {
       model?: string | null
       backend?: string | null
       account?: string | null
+      codex_account?: string | null
       expected_revision?: number
     },
   ) =>

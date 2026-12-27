@@ -34,6 +34,9 @@ def clean_slots(logged_in_page, e2e_server):
                 req.post(f"{base}/claude/{s['id']}/remove", data={})
     if before is not None:
         creds.write_text(before)
+    else:
+        # A fake expiry date must not make the next test's signed-out CLI look signed in.
+        creds.unlink(missing_ok=True)
 
 
 def _menu(page):

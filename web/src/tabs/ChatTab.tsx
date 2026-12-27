@@ -14,7 +14,7 @@ import { UsageBadge } from '../components/UsageBadge'
 import { LoadMeter } from '../components/LoadMeter'
 import { RuntimeTagChip } from '../components/RuntimeTag'
 import {
-  useRuntimeProviders, useGlobalAccountId, useClaudeAccountIds, buildRuntimeRows, effectiveRuntimeKey,
+  useRuntimeProviders, useGlobalAccountId, useSubscriptionIds, buildRuntimeRows, defaultCodexAccount, effectiveRuntimeKey, runtimeName,
   inheritedRuntimeKey, chatIsPinned, publishCurrentChat, clearCurrentChat, claimCurrentChat,
   unusableAccounts, leadPlanWindow,
   type RuntimeRow,
@@ -1024,13 +1024,15 @@ const CacheCountdownBadge = memo(function CacheCountdownBadge({
 // desktop (top bar, menu opens down via menuPlacement="down").
 const THINK_TAG: Record<ThinkMode, string> = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max', ultra: 'ultra' }
 
+type RuntimePatch = Pick<Parameters<typeof api.patchChat>[2], 'provider' | 'model' | 'account' | 'codex_account' | 'backend'>
+
 /** spec-092: one selectable runtime = provider x account, flattened for a single-column menu.
  *  `key` is the identity the active-row check compares against, NOT a display string. */
 interface RuntimeChoice {
   key: string
   label: string
   provider: Provider
-  /** An explicit account id for Claude rows; null for providers with no account dimension.
+  /** An explicit account id for Claude rows. Codex keeps its own pin on the row.
    *  Never null-as-"inherit": a pick from this menu is a pin, so the highlighted row and the
    *  subscription that actually answers can never disagree. */
   account: string | null
@@ -1476,7 +1478,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   }, [projectId])
 
   // A subscription was turned off or on (in any window): the server now masks or restores this chat's pin.
-  const accountIds = useClaudeAccountIds()
+  const accountIds = useSubscriptionIds()
   const seenAccountIds = useRef('')
   useEffect(() => {
     const before = seenAccountIds.current
@@ -1567,8 +1569,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       key: row.key,
       // The strip and the handoff marker name runtimes by this label, so an adapter's comes
       // from the provider table (never a per-provider literal here).
-      label: isAdapterProvider(row.provider) ? providerLabel(row.provider)
-        : row.backend ? row.name : `Claude · ${row.name}`,
+      label: runtimeName(row),
       provider: row.provider,
       // Always an EXPLICIT id, never null-as-"inherit": a pick from a row is a pin. The
       // separate "Follow default" action is the only thing that sends null.
@@ -1584,7 +1585,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   }), [runtimeRows, projectBackendPin])
   // A project pinned to a logged-out account is served by the global one (accounts.resolve).
   const unusable = React.useMemo(() => unusableAccounts(providerRegistry), [providerRegistry])
-  const activeRuntimeKey = effectiveRuntimeKey(activeChat, project, globalAccount, unusable)
+  const codexDefault = defaultCodexAccount(providerRegistry)
+  const activeRuntimeKey = effectiveRuntimeKey(activeChat, project, globalAccount, unusable, codexDefault)
   const activeRuntimeChoice = runtimeChoices.find(r => r.key === activeRuntimeKey)
   const inheritedKey = inheritedRuntimeKey(project, globalAccount, unusable)
   const activeChatPinned = chatIsPinned(activeChat)
@@ -3951,7 +3953,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   // validates the RESULTING state, not the patch in isolation: flipping the provider without
   // a compatible model is a 400, and two tabs racing each other is a 409 on the revision.
   const applyRuntimePatch = useCallback(async (
-    patch: { provider?: Provider; model?: string | null; account?: string | null; backend?: string | null },
+    patch: RuntimePatch,
     crossing?: { from: string; to: string; newThread: boolean },
   ) => {
     const chatId = effectiveChatIdRef.current
@@ -4037,8 +4039,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // patch that names a provider on a chat with no model pin of its own (every project's
     // seeded "Main" chat) is refused as "leaves no model" — so re-sending the unchanged
     // provider made account picks and Follow-default fail on the most common chat shape.
-    const patch: { provider?: Provider; model?: string | null; account?: string | null; backend?: string | null } =
-      { account: choice.account, backend: choice.backend }
+    const patch: RuntimePatch =
+      { account: choice.account, codex_account: choice.row?.codexAccount ?? null, backend: choice.backend }
     if (choice.provider !== prevProvider) patch.provider = choice.provider
     if (choice.provider !== prevProvider || choice.backend !== prevBackend) {
       patch.model = choice.defaultModel ?? null
@@ -4050,7 +4052,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     const targetCaps = providerRegistryRef.current
       .find(p => p.provider === choice.provider)?.capabilities
     if (targetCaps && !targetCaps.ask_mode && askModeRef.current) handleAskModeChange(false)
-    const newThread = choice.provider !== prevProvider
+    const current = chatsRef.current.find(c => c.id === effectiveChatIdRef.current)
+    const previousAccount = current?.codex_thread_account || current?.codex_account || defaultCodexAccount(providerRegistryRef.current)
+    const newThread = choice.provider !== prevProvider || !!(current?.codex_thread_id &&
+      choice.row?.codexAccount && choice.row.codexAccount !== previousAccount)
     if (!newThread) {
       // Same engine, same history store — nothing to hand over.
       void applyRuntimePatch(patch, { from: prevLabel, to: choice.label, newThread })
@@ -4090,9 +4095,12 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     if (!draft) return
     setHandoffDraft(null)
     const choice = draft.choice
-    const patch: { provider?: Provider; model?: string | null; account?: string | null; backend?: string | null } =
-      { provider: choice.provider, account: choice.account, backend: choice.backend,
-        model: choice.defaultModel ?? null }
+    const patch: RuntimePatch =
+      { account: choice.account, backend: choice.backend, codex_account: choice.row?.codexAccount ?? null }
+    if (choice.provider !== activeProviderRef.current) {
+      patch.provider = choice.provider
+      patch.model = choice.defaultModel ?? null
+    }
     const targetCaps = providerRegistryRef.current
       .find(p => p.provider === choice.provider)?.capabilities
     if (targetCaps && !targetCaps.ask_mode && askModeRef.current) handleAskModeChange(false)
@@ -4179,6 +4187,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       runtimeKey: activeRuntimeKey,
       inheritedKey,
       pinned: activeChatPinned,
+      followsCodexDefault: !!activeRuntimeChoice?.row?.codexAccount && !activeChat?.codex_account,
       projectAccount: project.account || null,
       projectBackend: projectBackendPin,
       busy: runtimeLocked,
@@ -4187,7 +4196,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       followDefault: handleFollowDefault,
     })
   }, [isActive, effectiveChatId, publishOwner, project.name, activeChat?.name, activeRuntimeKey,
-      inheritedKey, activeChatPinned, project.account, projectBackendPin, runtimeLocked,
+      inheritedKey, activeChatPinned, activeRuntimeChoice, activeChat?.codex_account, project.account, projectBackendPin, runtimeLocked,
       runtimeError, handlePickRuntimeKey, handleFollowDefault])
   useEffect(() => {
     if (!isActive) return
@@ -4664,7 +4673,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                     // spec-093: the tab names the runtime this chat ACTUALLY runs on (same chain
                     // as the pill), not just the engine — "CLAUDE" said nothing about which
                     // subscription paid.
-                    const k = effectiveRuntimeKey(chat, project, globalAccount, unusable)
+                    const k = effectiveRuntimeKey(chat, project, globalAccount, unusable, codexDefault)
                     const ch = runtimeChoices.find(r => r.key === k)
                     return ch?.row
                       ? <RuntimeTagChip tag={ch.row.tag} className="rt-tag-tab"
@@ -5984,9 +5993,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           <ModalHead title={`Switch to ${handoffDraft.choice.label}`} onClose={() => setHandoffDraft(null)} />
           <div className="run-modal-body" style={{ display: 'grid', gap: 12 }}>
             <div style={{ fontSize: 12, color: 'var(--text2)' }}>
-              {handoffDraft.choice.label} keeps its conversation in a different place, so it
-              starts with no memory of this chat. What you send below is all it will know —
-              edit it, or switch without it.
+              {handoffDraft.choice.provider === activeProvider
+                ? 'Changing subscriptions starts a new session. Earlier messages stay above the divider.'
+                : 'The other provider keeps its own session.'}
+              {' '}Review what to carry over, or switch without sending it.
             </div>
             {(handoffDraft.constraints.length > 0 || handoffDraft.files.length > 0) && (
               <div style={{ fontSize: 12, color: 'var(--text2)' }}>

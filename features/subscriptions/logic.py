@@ -14,7 +14,7 @@ import grok_engine
 NO_PINS = {"chats": 0, "projects": 0}
 
 
-def claude_pins(ctx: dict) -> "dict[str, dict[str, int]]":
+def subscription_pins(ctx: dict, field: str) -> "dict[str, dict[str, int]]":
     """{account id: {"chats": n, "projects": n}} — who picked a subscription explicitly. Raw records: the
     pins of a subscription that is off count too, they are what turning it on brings back."""
     import webapp
@@ -26,9 +26,10 @@ def claude_pins(ctx: dict) -> "dict[str, dict[str, int]]":
 
     chats = webapp._load_chats(ctx)
     for project in webapp._collect_projects(ctx):  # chats.json also keeps the chats of deleted projects
-        add((ctx["topics"].get(project["session_key"]) or {}).get("account"), "projects")
+        if field == "account":
+            add((ctx["topics"].get(project["session_key"]) or {}).get("account"), "projects")
         for chat in (chats.get(project["id"]) or {}).get("chats", []):
-            add(chat.get("account"), "chats")
+            add(chat.get(field), "chats")
     return pins
 
 
@@ -41,7 +42,7 @@ def _row(**given: Any) -> "dict[str, Any]":
 
 async def _claude(ctx: dict) -> "dict[str, Any]":
     import webapp
-    pins = claude_pins(ctx)
+    pins = subscription_pins(ctx, "account")
     probe = ctx.get("account_auth_status")
     rows = []
     # accounts.active_id(): while an extra default cannot run, `main` runs its chats — unless it is off.
@@ -71,6 +72,7 @@ async def _claude(ctx: dict) -> "dict[str, Any]":
 def _codex(ctx: dict) -> "dict[str, Any]":
     if not codex_engine.codex_enabled():
         return {"id": "codex", "enabled": False, "reason": "CODEX_ENABLED is not true in .env", "can_add": False, "rows": []}
+    pins = subscription_pins(ctx, "codex_account")
     seen: "dict[str, str]" = {}
     rows = []
     for a in codex_accounts.list_accounts():
@@ -79,7 +81,8 @@ def _codex(ctx: dict) -> "dict[str, Any]":
         rows.append(_row(
             id=a["id"], label=a["label"], is_main=a["is_main"], default=a["active"], signed_in=a["signed_in"],
             email=a["email"], plan=(limits or {}).get("plan_type") or a["plan"],
-            twin="" if twin == a["id"] else twin, limits=(limits or {}).get("limits")))
+            twin="" if twin == a["id"] else twin, pins=pins.get(a["id"], dict(NO_PINS)),
+            limits=(limits or {}).get("limits")))
     return {"id": "codex", "enabled": True, "reason": "", "can_add": True, "rows": rows}
 
 

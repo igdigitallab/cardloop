@@ -9349,9 +9349,9 @@ async def _codex_limits(ctx: dict) -> "dict | None":
 
 
 def _codex_account_limits(ctx: dict) -> "list[dict] | None":
-    """Limits of every signed-in Codex subscription, or None while there is only one: `codex` says it all."""
+    """Per-account readings when the default alone does not cover all signed-in subscriptions."""
     slots = [a for a in _codex_accounts.list_accounts() if a["signed_in"]]
-    if len(slots) < 2:
+    if not slots or (len(slots) == 1 and slots[0]["active"]):
         return None
     refresh = ctx.get("codex_refresh_limits")
     rows = []
@@ -9388,6 +9388,7 @@ async def api_usage(req: web.Request) -> web.Response:
     # that dict (badge dropdown, Usage tab) treats each key as a Claude window, so merging
     # them would silently relabel a Codex window as a Claude one.
     codex_limits = await _codex_limits(ctx) if _codex.codex_enabled() else None
+    codex_account = _codex_accounts.active_id() if codex_limits else None
     codex_accounts = _codex_account_limits(ctx) if _codex.codex_enabled() else None
 
     # Multi-subscription: only emit the accounts block when the operator actually registered a
@@ -9419,6 +9420,7 @@ async def api_usage(req: web.Request) -> web.Response:
                 row.update(shared)
 
     return web.json_response({"limits": cached, "codex": codex_limits, "now": time.time(),
+                              **({"codex_account": codex_account} if codex_account else {}),
                               **({"codex_accounts": codex_accounts} if codex_accounts else {}),
                               "account": active, "accounts": accounts_block,
                               "billing": _claude_billing()})
@@ -12464,6 +12466,8 @@ async def _runtime_providers(ctx: dict) -> "dict[str, runtime.ProviderInfo]":
         "codex": runtime.ProviderInfo(
             provider="codex", available=bool(codex_info.get("available")),
             models=codex_models, capabilities=codex_info.get("capabilities") or {},
+            account_ids=tuple(a["id"] for a in _codex_accounts.list_accounts() if a["signed_in"])
+            if codex_info.get("enabled") else (),
         ),
         "grok": runtime.ProviderInfo(
             provider="grok", available=bool(grok_info.get("available")),
@@ -12629,7 +12633,7 @@ async def api_project_chats_create(req: web.Request) -> web.Response:
 # spec-092: mirrors runtime._RUNTIME_PATCH_KEYS exactly (test_runtime_patch_keys_match_module
 # pins the two together, same precedent as engine._MEMORY_MODES above) — this is the local
 # filter for "which PATCH body keys are a runtime change" vs the pre-existing {name, active}.
-_RUNTIME_PATCH_KEYS = ("provider", "model", "backend", "account")
+_RUNTIME_PATCH_KEYS = ("provider", "model", "backend", "account", "codex_account")
 
 
 def _runtime_switch_blocked_reason(ctx: dict, session_key: str) -> "str | None":
@@ -12995,9 +12999,7 @@ async def api_agent_providers(req: web.Request) -> web.Response:
     # spec-092: the runtime picker needs the ACCOUNT dimension in the same payload as the
     # provider and the model — it is one menu, and an account that cannot run (missing or
     # expired credentials) must be visibly greyed rather than silently degraded to `main`
-    # by accounts.resolve(). Codex has no account dimension of its own (one ChatGPT
-    # subscription per host), so it reports an empty list rather than omitting the key —
-    # a consumer can then treat `accounts` as always present.
+    # by accounts.resolve().
     _acct_list = _accounts.list_accounts()
     # `claude auth status` per account (cached ~90 s, probed in parallel): the file check above
     # cannot see a signed-out `main` — it always validates — so without this the picker offered
@@ -13050,6 +13052,18 @@ async def api_agent_providers(req: web.Request) -> web.Response:
             "models": ollama_info.get("models") or [],
             "error": ollama_info.get("error"),
         })
+    codex_accounts = []
+    seen = {}
+    if codex_info.get("enabled"):
+        slots = _codex_accounts.list_accounts()
+        for a in slots:
+            twin = seen.setdefault(a["uid"], a["id"]) if a["uid"] else ""
+            codex_accounts.append({
+                "id": a["id"], "label": a["label"], "active": a["active"], "plan": a["plan"],
+                "available": a["signed_in"], "reason": "" if a["signed_in"] else "Signed out",
+                "same_login_as": "" if twin == a["id"] else twin,
+            })
+    from features.subscriptions.logic import grok_label
     rows = [
             {
                 "provider": "claude", "enabled": True, "available": True,
@@ -13060,11 +13074,11 @@ async def api_agent_providers(req: web.Request) -> web.Response:
                 "backends": claude_backends,
                 "error": None,
             },
-            {**codex_info, "accounts": [], "backends": []},
+            {**codex_info, "accounts": codex_accounts, "backends": []},
             # spec-095: a server with Grok switched off does not list it at all (the cockpit
             # hides an unlisted provider), so a default install's payload is unchanged. A chat
             # already pinned to Grok keeps its record and shows as unavailable instead.
-            *([{**await _grok_info(ctx), "accounts": [], "backends": []}]
+            *([{**await _grok_info(ctx), "accounts": [], "backends": [], "subscription_label": grok_label(ctx)}]
               if _grok.grok_enabled() else []),
     ]
     # spec-098: every row carries the forget flags (delete_session / forget_turn) from the one
@@ -14399,6 +14413,17 @@ def _rotation_mark(session_id: str, trigger: str, context_tokens: "int | None",
 def _mark_provider_switch(old: dict, new: dict) -> None:
     """A switch into a fresh thread continues the feed, without replaying it to the model."""
     source, target = _chat_provider(old), _chat_provider(new)
+    if (target == "codex" and new.get("codex_thread_id")
+            and (source != target or old.get("codex_account") != new.get("codex_account"))):
+        # A Codex thread can contain reasoning only its original login can resume.
+        default = _codex_accounts.active_id()
+        previous = old.get("codex_thread_account") or old.get("codex_account") or default
+        if (new.get("codex_account") or default) != previous:
+            new["codex_thread_id"] = None
+            new.pop("codex_thread_account", None)
+            if source == target:
+                new["rotated_from"] = _rotation_mark(old["codex_thread_id"], "subscription", None, False, source)
+                return
     if source == target:
         return
     if providers.get(target).resume_id(new):
@@ -14971,6 +14996,8 @@ def _chat_queue_enqueue(session_key: str, text: str, chat_id: "str | None" = Non
         # subscription. Copying a None here would erase that distinction at drain time.
         if pinned_runtime.get("account"):
             item["runtime"]["account"] = pinned_runtime["account"]
+        if pinned_runtime.get("codex_account"):
+            item["runtime"]["codex_account"] = pinned_runtime["codex_account"]
         if pinned_runtime.get("backend"):
             item["runtime"]["backend"] = pinned_runtime["backend"]
     if front:
@@ -15086,17 +15113,29 @@ async def api_chat_queue_list(req: web.Request) -> web.Response:
     return web.json_response({"items": _chat_queue_get(session_key)})
 
 
+def _codex_run_account(provider: str, chat: "dict | None") -> "str | None":
+    """Freeze a chat pick or the current Codex default before a message can be queued."""
+    if provider != "codex":
+        return None
+    if chat and chat.get("codex_account"):
+        return chat["codex_account"]
+    state = _codex_accounts.load_state()
+    return state["active"] if state["accounts"] else None
+
+
 def _runtime_pin(provider: str, model: "str | None", account: "str | None",
-                 backend: str = "") -> dict:
-    """The {provider, model, account?, backend?} dict a chat-queue item carries (spec-092).
+                 backend: str = "", codex_account: "str | None" = None) -> dict:
+    """The {provider, model, account?, backend?, codex_account?} dict a chat-queue item carries (spec-092).
 
     `account`/`backend` are omitted rather than stored as None/"" so an item enqueued before
     those dimensions existed and one enqueued on the plain default stay byte-identical — the
     drain's "is there a pin for this dimension" check is a key presence test.
     """
     pin: dict = {"provider": provider, "model": model}
-    if account:
+    if account and provider == "claude":
         pin["account"] = account
+    if codex_account:
+        pin["codex_account"] = codex_account
     if backend:
         pin["backend"] = backend
     return pin
@@ -15263,7 +15302,7 @@ def _pin_chat_runtime(ctx: dict, project: dict, chat_id: "str | None") -> "dict 
     # here (no pin) rather than failing the enqueue — the drain then inherits the project's.
     account, _acct_err = _resolve_run_account(chat, project)
     return _runtime_pin(provider, model, account if not _acct_err else None,
-                        str(chat.get("backend") or ""))
+                        str(chat.get("backend") or ""), _codex_run_account(provider, chat))
 
 
 async def api_chat_queue_add(req: web.Request) -> web.Response:
@@ -15675,6 +15714,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         _resume_chat: "dict | None" = None
         # Default: the project's own subscription, exactly as before spec-092. The per-chat
         # override (pinned or freshly resolved) replaces it inside the branch below.
+        _q_codex_account = None
         _q_account = _accounts.live_pin(topic.get("account"))
         _q_account_err = ""
         _q_backend = ""
@@ -15754,6 +15794,9 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                             print(f"[chat_queue] {session_key}: draining item {item.get('id')} "
                                   f"with NO pinned runtime — assumed current chat state "
                                   f"(provider={_lookup.value!r})")
+                        if provider == "codex":
+                            _q_codex_account = (_pin_rt.get("codex_account") if isinstance(_pin_rt, dict) else None)
+                            _q_codex_account = _q_codex_account or _codex_run_account(provider, _tc)
                         _resume_chat = _tc
                         _resolved_entry = True
             except Exception as _ce:
@@ -15764,6 +15807,8 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         # of them may end in a run on another engine.
         if _q_refusal:
             raise _QueueRunRefused(_q_refusal)
+        if _q_codex_account and not _codex_accounts.can_run(_q_codex_account):
+            raise _QueueRunRefused("The queued Codex subscription is signed out or removed.")
         try:
             spec = providers.get(provider)
         except KeyError as _unk:
@@ -15820,7 +15865,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                     effort=_q_effort, ultracode=_q_ultracode, plan_mode=_q_plan_mode,
                     ask_mode=_q_ask_mode, auto_rotate=item.get("auto_rotate"),
                     msg_id=item.get("msg_id") or "", front=True,
-                    pinned_runtime=_runtime_pin(provider, model, _q_account, _q_backend),
+                    pinned_runtime=_runtime_pin(provider, model, _q_account, _q_backend, _q_codex_account),
                 )
                 if _parked is not None:
                     _tries = int(item.get("backend_tries") or 0) + 1
@@ -15970,6 +16015,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                 ctx=ctx, ephemeral=False, effort=_q_effort,
                 multi_agent=bool(_q_ultracode), plan_mode=_q_plan_mode,
                 chat_id=_resolved_chat_id, entrypoint="chat", env=project_secrets,
+                **({"codex_account": _q_codex_account} if _q_codex_account else {}),
             )
         else:
             _queue_gen = run_engine(
@@ -16030,6 +16076,8 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                                     )
                                     if _wc is not None:
                                         _wc[spec.continuity_field] = _new_id
+                                        if _q_codex_account:
+                                            _wc["codex_thread_account"] = _q_codex_account
                                         _bind_rotation(ctx, _wc, _new_id, fresh=resume_id is None,
                                                        provider=spec.name, delivered=bool(_q_handoff_sent))
                                         # spec-092 P2: the engine answered — only now is the
@@ -16806,7 +16854,11 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # spec-092: the account is the third runtime dimension and is now per-chat, not only
     # per-project. An explicit chat pin that cannot run stops the turn here instead of
     # quietly spending `main` (see _resolve_run_account).
-    _run_account, _run_account_err = _resolve_run_account(_run_chat, project)
+    _run_codex_account = _codex_run_account(_provider_for_run, _run_chat)
+    if _run_codex_account and not _codex_accounts.can_run(_run_codex_account):
+        return web.json_response({"error": "The selected Codex subscription is signed out or removed. "
+                                           "Choose another in the limits menu."}, status=409)
+    _run_account, _run_account_err = _resolve_run_account(_run_chat, project) if _spec.is_default else (None, "")
     if _run_account_err:
         _pinned_acct = str((_run_chat or {}).get("account") or "")
         if _pinned_acct and any(r in _run_account_err for r in _LOGIN_FIXABLE_REASONS):
@@ -16920,7 +16972,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
                                    auto_rotate=_auto_rotate, plan_mode=_plan_mode,
                                    ask_mode=_ask_mode, msg_id=_msg_id,
                                    pinned_runtime=_runtime_pin(_provider_for_run, model, _run_account,
-                                                               _run_backend))
+                                                               _run_backend, _run_codex_account))
         if item is None:
             _chat_trace(session_key, "queue_full", msg_id=_msg_id, chat_id=_req_chat_id,
                         text=prompt, limit=_CHAT_QUEUE_MAX)
@@ -16958,7 +17010,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
                                    auto_rotate=_auto_rotate, plan_mode=_plan_mode,
                                    ask_mode=_ask_mode, msg_id=_msg_id,
                                    pinned_runtime=_runtime_pin(_provider_for_run, model, _run_account,
-                                                               _run_backend))
+                                                               _run_backend, _run_codex_account))
         payload = json.dumps({
             "type": "queued",
             "item": item,
@@ -17177,6 +17229,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
                 ctx=ctx, ephemeral=False, effort=_effort_override,
                 plan_mode=_plan_mode, multi_agent=_ultracode,
                 chat_id=_active_chat_id_for_run, entrypoint="chat", env=project_secrets,
+                **({"codex_account": _run_codex_account} if _run_codex_account else {}),
             )
         else:
             _engine_gen = run_engine(
@@ -17321,6 +17374,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
                                     )
                                     if _cb_chat is not None:
                                         _cb_chat[_spec.continuity_field] = _new_id
+                                        if _run_codex_account:
+                                            _cb_chat["codex_thread_account"] = _run_codex_account
                                         _bind_rotation(ctx, _cb_chat, _new_id, fresh=resume_sid is None,
                                                        provider=_spec.name, delivered=bool(_delivered_handoff))
                                         # spec-092 P2: the engine answered and returned an

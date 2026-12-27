@@ -141,7 +141,7 @@ Claude continuity is stored in `session_id`; Codex continuity is stored separate
 | `GET` | `/api/agent-providers` | Provider availability, subscription auth status, discovered models, reasoning levels, and capabilities. The Grok row is listed **only while `GROK_ENABLED=true`** (a default install's payload is unchanged); its extras are `version`, `warnings[]` and `sandbox:{profile, deny_count, bwrap, probe}`, `plan_type` is the subscription tier. While the sandbox probe runs the row is `available:false` with an explanatory `error` (the call waits at most 4 s, never fails) | Yes |
 | `GET` | `/api/projects/{id}/chats` | List provider-pinned chats, including `provider`, `provider_status`, `model`, `session_id`, `codex_thread_id` and `grok_session_id` | Yes |
 | `POST` | `/api/projects/{id}/chats` | Create chat — optional `{"name":"...","provider":"claude\|codex\|grok","model":"...","session_id":"..."}`; defaults to Claude. `session_id` continues an existing Claude session of this project (or the only one whose id starts with it, 8+ characters; `404` otherwise) and returns the chat already holding it instead of a second one; use it for finished sessions — a chat learns its session id only when its first turn ends | Yes |
-| `PATCH` | `/api/projects/{id}/chats/{chat_id}` | Rename or activate a chat, or switch its runtime — `{name?, active?, provider?, model?, backend?, account?, expected_revision?}`. The switch is validated against the RESULTING state and applied as a compare-and-swap on `runtime_revision`: `409` while a turn is in flight or on a stale revision, `400` for an invalid combination, and `409` when the resulting provider is Grok in a project that is not opted in (a model-only patch cannot keep a chat on a provider the project no longer allows; moving off Grok is always allowed) | Yes |
+| `PATCH` | `/api/projects/{id}/chats/{chat_id}` | Rename or activate a chat, or switch its runtime — `{name?, active?, provider?, model?, backend?, account?, codex_account?, expected_revision?}`. The switch is validated against the RESULTING state and applied as a compare-and-swap on `runtime_revision`: `409` while a turn is in flight or on a stale revision, `400` for an invalid combination, and `409` when the resulting provider is Grok in a project that is not opted in (a model-only patch cannot keep a chat on a provider the project no longer allows; moving off Grok is always allowed) | Yes |
 | `DELETE` | `/api/projects/{id}/chats/{chat_id}` | Delete a non-final chat; provider threads/sessions are not deleted | Yes |
 | `POST` | `/api/projects/{id}/chats/{chat_id}/handoff` | spec-092 runtime handoff — `{messages:[{role,text,tools}], from_label, to_label, commit?, text?}`. `commit` false/absent previews `{handoff:{text, ...}}` and stores nothing; `commit:true` arms the (possibly edited) `text` on the chat as `runtime_handoff`, answered `{armed, handoff}`. When the chat being left is on **Grok** the server ignores the posted `messages`, re-reads the session file and builds from it: user rows not matching the send ledger are left out, the text carries `## Warning: N unverified user row(s) left out`, and the response `handoff.unverified` holds up to 5 previews (≤ 200 chars) for the operator only | Yes |
 
@@ -369,18 +369,27 @@ Claude, Codex and Grok logins behind the "Manage subscriptions" window. `{provid
 |--------|------|-------------|------|
 | `GET` | `/api/subscriptions` | `{providers:[{id,enabled,reason,can_add,rows:[{id,label,is_main,default,off,signed_in,email,plan,login_ends,login_ends_soon,problem,twin,stand_in,standing_in,pins,limits}]}]}` | Yes |
 | `POST` | `/api/subscriptions/{provider}` | `{label}` → a new signed-out slot, `added` = its id | Yes |
+| `POST` | `/api/subscriptions/{provider}/{account}/rename` | `{label}` changes the display name. Use 1–40 printable characters. The subscription ID, login, limits and chat selections stay the same | Yes |
 | `POST` | `/api/subscriptions/{provider}/{account}/default` | Everything without a pick of its own runs on it from the next turn | Yes |
 | `POST` | `/api/subscriptions/{provider}/{account}/off` | `{off: bool}`, Claude only: out of every menu, never a fallback, its picks ignored; `false` restores all of it | Yes |
-| `POST` | `/api/subscriptions/{provider}/{account}/logout` | Delete the login from the server; the slot stays | Yes |
+| `POST` | `/api/subscriptions/{provider}/{account}/logout` | Delete the login from the server. Claude and Codex retain the slot. Grok removes its single slot and display name | Yes |
 | `POST` | `/api/subscriptions/{provider}/{account}/remove` | Log out and take it off the list. Refused for the default one. Chats stay, their pick of it is dropped | Yes |
 | `POST` | `/api/subscriptions/{provider}/{account}/login` | Codex, Grok: `{mode?: "code"\|"link"}` → `{login_id,url,user_code,state,error,email,mode,expires_in}` (`link` is Codex only). Claude signs in through `/api/accounts/{id}/login` | Yes |
 | `GET` | `/api/subscriptions/login/{login_id}` | Poll it: `state` = `waiting` \| `done` \| `failed` \| `cancelled` | Yes |
 | `POST` | `/api/subscriptions/login/{login_id}/link` | `{url}` = the `http://localhost:…/auth/callback?…` address the browser ended on (`mode: "link"`) | Yes |
 | `POST` | `/api/subscriptions/login/{login_id}/cancel` | Stop waiting; the previous login stays | Yes |
 
-`/api/usage` carries `codex_accounts` (limits per Codex subscription) while more than one is signed in.
+`/api/agent-providers` lists the Claude and Codex accounts with their display names and availability.
+Grok reports its name as `subscription_label`. Join the limit windows from `/api/usage` by provider and account ID.
+`codex_account` identifies the default reading in `codex`. When another account is signed in,
+`codex_accounts` supplies individual readings.
 
-A chat send on a signed-out subscription is refused BEFORE the engine runs: `409 {error, login_required:true, account}` — the chat renders a "Log in" button and puts the text back in the composer. `/api/agent-providers` account rows carry `login_required`, `login_expires_at`, `login_ends_soon` (3 days or less) and `falls_back` (the server swaps an inherited pin only on a failed file check, never on a CLI-reported sign-out).
+A chat can pin a Codex subscription with `{"codex_account":"<id>","expected_revision":N}`.
+Use `null` to follow the Codex default. A switch to a different login starts a fresh thread and keeps
+the earlier messages above a divider. Signed-out pins refuse the turn. Queued messages retain
+their original subscription when the default changes.
+
+A chat send on a signed-out Claude subscription is refused BEFORE the engine runs: `409 {error, login_required:true, account}` — the chat renders a "Log in" button and puts the text back in the composer. `/api/agent-providers` account rows carry `login_required`, `login_expires_at`, `login_ends_soon` (3 days or less) and `falls_back` (the server swaps an inherited pin only on a failed file check, never on a CLI-reported sign-out).
 
 Per-project pinning rides on the ordinary project settings: `POST /api/projects/{id}/settings`
 with `{"account": "<id>"}` pins that project (chat, board cards and deferred runs) to one

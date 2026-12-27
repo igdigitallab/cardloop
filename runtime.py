@@ -121,6 +121,7 @@ class ProviderInfo:
     # Per-turn options this runtime can actually honour. Absence of a key means "cannot
     # honour it" (fail-closed default), not "assume yes" -- see capability_conflicts().
     capabilities: Mapping[str, bool] = field(default_factory=dict)
+    account_ids: tuple[str, ...] = ()
 
 
 def available_providers(providers: Mapping[str, ProviderInfo]) -> dict[str, bool]:
@@ -556,6 +557,13 @@ def validate_runtime_change(
             where = f"backend {backend!r}" if backend else f"provider {provider!r}"
             return False, f"model {model!r} does not belong to {where}"
 
+    codex_account = patch.get("codex_account")
+    if codex_account not in (None, ""):
+        if provider != "codex":
+            return False, "codex_account requires the Codex provider"
+        if codex_account not in providers[provider].account_ids:
+            return False, "unknown or signed-out Codex subscription"
+
     if "account" in patch:
         account = patch["account"]
         # null/"" is the INHERIT marker (chat -> project -> global active), not an account id.
@@ -634,7 +642,7 @@ def _coerce_revision(value: Any, *, label: str) -> "tuple[int | None, str]":
     return None, f"{label} must be an integer, got {type(value).__name__}"
 
 
-_RUNTIME_PATCH_KEYS = ("provider", "model", "backend", "account")
+_RUNTIME_PATCH_KEYS = ("provider", "model", "backend", "account", "codex_account")
 
 
 def apply_change(
@@ -696,6 +704,8 @@ def apply_change(
 
     new_chat = dict(chat)
     new_chat.update(changed)
+    if new_chat.get("provider") != "codex":
+        new_chat.pop("codex_account", None)
     new_chat["runtime_revision"] = stored_revision + 1
     new_chat["runtime_updated_at"] = time.time()
     return True, "", new_chat

@@ -1,127 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { api } from '../api'
-import { fmtReset, pickClass, fmtPct, limitLabel } from './usageFormat'
-import { RuntimeLine, RuntimeTagChip, rowStats, runtimeStats } from './RuntimeTag'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ChartColumn, RotateCcw, Settings2 } from 'lucide-react'
+import { RuntimeLine, RuntimeTagChip, runtimeStats } from './RuntimeTag'
 import { loginEndsText, openAccountLogin, openSubscriptions } from '../lib/accountLogin'
 import {
-  useRuntimeStatus, buildRuntimeRows, fallbackRuntimeRow, globalDefaultAccount, refreshRuntimeStatus,
-  serverNow, spareCodexRows, windowKeys, type RuntimeRow,
+  useRuntimeStatus, buildRuntimeRows, fallbackRuntimeRow, globalDefaultAccount,
+  runtimeName, serverNow, type RuntimeRow,
 } from '../lib/runtimeStatus'
 
-const USAGE_URL = 'https://claude.ai/settings/usage'
-
-/** Open in a new tab. In an installed PWA `target=_blank` navigates inside the window —
- *  an explicit window.open on a user gesture more reliably opens an external browser. */
-function openUsage(e: React.MouseEvent) {
-  e.preventDefault()
-  window.open(USAGE_URL, '_blank', 'noopener,noreferrer')
-}
-
-/** spec-093: the default for everything that carries no pin of its own — unpinned chats and
- *  board cards. This is the old "Subscription" switcher, kept as a separate, explicitly
- *  labelled line: the rows above it now act on THIS chat, and moving every chat at once must
- *  never be mistaken for moving one.
- *
- *  An inactive account's percentage can be missing or aged: only a running CLI refreshes
- *  that account's access token. Showing "—" is honest; inventing 0% would not be. */
-function DefaultSwitch({ rows, now, projectAccount, onSwitched }: {
-  rows: RuntimeRow[]
-  now: number
-  projectAccount: string | null
-  onSwitched: (msg: string) => void
-}) {
-  const [busy, setBusy] = useState<string | null>(null)
-
-  async function pick(r: RuntimeRow) {
-    if (r.isGlobalDefault || busy || !r.account) return
-    setBusy(r.account)
-    try {
-      const res = await api.accountActivate(r.account)
-      onSwitched(res.in_flight > 0
-        ? `Default is now ${r.name}. ${res.in_flight} run(s) already in flight stay on the old one.`
-        : `Default is now ${r.name} — unpinned chats and board cards use it from the next turn.`)
-    } catch (e) {
-      onSwitched(`Could not switch: ${e instanceof Error ? e.message : String(e)}`)
-    } finally {
-      setBusy(null)
-      refreshRuntimeStatus()
-    }
-  }
-
+function AccountSignIn({ row, close }: { row: RuntimeRow; close: () => void }) {
+  if (!row.account || !(row.loginRequired || row.loginEnds || row.twin)) return null
+  const kind = row.loginRequired ? 'login' : row.twin ? 'twin' : 'ending'
   return (
-    <div className="usage-accounts">
-      <div className="usage-accounts-head">Default — unpinned chats &amp; board cards</div>
-      <div className="rt-seg">
-        {rows.map(r => {
-          const s = rowStats(r, now, true)
-          return (
-            <button
-              key={r.key}
-              className={`rt-seg-btn${r.isGlobalDefault ? ' is-active' : ''}`}
-              disabled={!r.available || busy != null}
-              onClick={() => pick(r)}
-              title={r.available ? s.title : `Unusable: ${r.reason}`}
-            >
-              <RuntimeTagChip tag={r.tag} />
-              <span className={`rt-seg-pct ${s.cls}`}>{busy === r.account ? '…' : s.pct}</span>
-            </button>
-          )
-        })}
-      </div>
-      {projectAccount && (
-        <div className="usage-accounts-foot">
-          This project is pinned to <b>{projectAccount}</b> (Settings) — its unpinned chats follow
-          that, not this default.
-        </div>
-      )}
-    </div>
-  )
-}
-
-/** What needs a sign-in, from the menu: a red "Log in" per signed-out Claude account, a yellow one per
- *  slot that holds another slot's login (its own subscription is not being used) or whose login ends
- *  within days. Everything else about subscriptions, signing a healthy one in again included, is
- *  behind the last line. All open the ONE cockpit sign-in dialog (lib/accountLogin). */
-function AccountSignIn({ rows, onOpen }: { rows: RuntimeRow[]; onOpen: () => void }) {
-  const out = rows.filter(r => r.loginRequired)
-  const twins = rows.filter(r => !r.loginRequired && r.twin)
-  const ending = rows.filter(r => !r.loginRequired && !r.twin && r.loginEnds)
-  if (!rows.length) return null
-  const open = (r: RuntimeRow) => { onOpen(); openAccountLogin(r.account!, r.name) }
-  return (
-    <div className="rt-signin">
-      {out.map(r => (
-        <button key={r.key} className="rt-signin-btn" onClick={() => open(r)}
-                title={r.reason || 'signed out'} data-testid={`account-login-${r.account}`}>
-          <RuntimeTagChip tag={r.tag} />
-          <span>{r.name} is signed out</span>
-          <span className="rt-signin-cta">Log in</span>
-        </button>
-      ))}
-      {twins.map(r => (
-        <button key={r.key} className="rt-signin-btn rt-signin-twin" onClick={() => open(r)}
-                title={rowStats(r, 0).title} data-testid={`account-twin-${r.account}`}>
-          <RuntimeTagChip tag={r.tag} />
-          <span>{r.name} uses {r.twin!.name}&rsquo;s login</span>
-          <span className="rt-signin-cta">Log in</span>
-        </button>
-      ))}
-      {ending.map(r => (
-        <button key={r.key} className="rt-signin-btn rt-signin-twin" onClick={() => open(r)}
-                title={`Until ${new Date(r.loginEnds!).toLocaleString()}. After that every turn on it is refused.`}
-                data-testid={`account-ending-${r.account}`}>
-          <RuntimeTagChip tag={r.tag} />
-          <span>{r.name} login {loginEndsText(r.loginEnds!)}</span>
-          <span className="rt-signin-cta">Log in</span>
-        </button>
-      ))}
-      <div className="usage-accounts-foot rt-signin-again">
-        <button className="rt-signin-link" data-testid="manage-subscriptions"
-                onClick={() => { onOpen(); openSubscriptions() }}>
-          Manage subscriptions
-        </button>
-      </div>
-    </div>
+    <button className={`rt-signin-btn${row.loginRequired ? '' : ' rt-signin-twin'}`}
+            data-testid={`account-${kind}-${row.account}`}
+            onClick={() => { close(); openAccountLogin(row.account!, row.name) }}>
+      {row.loginRequired ? 'Signed out' : row.twin ? 'Use another login' : `${row.name} login ${loginEndsText(row.loginEnds!)}`}
+      <span className="rt-signin-cta">Log in</span>
+    </button>
   )
 }
 
@@ -137,7 +32,6 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
   // A press opens the menu and it stays until the next press outside or Escape. It used to open on hover
   // on the desktop and vanished on the way to the row the operator was about to pick (2026-12-27).
   const [expanded, setExpanded] = useState(false)
-  const [switchMsg, setSwitchMsg] = useState('')
   const wrapRef = useRef<HTMLDivElement>(null)
   // Mobile: the pill sits mid-composer, so an absolutely positioned panel anchored to it is
   // either too narrow to read or runs off an edge. Pin it full-width just above the pill.
@@ -148,7 +42,7 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
     // a rotation or a growing composer all move the pill.
     const measure = () => {
       const r = wrapRef.current?.getBoundingClientRect()
-      if (r) setSheetBottom(Math.max(8, window.innerHeight - r.top + 6))
+      if (r) setSheetBottom(Math.max(8, Math.min(window.innerHeight - 230, window.innerHeight - r.top + 6)))
     }
     measure()
     const vv = window.visualViewport
@@ -176,6 +70,10 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
     }
   }, [expanded])
 
+  useLayoutEffect(() => {
+    if (expanded) wrapRef.current?.querySelector('.rt-line.selected')?.scrollIntoView({ block: 'nearest' })
+  }, [expanded, sheetBottom])
+
   const rows = useMemo(() => buildRuntimeRows(providers, usage), [providers, usage])
   // Countdowns run on the server clock advanced locally; re-render twice a minute even when a
   // poll fails, so "resets in 9m" never freezes on screen.
@@ -193,19 +91,13 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
   const shown: RuntimeRow = rows.find(r => r.key === shownKey) ?? fallbackRuntimeRow(shownKey, globalKey, usage, now)
 
   const stats = runtimeStats(shown, now, compact)
-  const claudeAccounts = rows.filter(r => r.provider === 'claude' && r.account)
-  // Every subscription's windows, not only the one on screen: the pill and the list carry one
-  // number each, and a free 5-hour window says nothing about the week behind it.
-  const spare = spareCodexRows(usage, now)
-  const detailed = [...(rows.some(r => r.key === shown.key) ? rows : [shown, ...rows]), ...spare].filter(r => r.windows && !r.twin)
-  // "C · Week" twice would not say whose week it is.
-  const whose = (r: RuntimeRow) => (spare.length && r.provider === 'codex' ? r.name.replace('Codex · ', `${r.tag} `) : r.tag)
+  const inherited = rows.find(r => r.key === current?.inheritedKey)
   const scope = current ? 'this chat' : 'default (no chat on screen)'
-
-  function handleSwitched(msg: string) {
-    setSwitchMsg(msg)
-    setTimeout(() => setSwitchMsg(''), 6000)
-  }
+  const close = () => setExpanded(false)
+  const enabled = new Set(providers.filter(p => p.enabled).map(p => p.provider))
+  const options = rows.filter(r => !r.backend && enabled.has(r.provider))
+  options.push(...rows.filter(r => r.backend))
+  if (!options.some(r => r.key === shown.key)) options.unshift(shown)
 
   const pillBody = (
     <>
@@ -235,100 +127,58 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
         <div
           className="usage-dropdown"
           style={compact && sheetBottom != null
-            ? { position: 'fixed', left: 8, right: 8, bottom: sheetBottom, top: 'auto', maxWidth: 'none' }
+            ? { position: 'fixed', left: 8, right: 8, bottom: sheetBottom, top: 'auto', width: 'auto',
+                maxHeight: `calc(100dvh - ${sheetBottom + 8}px)` }
             : undefined}
         >
-          {/* Headline action: our own usage & cost dashboard. The desktop tab-bar badge passes
-              onOpen directly; the mobile composer badge (deep in ChatTab, no handler) falls
-              back to a window event App listens for. */}
-          <button
-            className="usage-dropdown-cta"
-            onClick={() => {
-              setExpanded(false)
-              if (onOpen) onOpen()
-              else window.dispatchEvent(new CustomEvent('cops:open-usage'))
-            }}
-          >
-            <span>📊 Usage &amp; cost</span>
-            <span className="usage-dropdown-cta-arrow">→</span>
-          </button>
-
-          <div className="usage-accounts-head">
-            {current
-              ? `This chat · ${current.projectName}${current.chatName ? ` / ${current.chatName}` : ''}`
-              : 'Subscriptions'}
-            {current?.busy && <span className="rt-head-note"> · busy — switch after the turn</span>}
+          <div className="rt-heading">
+            <strong>Subscriptions</strong>
+            {current && <span>{current.projectName}{current.chatName ? ` / ${current.chatName}` : ''}</span>}
           </div>
-          <div role="listbox" className="rt-list">
-            {rows.map(r => {
-              const offBackend = !!current?.projectBackend && r.key !== `claude::${current.projectBackend}`
-              return (
-                <RuntimeLine
-                  key={r.key}
-                  row={r}
-                  now={now}
-                  selected={r.key === shownKey}
-                  pinnable={!!current && !current.pinned}
-                  isDefault={current ? r.key === current.inheritedKey : r.isGlobalDefault}
-                  disabled={!current || !r.available || current.busy || offBackend}
-                  onPick={current ? () => current.pick(r.key) : undefined}
-                />
-              )
-            })}
-            {current?.pinned && !current.projectBackend && (
-              <div
-                role="option"
-                aria-selected={false}
-                className={`rt-line rt-follow${current.busy ? ' inert' : ''}`}
-                title="Drop this chat's own pin: it will follow the default, including future switches"
-                onMouseDown={e => { e.preventDefault(); if (!current.busy) current.followDefault() }}
-              >
-                <span className="rt-follow-icon">↺</span>
-                <span className="rt-line-name">Follow default</span>
-                <span className="rt-line-stat">{rows.find(r => r.key === current.inheritedKey)?.tag ?? ''}</span>
-                <span className="rt-line-mark" />
-              </div>
-            )}
-          </div>
-          {current?.error && <div className="usage-accounts-msg rt-error">{current.error}</div>}
-          <AccountSignIn rows={claudeAccounts} onOpen={() => setExpanded(false)} />
-
-          {detailed.length > 0 && (
-            <div className="rt-windows">
-              {detailed.flatMap(r => windowKeys(r).map(k => {
-                const d = r.windows![k]
-                return (
-                  <div key={`${r.key}${k}`} className={`usage-row ${r.stale || d.utilization == null ? (d.status === 'rejected' ? 'usage-red' : 'usage-dim') : pickClass(d)}`}>
-                    <span className="usage-row-label">{whose(r)} · {limitLabel(k, d)}</span>
-                    <span className="usage-row-pct">{fmtPct(d.utilization) || d.status}</span>
-                    <span className="usage-row-reset">
-                      {d.resets_at ? `resets ${fmtReset(d.resets_at, now)}` : ''}
-                    </span>
-                  </div>
-                )
-              }))}
+          {current?.busy && <div className="rt-head-note">Switch after the current turn</div>}
+          {current?.error && <div className="rt-head-note rt-error">{current.error}</div>}
+          {options.some(r => r.windows) && (
+            <div className="rt-window rt-columns">
+              <span>Window</span><span /><span>Used</span><span>Resets in</span>
             </div>
           )}
-          {!shown.windows && <div className="usage-accounts-foot">{stats.title}</div>}
-
-          {claudeAccounts.length > 1 && (
-            <DefaultSwitch
-              rows={claudeAccounts}
-              now={now}
-              projectAccount={current?.projectAccount ?? null}
-              onSwitched={handleSwitched}
-            />
-          )}
-          {switchMsg && <div className="usage-accounts-msg">{switchMsg}</div>}
-          <a
-            className="usage-dropdown-claude"
-            href={USAGE_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={openUsage}
-          >
-            Limits on claude.ai ↗
-          </a>
+          <div role="listbox" aria-label={current ? 'Subscription for this chat' : 'Subscriptions'} className="rt-list">
+            {options.map(r => {
+              const offBackend = !!current?.projectBackend && r.key !== `claude::${current.projectBackend}`
+              return (
+                <div key={r.key} className="rt-item">
+                  <RuntimeLine
+                    row={r}
+                    now={now}
+                    selected={r.key === shownKey}
+                    pinnable={!!current && (!current.pinned || !!current.followsCodexDefault)}
+                    disabled={!current || !r.available || current.busy || offBackend}
+                    onPick={() => { close(); current?.pick(r.key) }}
+                  />
+                  <AccountSignIn row={r} close={close} />
+                </div>
+              )
+            })}
+          </div>
+          <div className="rt-actions">
+            {current?.pinned && !current.projectBackend && inherited && (
+              <button disabled={current.busy || !inherited.available} className="rt-follow"
+                      title="Follow this project's default, including future changes"
+                      onClick={() => { close(); current.followDefault() }}>
+                <RotateCcw size={14} />Follow default<span>{runtimeName(inherited)}</span>
+              </button>
+            )}
+            <button data-testid="manage-subscriptions" onClick={() => { close(); openSubscriptions() }}>
+              <Settings2 size={15} />Manage subscriptions
+            </button>
+            <button className="usage-dropdown-cta" onClick={() => {
+              close()
+              if (onOpen) onOpen()
+              else window.dispatchEvent(new CustomEvent('cops:open-usage'))
+            }}>
+              <ChartColumn size={15} />Usage &amp; cost
+            </button>
+          </div>
         </div>
       )}
     </div>

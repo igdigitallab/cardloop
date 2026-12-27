@@ -654,3 +654,20 @@ def test_a_login_left_in_a_folder_is_not_lent_to_a_new_slot(world):
 def test_a_project_cannot_choose_who_pays_for_codex(world):
     env = codex_engine._codex_config({"CODEX_HOME": "/a/project/s/own", "CODEX_SQLITE_HOME": "/x", "X": "1"}).env
     assert "CODEX_HOME" not in env and "CODEX_SQLITE_HOME" not in env and env["X"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_removing_codex_clears_only_its_own_chat_pins_and_keeps_history(api, tmp_path):
+    added = codex_accounts.add("Extra")
+    _codex_login(codex_accounts.home(added), "extra@example.com", "pro", "extra")
+    api.ctx["topics"]["1:1"] = {"project": "p", "cwd": str(tmp_path), "account": added}
+    pid = _webapp._project_id(str(tmp_path))
+    _webapp._save_chats(api.ctx, {pid: {"active": "aaaaaa", "chats": [
+        {"id": "aaaaaa", "name": "First", "provider": "codex", "codex_account": added, "codex_thread_id": "previous"},
+        {"id": "bbbbbb", "name": "Other", "provider": "claude", "account": added}]}})
+    assert (await api.rows("codex"))[added]["pins"]["chats"] == 1
+    await api.call(f"/api/subscriptions/codex/{added}/remove", {})
+    first, second = _webapp._load_chats(api.ctx)[pid]["chats"]
+    assert "codex_account" not in first and first["rotated_from"]["session_id"] == "previous"
+    assert not first["codex_thread_id"] and first["runtime_revision"] == 1
+    assert second["account"] == added and api.ctx["topics"]["1:1"]["account"] == added

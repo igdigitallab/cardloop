@@ -133,7 +133,7 @@ def _explain(exc: BaseException) -> BaseException:
         return exc
     return CodexUnavailableError(
         "This conversation was started on another ChatGPT account and Codex will not continue it on this one. "
-        "Make the previous subscription the default again (limits menu → Manage subscriptions) or start a new chat.")
+        "Choose the previous subscription in the limits menu or start a new chat.")
 
 
 def _account_auth(account_response) -> tuple[bool, str | None, str | None]:
@@ -166,7 +166,13 @@ async def provider_info(*, force: bool = False) -> dict:
     _sdk()
     epoch = _registry_epoch
     try:
-        async with client() as codex:
+        # A signed-out default must not disable every other subscription in the picker.
+        # This fallback is for model discovery only. Turns still require their own login.
+        slots = codex_accounts.list_accounts()
+        probe = None
+        if not any(a["active"] and a["signed_in"] for a in slots):
+            probe = next((a["id"] for a in slots if a["signed_in"]), None)
+        async with client(account=probe) as codex:
             account = await codex.account()
             authenticated, auth_type, plan_type = _account_auth(account)
             if not authenticated:
@@ -207,7 +213,7 @@ async def provider_info(*, force: bool = False) -> dict:
                 "available": True,
                 "authenticated": True,
                 "auth_type": auth_type,
-                "plan_type": plan_type,
+                "plan_type": plan_type if not probe else None,
                 "models": models,
                 "reasoning_levels": list(CODEX_REASONING_LEVELS),
                 "capabilities": _capabilities(),
@@ -559,7 +565,8 @@ async def run_codex_engine(
     *, project_name: str, cwd: str, prompt: str, session_key: str, model: str | None = None,
     resume_thread_id: str | None = None, ctx: dict | None = None, ephemeral: bool = False,
     effort: str | None = None, plan_mode: bool = False, multi_agent: bool = False,
-    chat_id: str | None = None, entrypoint: str = "chat", env: dict | None = None, **_ignored,
+    chat_id: str | None = None, entrypoint: str = "chat", env: dict | None = None,
+    codex_account: str | None = None, **_ignored,
 ) -> AsyncGenerator[dict, None]:
     """Run one Codex turn and yield Cardloop-normalized events. `env` is the project's environment
     (secrets.env + the cockpit media vars), handed to the Codex process as a Claude turn gets it."""
@@ -567,7 +574,11 @@ async def run_codex_engine(
         yield {"type": "error", "exc": CodexUnavailableError("Codex is disabled by CODEX_ENABLED=false")}
         return
     _, ApprovalMode, Sandbox = _sdk()
-    account_id = codex_accounts.active_id()     # who pays for this turn, whatever is switched meanwhile
+    account_id = codex_account or codex_accounts.active_id()
+    if codex_account and not codex_accounts.can_run(codex_account):
+        yield {"type": "error", "exc": CodexUnavailableError(
+            "The selected Codex subscription is signed out or removed. Choose another in the limits menu.")}
+        return
     login = codex_accounts.login_key(account_id)
     selected_model = model or default_model()
     selected_effort = effort if effort in CODEX_REASONING_LEVELS else None
@@ -629,7 +640,10 @@ async def run_codex_engine(
                 usage = payload.token_usage
             elif payload_kind == "TurnCompletedNotification":
                 final_turn = payload.turn
-        _limits_state["checked"] = 0.0   # this turn spent quota: the badge's next poll asks again
+        # A chat can spend a different subscription from the global default.
+        state = _limits_state if account_id == codex_accounts.active_id() else _extra_limits.get(account_id)
+        if state is not None:
+            state["checked"] = 0.0
         usage_data = _usage_dict(usage)
         duration_ms = getattr(final_turn, "duration_ms", None)
         _append_usage(

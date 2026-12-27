@@ -130,94 +130,86 @@
 .usage-dropdown {
   position: absolute;
   right: 8px;
-  top: calc(100% + 4px);
+  top: calc(100% + 5px);
+  width: min(348px, calc(100vw - 16px));
+  max-height: calc(100dvh - 64px);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
   background: var(--bg2);
   border: 1px solid var(--border2);
   border-radius: var(--radius-lg);
-  padding: 6px;
-  min-width: 240px;
-  z-index: 100;
-  box-shadow: none;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.usage-row {
-  display: grid;
-  grid-template-columns: 1fr auto auto;
-  gap: 8px;
-  align-items: center;
-  font-size: 11px;
-  padding: 4px 8px;
-  border-radius: var(--radius-sm);
-}
-.usage-row.usage-green  { color: var(--green); }
-.usage-row.usage-yellow { color: var(--yellow); }
-.usage-row.usage-red    { color: var(--red); }
-.usage-row.usage-dim    { color: var(--text3); }
-.usage-row-label  { font-weight: 500; }
-.usage-row-pct    { font-family: var(--mono); }
-.usage-row-reset  { opacity: 0.65; font-size: 10px; }
-
-/* Headline CTA in the badge dropdown → our Usage & Cost dashboard (replaces the
-   old claude.ai link as the primary destination). */
-.usage-dropdown-cta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  padding: 8px 10px;
-  margin-bottom: 6px;
-  background: var(--accent-subtle);
-  border: 1px solid var(--border2);
-  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: 0 12px 36px #0003, 0 2px 6px #0002;
+  font: 12px/1.4 var(--sans);
+  text-align: left;
+  white-space: normal;
   color: var(--text);
-  font-family: var(--sans);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background var(--transition), border-color var(--transition);
+  z-index: 100;
 }
-.usage-dropdown-cta:hover { background: var(--bg3); border-color: var(--text3); }
-.usage-dropdown-cta-arrow { color: var(--text3); font-weight: 400; }
-/* Subscription switcher — only rendered when a second account is registered. Lives inside
-   the limits dropdown because that is where the operator already reads "how much is left". */
-.usage-accounts {
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
+.rt-heading, .rt-line-top, .rt-actions button { display: flex; align-items: center; gap: 8px; }
+.rt-heading { justify-content: space-between; padding: 13px 15px 8px; }
+.rt-heading strong { font-size: 14px; font-weight: 600; }
+.rt-heading span, .rt-follow span {
+  font-size: 11px; color: var(--text2); white-space: nowrap;
+  text-overflow: ellipsis; overflow: hidden; min-width: 0;
 }
-.usage-accounts-head {
-  padding: 0 8px 3px;
-  font-size: 9px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--text3);
+.rt-head-note { padding: 0 15px 6px; color: var(--text2); overflow-wrap: anywhere; }
+.rt-error { color: var(--red); }
+.rt-list { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 5px; }
+.rt-item + .rt-item { border-top: 1px solid var(--border); }
+.rt-line {
+  display: block; width: 100%; border: 0; border-radius: var(--radius-sm);
+  color: inherit; font: inherit; padding: 10px; margin: 2px 0;
+  white-space: normal; text-align: left; background: transparent; cursor: pointer;
 }
-.usage-accounts-foot, .usage-accounts-msg {
-  padding: 4px 8px 0;
-  font-size: 10px;
-  color: var(--text3);
-  line-height: 1.4;
+.rt-line[aria-disabled=true] { cursor: default; }
+.rt-line[aria-disabled=false]:hover, .rt-actions button:hover:not(:disabled) { background: var(--bg3); }
+.rt-line.selected { background: var(--accent-subtle); }
+.rt-line.selected .rt-tag, .rt-selected { color: var(--accent-h); }
+.rt-line-top { gap: 7px; }
+.rt-line-name { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; min-width: 0; }
+.rt-line-top svg { flex-shrink: 0; }
+.rt-line .rt-tag { color: var(--text2); }
+.rt-line-plan {
+  margin-left: auto; color: var(--text2); background: var(--bg3); padding: 2px 6px;
+  border-radius: 4px; font-size: 10px; letter-spacing: .04em; font-weight: 600; flex-shrink: 0;
 }
-.usage-accounts-foot code { font-family: var(--mono); font-size: 9px; }
-/* Demoted: the official limits page is now a small muted footnote. */
-.usage-dropdown-claude {
-  display: block;
-  text-align: center;
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border);
-  color: var(--text3);
-  font-size: 10px;
-  text-decoration: none;
+.rt-line-stat { color: var(--text3); margin-left: auto; }
+.rt-line-plan + .rt-line-stat { margin-left: 0; }
+.rt-window {
+  display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(20px, 1fr) 42px 63px;
+  align-items: center; gap: 8px; margin-top: 5px; font-variant-numeric: tabular-nums;
 }
-.usage-dropdown-claude:hover { color: var(--text2); }
+.rt-window-name, .rt-reset { color: var(--text2); overflow-wrap: anywhere; }
+.rt-used, .rt-reset, .rt-columns span:nth-last-child(-n+2) { text-align: right; }
+.rt-reset, .rt-used { white-space: nowrap; }
+.rt-used { font-weight: 600; }
+.rt-columns {
+  font-size: 11px; color: var(--text2); margin: 0; padding: 1px 15px 7px;
+  border-bottom: 1px solid var(--border);
+}
+.rt-window.usage-green { color: var(--green); }
+.rt-window.usage-yellow { color: var(--yellow); }
+.rt-window.usage-red { color: var(--red); }
+.rt-window.usage-dim { color: var(--text3); }
+.rt-track { height: 4px; border-radius: 2px; background: var(--border2); overflow: hidden; }
+.rt-track > span { min-width: 2px; display: block; height: 100%; background: currentColor; border-radius: inherit; }
+.rt-external { font-size: 11px; font-weight: 400; color: var(--text2); }
+.rt-note { display: block; margin: 3px 0 0; font-size: 11.5px; color: var(--text2); overflow-wrap: anywhere; }
+.rt-note::first-letter { text-transform: uppercase; }
+.rt-unavailable { color: var(--yellow); }
+.rt-actions { padding: 5px; border-top: 1px solid var(--border2); }
+.rt-actions button {
+  color: var(--text); font: inherit; font-weight: 500; width: 100%; background: transparent;
+  padding: 8px 10px; border-radius: var(--radius-sm); border: 0; cursor: pointer; white-space: nowrap;
+}
+.rt-actions svg { color: var(--text2); flex-shrink: 0; }
+.rt-actions button:disabled { cursor: default; opacity: .55; }
+.rt-follow span { margin-left: auto; }
+.usage-compact .rt-actions button { min-height: 40px; }
+.usage-compact .rt-window { font-size: 13px; }
+.usage-compact .rt-columns { font-size: 11px; }
 
 /* ── spec-093: one runtime vocabulary — tag chip + "18% — 1h 9m" ─────────────
    Shared by the top pill, the mobile composer pill, the pill dropdown, the chat's model
@@ -244,95 +236,19 @@
 /* The login of the subscription on screen ends within days. */
 .rt-pill-ending { margin-left: 4px; font-weight: 700; color: var(--yellow); }
 
-.rt-list { display: flex; flex-direction: column; gap: 1px; }
-.rt-line {
-  display: grid;
-  grid-template-columns: auto 1fr auto 10px;
-  gap: 8px;
-  align-items: center;
-  padding: 5px 8px;
-  border-radius: var(--radius-sm);
-  font-family: var(--sans);
-  font-size: 12px;
-  color: var(--text2);
-  cursor: pointer;
-  user-select: none;
-  white-space: nowrap;
-  transition: background var(--transition);
-}
-.rt-line:hover:not(.inert) { background: var(--bg4); }
-.rt-line.selected { color: var(--text); background: var(--bg4); font-weight: 600; cursor: default; }
-.rt-line.inert:not(.selected) { cursor: default; }
-.rt-line.selected.pin-here:not(.inert) { cursor: pointer; }
-.rt-line.is-off { opacity: .45; }
-.rt-line-name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.rt-line-plan { margin-left: 5px; color: var(--text3); font-size: 10px; font-weight: 400; }
-.rt-line-default {
-  margin-left: 5px; padding: 0 4px; border-radius: 3px; background: var(--bg3);
-  color: var(--text3); font-size: 9px; font-weight: 400; letter-spacing: .03em;
-}
-.rt-line-stat { font-family: var(--mono); font-size: 11px; font-weight: 500; text-align: right; }
-.rt-line-stat.usage-green  { color: var(--green); }
-.rt-line-stat.usage-yellow { color: var(--yellow); }
-.rt-line-stat.usage-red    { color: var(--red); }
-.rt-line-stat.usage-dim    { color: var(--text3); }
-.rt-line-reset { opacity: .7; font-weight: 400; }
-.rt-line-mark { font-size: 8px; color: var(--accent); text-align: center; }
-.rt-follow { color: var(--text2); }
-.rt-follow-icon { display: inline-flex; justify-content: center; min-width: 15px; font-size: 12px; }
-.rt-follow .rt-line-stat { color: var(--text3); }
-.rt-head-note { text-transform: none; letter-spacing: 0; }
-.rt-error { color: var(--red); }
-/* Sign-in from the runtime menu: red rows for signed-out accounts, yellow for a slot on another
-   slot's login, a quiet re-login line. */
-.rt-signin { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
 .rt-signin-btn {
   display: flex; align-items: center; gap: 6px; width: 100%;
   padding: 4px 8px; background: transparent; border: none; border-radius: var(--radius-sm);
-  color: var(--red); font-size: 11px; font-family: var(--sans); text-align: left; cursor: pointer;
+  color: var(--red); font-size: 11px; font-family: var(--sans); text-align: left; cursor: pointer; overflow-wrap: anywhere;
 }
 .rt-signin-btn:hover { background: var(--bg3); }
 .rt-signin-cta {
-  margin-left: auto; padding: 1px 7px; border: 1px solid currentColor; border-radius: var(--radius-sm);
+  flex-shrink: 0; margin-left: auto; padding: 1px 7px; border: 1px solid currentColor; border-radius: var(--radius-sm);
   font-weight: 600;
 }
 .rt-signin-btn.rt-signin-twin { color: var(--yellow); }
-.rt-signin-again { padding-top: 2px; }
-.rt-signin-link {
-  background: none; border: none; padding: 0; color: var(--text2); font: inherit;
-  text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
-}
-.rt-signin-link:hover { color: var(--text); }
-.rt-windows { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
-
-/* Default switch: segmented [M 22%] [W 98%] — Claude accounts only. */
-.rt-seg { display: flex; gap: 4px; padding: 2px 6px 0; flex-wrap: wrap; }
-.rt-seg-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 7px;
-  background: transparent;
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-sm);
-  color: var(--text2);
-  font-family: var(--mono);
-  font-size: 11px;
-  cursor: pointer;
-  transition: background var(--transition), border-color var(--transition);
-}
-.rt-seg-btn:hover:not(:disabled) { background: var(--bg3); }
-.rt-seg-btn.is-active { color: var(--text); border-color: var(--text3); background: var(--accent-subtle); cursor: default; }
-.rt-seg-btn:disabled:not(.is-active) { opacity: .45; cursor: default; }
-.rt-seg-pct.usage-yellow { color: var(--yellow); }
-.usage-dropdown { min-width: 300px; }
-/* Mobile: positioned fixed + full-width by UsageBadge; scroll if the list outgrows the screen. */
-.usage-compact .usage-dropdown { max-height: 70vh; overflow-y: auto; }
 .usage-compact .usage-badge { padding: 3px 5px; gap: 3px; font-size: 10.5px; }
 .usage-compact .usage-badge .rt-tag { min-width: 13px; height: 13px; font-size: 9px; }
-/* The chat's model menu sizes to its widest row; a runtime row must fit "M Main MAX 24% — 42m". */
-.composer-modelthink-menu .rt-line { min-width: 250px; }
-
 .ptab {
   display: flex;
   align-items: center;

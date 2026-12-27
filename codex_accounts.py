@@ -13,7 +13,7 @@ An account is a CODEX_HOME that holds its own ``auth.json``:
 ⚠️ One login lives in exactly one file. ChatGPT rotates refresh tokens, so a copied ``auth.json`` signs
 its twin out at the first refresh: sign in again instead of copying.
 
-Every Codex turn runs on the default account. ``data/codex_accounts.json`` holds
+Chats can select an account. Other turns run on the default. ``data/codex_accounts.json`` holds
 ``{"active": id, "accounts": {id: {"label": str}}, "hidden": true?, "main_label": str?}``; no token is ever written there.
 """
 from __future__ import annotations
@@ -78,6 +78,11 @@ def valid_id(account_id: Any) -> bool:
 
 def known(account_id: str) -> bool:
     return account_id == MAIN_ID or account_id in load_state()["accounts"]
+
+
+def can_run(account_id: str) -> bool:
+    """A pinned account must still be registered and signed in when a queued turn starts."""
+    return valid_id(account_id) and known(account_id) and identity(account_id)["signed_in"]
 
 
 def active_id() -> str:

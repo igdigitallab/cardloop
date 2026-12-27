@@ -70,6 +70,10 @@ async def test_agent_providers_advertises_the_account_dimension(aiohttp_client, 
         {"id": "main", "label": "Main", "ok": True, "active": True, "email": "a@b.c", "plan": "max"},
         {"id": "work", "label": "Work", "ok": False, "active": False, "reason": "needs login"},
     ])
+    monkeypatch.setattr(_webapp._codex_accounts, "list_accounts", lambda: [
+        {"id": "main", "label": "Personal", "active": False, "signed_in": True, "uid": "a", "plan": "team"},
+        {"id": "work", "label": "Work", "active": True, "signed_in": True, "uid": "b", "plan": "pro"},
+    ])
     fake_ctx["codex_provider_info"] = _enable_codex(monkeypatch)
     app = web.Application(middlewares=[_webapp.auth_middleware])
     app["ctx"] = fake_ctx
@@ -85,7 +89,9 @@ async def test_agent_providers_advertises_the_account_dimension(aiohttp_client, 
     assert claude["accounts"][1]["available"] is False
     assert claude["accounts"][1]["reason"] == "needs login"
     codex = next(p for p in body["providers"] if p["provider"] == "codex")
-    assert codex["accounts"] == [], "a provider with no account dimension reports [], not a missing key"
+    assert [(a["id"], a["label"], a["active"], a["available"]) for a in codex["accounts"]] == [
+        ("main", "Personal", False, True), ("work", "Work", True, True)]
+    assert all("uid" not in a for a in codex["accounts"])
 
 
 # ───────────────────────── 2: chat-level account on the run path ──────────────
@@ -333,3 +339,77 @@ async def test_drain_keeps_a_live_pinned_account(fake_ctx, monkeypatch):
     )
     await _webapp._chat_queue_execute(fake_ctx, "1001:42", item)
     assert calls and calls[0]["project_account"] == "work"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True])
+async def test_codex_selection_stays_on_the_chat_and_the_accepted_message(
+    aiohttp_client, chats_app, fake_ctx, monkeypatch, queued,
+):
+    fake_ctx["codex_provider_info"] = _enable_codex(monkeypatch)
+    slots = {"main", "work"}
+    monkeypatch.setattr(_webapp._codex_accounts, "list_accounts", lambda: [
+        {"id": aid, "signed_in": True} for aid in slots])
+    monkeypatch.setattr(_webapp._codex_accounts, "can_run", lambda aid: aid in slots)
+    calls = []
+
+    async def engine(**kwargs):
+        calls.append(kwargs)
+        yield {"type": "result", "thread_id": "new-thread", "context_tokens": 1}
+
+    fake_ctx["run_codex_engine"] = engine
+    chat = {"id": "aaaaaa", "name": "First", "provider": "codex", "model": "gpt-5.6-sol",
+            "codex_thread_id": "previous", "codex_thread_account": "main"}
+    other = {**chat, "id": "bbbbbb", "name": "Second", "codex_thread_id": "other"}
+    _webapp._save_chats(fake_ctx, {"myproject": {"active": "aaaaaa", "chats": [chat, other]}})
+    client = await aiohttp_client(chats_app)
+    url = "/api/projects/myproject"
+    headers = _auth(fake_ctx)
+    for aid in ("missing", 7, {}):
+        r = await client.patch(url + "/chats/aaaaaa", json={"codex_account": aid}, headers=headers)
+        assert r.status == 400
+    r = await client.patch(url + "/chats/aaaaaa", json={"codex_account": "work", "expected_revision": 0}, headers=headers)
+    assert r.status == 200, await r.text()
+    saved = (await r.json())["chat"]
+    assert saved["codex_account"] == "work" and saved["model"] == chat["model"]
+    assert saved["codex_thread_id"] is None and saved["rotated_from"]["session_id"] == "previous"
+    assert saved["rotated_from"]["trigger"] == "subscription"
+    assert _webapp._load_chats(fake_ctx)["myproject"]["chats"][1] == other
+    if queued:
+        pin = _webapp._pin_chat_runtime(fake_ctx, {"id": "myproject"}, "aaaaaa")
+        item = _webapp._chat_queue_enqueue("1001:42", "hello", "aaaaaa", "myproject", pinned_runtime=pin)
+        assert item["runtime"]["codex_account"] == "work"
+        await _webapp._chat_queue_execute(fake_ctx, "1001:42", item)
+    else:
+        r = await client.post(url + "/chat", json={"prompt": "hello", "chat_id": "aaaaaa"}, headers=headers)
+        assert r.status == 200, await r.text()
+        await r.read()
+    assert len(calls) == 1 and calls[0]["codex_account"] == "work" and not calls[0]["resume_thread_id"]
+    current = _webapp._load_chats(fake_ctx)["myproject"]["chats"][0]
+    assert current["codex_thread_account"] == "work"
+    assert _webapp._session_links.get(fake_ctx["DATA"], "new-thread")["prev"] == "previous"
+    slots.remove("work")
+    r = await client.post(url + "/chat", json={"prompt": "hello", "chat_id": "aaaaaa"}, headers=headers)
+    assert r.status == 409 and len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_queue_keeps_the_codex_default_it_accepted(fake_ctx, monkeypatch):
+    fake_ctx["codex_provider_info"] = _enable_codex(monkeypatch)
+    state = {"active": "work", "accounts": {"work": {"label": "Work"}}}
+    monkeypatch.setattr(_webapp._codex_accounts, "load_state", lambda: state)
+    monkeypatch.setattr(_webapp._codex_accounts, "can_run", lambda aid: True)
+    _webapp._save_chats(fake_ctx, {"myproject": {"active": "aaaaaa", "chats": [
+        {"id": "aaaaaa", "name": "First", "provider": "codex", "model": "gpt-5.6-sol"}]}})
+    calls = []
+
+    async def engine(**kwargs):
+        calls.append(kwargs)
+        yield {"type": "text", "text": "answer"}
+
+    fake_ctx["run_codex_engine"] = engine
+    pin = _webapp._pin_chat_runtime(fake_ctx, {"id": "myproject"}, "aaaaaa")
+    item = _webapp._chat_queue_enqueue("1001:42", "hello", "aaaaaa", "myproject", pinned_runtime=pin)
+    state["active"] = "main"
+    await _webapp._chat_queue_execute(fake_ctx, "1001:42", item)
+    assert len(calls) == 1 and calls[0]["codex_account"] == "work"

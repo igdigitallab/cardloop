@@ -165,18 +165,23 @@ async def api_subscription_logout(req: web.Request) -> web.Response:
     return await _overview(req.app["ctx"])
 
 
-async def _drop_pins(ctx: dict, account: str) -> None:
+async def _drop_pins(ctx: dict, account: str, field: str = "account") -> None:
     """A removed subscription is nobody's pick any more. Left in the records, the picks of a removed `main`
     would move to whatever subscription is added in its place."""
     import webapp
     async with webapp._chats_lock():
         chats = webapp._load_chats(ctx)
-        picked = [c for entry in chats.values() for c in entry.get("chats", []) if c.get("account") == account]
+        picked = [c for entry in chats.values() for c in entry.get("chats", []) if c.get(field) == account]
         for chat in picked:
-            del chat["account"]
+            before = dict(chat)
+            del chat[field]
+            if field == "codex_account":
+                webapp._mark_provider_switch(before, chat)
             chat["runtime_revision"] = chat.get("runtime_revision", 0) + 1
         if picked:
             webapp._save_chats(ctx, chats)
+    if field != "account":
+        return
     projects = [t for t in ctx["topics"].values() if t.get("account") == account]
     for topic in projects:
         topic["account"] = None
@@ -194,6 +199,7 @@ async def api_subscription_remove(req: web.Request) -> web.Response:
     await _log_out(ctx, provider, account)
     if provider == "codex":
         _ok(codex_accounts.forget(account))
+        await _drop_pins(ctx, account, "codex_account")
     elif provider == "claude":
         _ok(accounts.unregister(account))
         await _drop_pins(ctx, account)

@@ -28,10 +28,14 @@ function pinsText(p: Subscription['pins']): string {
 }
 
 /** What goes with it: said before a login is deleted, because no button brings it back. */
-function consequences(provider: ProviderId, s: Subscription): string {
+function consequences(provider: ProviderId, s: Subscription, action: 'logout' | 'remove'): string {
   const out = []
   if (s.default) out.push(s.stand_in ? `Its chats run on ${s.stand_in} until you log in again.`
-    : `${providerLabel(provider)} chats stop until you log in again.`)
+    : `Chats using this ${providerLabel(provider)} login stop until you sign in again.`)
+  if (s.pins?.chats && provider === 'codex') {
+    if (action === 'remove') out.push('Those chats start new sessions and keep earlier messages above the divider.')
+    else if (!s.default) out.push('Chats using this login stop until you sign in again or pick another subscription.')
+  }
   if (s.standing_in) out.push('Chats run on it right now, because the default is signed out.')
   if (s.is_main && provider !== 'grok') {
     const cmd = provider === 'claude' ? 'claude' : 'codex'
@@ -73,6 +77,7 @@ function Status({ provider, s, others }: { provider: ProviderId; s: Subscription
         Same {providerLabel(provider)} account as {others.find(o => o.id === s.twin)?.label ?? s.twin}: one limit for both.
       </div>
     )}
+    {who && !until && <div className="subs-line">Picked by {who}</div>}
     {s.login_ends_soon && s.login_ends
       ? <div className="subs-line subs-warn">Login {loginEndsText(s.login_ends)} ({until}). Log in again to renew it.</div>
       : until && <div className="subs-line">Login works until {until}{who && `. Picked by ${who}`}</div>}
@@ -116,7 +121,7 @@ function Row({ provider, s, others, tag, busy, onLogin, onDo }: {
       <div className="subs-head">
         <RuntimeTagChip tag={tag} />
         <span className="subs-name">{s.label}</span>
-        {s.plan && <span className="subs-plan">{s.plan.toUpperCase()}</span>}
+        {s.plan && <span className="subs-plan">{s.plan.toUpperCase().replace(/^PROLITE$/, 'PRO LITE')}</span>}
         <span className="subs-email" title={s.email}>{s.email}</span>
         <span className="subs-state">{s.off ? 'Off' : s.default && provider !== 'grok' ? 'Default' : ''}</span>
       </div>
@@ -127,8 +132,8 @@ function Row({ provider, s, others, tag, busy, onLogin, onDo }: {
       ) : asking ? (
         <>
           <div className="subs-line">
-            {asking === 'logout' ? `Log ${s.label} out?` : `Remove ${s.label}? This logs it out and takes it off the list; chats stay${pinsText(s.pins) ? `, and ${pinsText(s.pins)} that picked it follow the default` : ''}.`}
-            {' '}{consequences(provider, s)}
+            {asking === 'logout' ? `Log ${s.label} out?` : `Remove ${s.label}? This signs it out and keeps your chats${pinsText(s.pins) ? `, and ${pinsText(s.pins)} that picked it follow the default` : ''}.`}
+            {' '}{consequences(provider, s, asking)}
           </div>
           <div className="subs-actions">
             {button(asking === 'logout' ? 'Yes, log out' : 'Yes, remove', () => { setAsking(null); onDo(asking) }, undefined, true)}
@@ -166,6 +171,7 @@ function Provider({ p, busy, tagOf, onAdd, onLogin, onDo }: {
     <section className="subs-provider" data-testid={`subscriptions-${p.id}`}>
       <div className="subs-provider-head">
         {providerLabel(p.id)}
+        {p.id === 'claude' && <a className="rt-external" href="https://claude.ai/settings/usage" target="_blank" rel="noopener noreferrer">Limits on claude.ai ↗</a>}
         {p.can_add && !naming && <button className="btn btn-secondary" disabled={busy} onClick={add}>+ Add</button>}
       </div>
       {naming && (
@@ -227,7 +233,7 @@ function SubscriptionsDialog({ onClose, onDeviceLogin }: { onClose: () => void; 
         {error && <div className="rt-error" role="alert">⚠ {error}</div>}
         {list?.map(p => (
           <Provider key={p.id} p={p} busy={busy}
-            tagOf={s => providerTag(p.id) ?? runtimes.find(r => r.key === `claude:${s.id}:`)?.tag ?? (s.label[0] || '?').toUpperCase()}
+            tagOf={s => runtimes.find(r => r.key === `${p.id}:${s.id}:`)?.tag ?? providerTag(p.id) ?? (s.label[0] || '?').toUpperCase()}
             onAdd={label => void add(p.id, label)}
             onLogin={s => login(p.id, s.id, s.label)}
             onDo={async (s, verb, body) => !!(await change(() => api.subscriptionDo(p.id, s.id, verb, body)))} />

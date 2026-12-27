@@ -2,8 +2,10 @@
 /** spec-093: the ONE visual vocabulary for a runtime — `M 18% — 1h 9m`.
  *  Used by the top pill, the mobile composer pill, the pill's dropdown, the chat's model
  *  menu and the chat tabs, so the same subscription never looks two different ways. */
-import { fmtPct, fmtReset, fmtResetShort, pickClass } from './usageFormat'
-import { leadWindow, type RuntimeRow } from '../lib/runtimeStatus'
+import { providerShort } from '../lib/providers'
+import { Check } from 'lucide-react'
+import { fmtPct, fmtReset, fmtResetShort, limitLabel, pickClass } from './usageFormat'
+import { leadWindow, runtimeName, windowKeys, type RuntimeRow } from '../lib/runtimeStatus'
 
 export function RuntimeTagChip({ tag, title, className = '' }: { tag: string; title?: string; className?: string }) {
   return <span className={`rt-tag ${className}`} title={title}>{tag}</span>
@@ -70,57 +72,75 @@ export function rowStats(row: RuntimeRow, now: number, compact = false): Runtime
   if (!row.twin) return runtimeStats(row, now, compact)
   return {
     pct: `= ${row.twin.tag}`, reset: '', cls: 'usage-yellow',
-    title: `${row.name} is signed in to the same Claude account as ${row.twin.name}: one subscription, one limit`,
+    title: `${row.name} uses the same ${providerShort(row.provider)} account as ${row.twin.name} and shares its limits`,
   }
 }
 
-/** One runtime as a list row: `[M] Main MAX ········ 18% — 1h 9m  ●`. */
+/** All reported windows belong directly under the subscription they measure. */
+function Windows({ row, now }: { row: RuntimeRow; now: number }) {
+  if (row.twin) return <span className="rt-note">Shared limits with {row.twin.name}</span>
+  if (!row.hasQuota) return <span className="rt-note">{row.limitsNote || 'No subscription used'}</span>
+  if (!row.windows) return row.available ? <span className="rt-note">Limits not read yet</span> : null
+  return <>
+    {windowKeys(row).map(key => {
+      const d = row.windows![key]
+      const reset = d.resets_at != null && d.resets_at <= now
+      const unknown = d.utilization == null
+      const color = row.stale || reset || (unknown && d.status !== 'rejected') ? 'usage-dim' : pickClass(d)
+      const label = limitLabel(key, d).replace(/^5-hour window$/, '5 hours').replace(/^Week( \(all\))?$/, 'Weekly')
+      return (
+        <span key={key} className={`rt-window ${color}`}>
+          <span className="rt-window-name">{label}</span>
+          <span className="rt-track" aria-hidden="true">
+            {!reset && d.utilization != null && d.utilization > 0 && <span style={{ width: `${Math.min(100, d.utilization * 100)}%` }} />}
+          </span>
+          <span className="rt-used">{reset ? '—' : fmtPct(d.utilization) || (d.status === 'rejected' ? 'Limit' : '—')}</span>
+          <span className="rt-reset">{reset ? 'Reset' : fmtReset(d.resets_at, now)}</span>
+        </span>
+      )
+    })}
+    {row.stale && row.ts && <span className="rt-note">Last read {fmtReset(now, row.ts)} ago</span>}
+  </>
+}
+
 export function RuntimeLine({
-  row, now, selected, pinnable, isDefault, disabled, onPick, trailing,
+  row, now, selected, pinnable, disabled, onPick,
 }: {
   row: RuntimeRow
   now: number
-  selected?: boolean
-  /** The chat INHERITS this selected runtime (no pin of its own): clicking it pins the chat
-   *  here, so a later switch of the default no longer drags it along. */
-  pinnable?: boolean
-  /** Marks the runtime unpinned chats inherit. */
-  isDefault?: boolean
-  disabled?: boolean
-  onPick?: () => void
-  trailing?: React.ReactNode
+  selected: boolean
+  pinnable: boolean
+  disabled: boolean
+  onPick: () => void
 }) {
   const s = rowStats(row, now)
-  const inert = disabled || !onPick
-  const pinHere = !!selected && !!pinnable
+  const inert = disabled || (selected && !pinnable)
   return (
-    <div
+    <button
+      type="button"
       role="option"
       data-provider={row.provider}
       data-runtime-key={row.key}
-      aria-selected={!!selected}
+      aria-selected={selected}
       aria-disabled={inert}
-      className={`rt-line${selected ? ' selected' : ''}${pinHere ? ' pin-here' : ''}${!row.available ? ' is-off' : ''}${inert ? ' inert' : ''}`}
-      title={!row.available ? `${row.name}: ${row.reason || 'unavailable'}`
-        : pinHere ? `${s.title}. This chat follows the default — click to pin it to ${row.name}`
-        : s.title}
+      className={`rt-line${selected ? ' selected' : ''}`}
+      title={!row.available ? row.reason : selected && pinnable ? `${s.title}. Click to pin this chat here.` : s.title}
       onMouseDown={e => {
+        if (e.button !== 0) return
         e.preventDefault()
-        if (inert || (selected && !pinnable)) return
-        onPick?.()
+        if (!inert) onPick()
       }}
+      onClick={e => { if (e.detail === 0 && !inert) onPick() }}
     >
-      <RuntimeTagChip tag={row.tag} />
-      <span className="rt-line-name">
-        {row.name}
+      <span className="rt-line-top">
+        <RuntimeTagChip tag={row.tag} />
+        <span className="rt-line-name">{runtimeName(row)}</span>
+        {selected && <Check className="rt-selected" size={15} strokeWidth={2.6} aria-label="Selected" />}
         {row.plan && <span className="rt-line-plan">{row.plan}</span>}
-        {isDefault && <span className="rt-line-default">default</span>}
+        {!row.hasQuota && row.limitsNote && <span className="rt-line-stat usage-dim">{s.pct}</span>}
       </span>
-      <span className={`rt-line-stat ${s.cls}`}>
-        {s.pct}{s.reset && <span className="rt-line-reset"> — {s.reset}</span>}
-      </span>
-      {/* ● = pinned to this chat, ○ = selected by inheritance (follows the default). */}
-      <span className="rt-line-mark">{trailing ?? (selected ? (pinnable ? '○' : '●') : '')}</span>
-    </div>
+      <Windows row={row} now={now} />
+      {!row.available && !row.loginRequired && <span className="rt-note rt-unavailable">{row.reason || 'Unavailable'}</span>}
+    </button>
   )
 }

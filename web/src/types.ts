@@ -151,6 +151,7 @@ export interface AgentProviderInfo {
   /** spec-092 P3: always present (empty for providers with no backend dimension). */
   backends?: AgentProviderBackend[]
   error?: string | null
+  subscription_label?: string
   /** spec-095: subscription plan the adapter reported (e.g. a Grok tier); optional. */
   plan_type?: string | null
   /** spec-095: extras the Grok row carries beyond Codex's (CLI build, advisories, sandbox facts).
@@ -613,6 +614,8 @@ export interface Chat {
   provider: Provider
   model: string | null
   codex_thread_id: string | null
+  codex_account?: string | null
+  codex_thread_account?: string | null
   /** spec-095: Grok's own resume id, parallel to `codex_thread_id` (absent = never ran on Grok). */
   grok_session_id?: string | null
   /** spec-092: Claude subscription pinned to THIS chat (null = inherit the project's). */
@@ -817,7 +820,7 @@ export interface PrevSession {
   next_provider?: Provider
   /** What reset the context: auto-rotation, ↺ by hand, "New session"; null when recognised from
    *  an older session's handoff rather than recorded at the reset. */
-  trigger: 'auto' | 'manual' | 'new' | 'switch' | null
+  trigger: 'auto' | 'manual' | 'new' | 'switch' | 'subscription' | null
   /** Unix seconds of the reset, when recorded. */
   at: number | null
   /** Context size that triggered an auto-rotation. */

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { api, UsageDashboard, UsageLedger } from '../api'
 import { fmtReset, pickClass, fmtPct, limitLabel } from '../components/usageFormat'
-import { buildRuntimeRows, serverNow, spareCodexRows, useRuntimeStatus, windowKeys } from '../lib/runtimeStatus'
+import { buildRuntimeRows, runtimeName, serverNow, useRuntimeStatus, windowKeys } from '../lib/runtimeStatus'
 import {
   PROVIDER_IDS, isAdapterProvider, providerLabel, providerShort, providerSubscription, usageSectionVisible,
   type Provider, type UsageFilter,
@@ -101,13 +101,13 @@ function LiveLimitsPanel() {
   const status = useRuntimeStatus()
   const now = serverNow(status)
   const all = buildRuntimeRows(status.providers, status.usage)
-  const rows = [...all, ...spareCodexRows(status.usage, now)].filter(r => r.windows && !r.twin)
+  const rows = all.filter(r => r.windows && !r.twin)
   if (!rows.length) return <div className="usage-empty">No live limit data available yet.</div>
   return (
     <div className="usage-live-limits">
       {rows.flatMap(r => {
         // One block per subscription: slots on one login share it and its name ("Main + work").
-        const name = [r, ...all.filter(o => o.twin?.key === r.key)].map(o => o.name).join(' + ')
+        const name = [r, ...all.filter(o => o.twin?.key === r.key)].map(runtimeName).join(' + ')
         return windowKeys(r).map(k => {
           const d = r.windows![k]
           return (

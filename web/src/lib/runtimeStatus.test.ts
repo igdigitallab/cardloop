@@ -576,3 +576,43 @@ test('a login that ends within days is on the row; a far one is not', () => {
   Object.assign(p.accounts![1], { login_expires_at: '2026-12-29T12:55:35Z', login_ends_soon: true })
   assert.deepEqual(buildRuntimeRows([p], null).map(r => r.loginEnds), [undefined, '2026-12-29T12:55:35Z'])
 })
+
+test('Codex picks and quota follow ids through a rename, a changed default and removal', () => {
+  const accounts = [
+    { id: 'main', label: 'Personal', active: false, available: true },
+    { id: 'extra', label: 'Work', active: true, available: true },
+  ]
+  const usage: UsageLimits = { now: NOW, limits: {}, codex_accounts: [
+    { id: 'extra', label: 'Old', active: false, plan_type: 'prolite', ts: NOW, limits: { secondary: win(.01) } },
+    { id: 'main', label: 'Main', active: true, plan_type: 'team', ts: NOW, limits: { primary: win(0), secondary: win(.16) } },
+  ] }
+  const rows = buildRuntimeRows([{ ...CODEX, accounts }], usage)
+  assert.deepEqual(rows.map(r => [r.key, r.name, r.plan, r.tag, windowKeys(r), runtimeStats(r, NOW).pct]), [
+    ['codex:main:', 'Codex · Personal', 'TEAM', 'C1', ['primary', 'secondary'], '0%'],
+    ['codex:extra:', 'Codex · Work', 'PRO LITE', 'C2', ['secondary'], '1%'],
+  ])
+  assert.equal(effectiveRuntimeKey({ provider: 'codex', codex_account: 'main' }, {}, 'other', undefined, 'extra'), rows[0].key)
+  assert.equal(effectiveRuntimeKey({ provider: 'codex' }, {}, 'other', undefined, 'extra'), rows[1].key)
+  const remaining = buildRuntimeRows([{ ...CODEX, accounts: accounts.slice(1) }], usage)
+  assert.equal(remaining.length, 1)
+  assert.equal(remaining[0].tag, 'C')
+  assert.equal(runtimeStats(remaining[0], NOW).pct, '1%')
+})
+
+test('Codex never borrows a number from another login while a changed default refreshes', () => {
+  const accounts = [{ id: 'new', label: 'New', active: true, available: true }]
+  const [row] = buildRuntimeRows([{ ...CODEX, accounts }], { now: NOW, limits: {}, codex_account: 'old',
+    codex: { limits: { primary: win(.83) }, ts: NOW, plan_type: 'team', limit_name: null } })
+  assert.equal(row.windows, null)
+  assert.equal(row.plan, '')
+})
+
+test('two Codex slots on one login share the same limit, and Grok keeps its custom label', () => {
+  const accounts = [
+    { id: 'main', label: 'Personal', active: false, available: true },
+    { id: 'other', label: 'Other', active: true, available: true, same_login_as: 'main' },
+  ]
+  const [main, twin, grok] = buildRuntimeRows([{ ...CODEX, accounts }, { ...GROK, subscription_label: 'Studio' }], null)
+  assert.equal(twin.twin?.key, main.key)
+  assert.equal(grok.name, 'Grok · Studio')
+})

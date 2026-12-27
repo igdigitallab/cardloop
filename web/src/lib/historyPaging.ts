@@ -138,6 +138,7 @@ function resetReason(prev: PrevSession): string {
       ? `Auto-rotation at ${Math.round(prev.context_tokens / 1000)}K tokens`
       : 'Auto-rotation'
   }
+  if (prev.trigger === 'subscription') return 'Subscription changed'
   if (prev.trigger === 'manual') return 'Session reset by hand'
   if (prev.trigger === 'new') return 'New session started from the session menu'
   return 'Context reset'

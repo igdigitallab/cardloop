@@ -19,7 +19,7 @@ import {
 
 /** One selectable runtime, in the unified shape every surface renders. */
 export interface RuntimeRow {
-  /** `claude:<account>:` · `claude::<backend>` · `<provider>::` — the picker's own key scheme. */
+  /** `codex:<account>:` · `claude:<account>:` · `claude::<backend>` · `<provider>::` — the picker's own key scheme. */
   key: string
   /** Short letter tag: M (main), W (work), L (local Ollama), and each adapter provider's
    *  fixed tag from the provider table (C = Codex, G = Grok). */
@@ -29,6 +29,7 @@ export interface RuntimeRow {
   provider: Provider
   /** Explicit Claude account id; null for runtimes with no account dimension. */
   account: string | null
+  codexAccount?: string
   /** "" = the provider's own cloud endpoint, "ollama" = the local box. */
   backend: string
   available: boolean
@@ -53,7 +54,7 @@ export interface RuntimeRow {
   /** This slot is signed in to the subscription of the row named here: one plan, one limit. Lists
    *  point at that row instead of repeating its number (`rowStats`). */
   twin?: { key: string; tag: string; name: string }
-  /** True for the globally active Claude account (what unpinned chats and cards inherit). */
+  /** True for the provider's default account. */
   isGlobalDefault: boolean
   defaultModel?: string
 }
@@ -69,6 +70,7 @@ export interface CurrentChat {
   inheritedKey: string
   /** True when this chat carries its own pin (account, provider or backend). */
   pinned: boolean
+  followsCodexDefault?: boolean
   /** Project-level account pin, if any — unpinned chats here follow it, not the global. */
   projectAccount: string | null
   /** Project-level backend pin: outranks every chat in the project. */
@@ -102,9 +104,15 @@ function emit(next: Partial<Snapshot>) {
   listeners.forEach(l => l())
 }
 
+// Ignore a slow poll if a later manager action already requested a fresh snapshot.
+let usageRequest = 0
+let registryRequest = 0
+
 async function loadUsage() {
+  const request = ++usageRequest
   try {
     const usage = await api.usage()
+    if (request !== usageRequest) return
     emit({ usage, usageAt: Date.now() / 1000 })
   } catch { /* keep the last good reading */ }
 }
@@ -122,8 +130,10 @@ export function serverNow(s: Pick<Snapshot, 'usage' | 'usageAt'>): number {
 let providersSig = ''
 
 async function loadProviders() {
+  const request = ++registryRequest
   try {
     const res = await api.agentProviders()
+    if (request !== registryRequest) return
     const sig = JSON.stringify(res.providers)
     if (sig === providersSig && snap.providersLoaded) return
     providersSig = sig
@@ -181,11 +191,10 @@ export function useRuntimeProviders(): AgentProviderInfo[] {
   return useSyncExternalStore(subscribe, () => snap.providers)
 }
 
-/** Which Claude subscriptions exist right now, as one string (equal values never re-render). It changes
- *  when one is turned off or on, and that is when a chat's or project's pin starts or stops counting. */
-export function useClaudeAccountIds(): string {
-  return useSyncExternalStore(subscribe, () =>
-    (snap.providers.find(p => p.provider === 'claude')?.accounts ?? []).map(a => a.id).join(' '))
+/** Removing a subscription or turning one off may change saved chat pins. */
+export function useSubscriptionIds(): string {
+  return useSyncExternalStore(subscribe, () => snap.providers
+    .map(p => `${p.provider}:${(p.accounts ?? []).map(a => a.id).join(',')}`).join(' '))
 }
 
 /** Only the globally active account id (a string — equal values never re-render). */
@@ -194,7 +203,7 @@ export function useGlobalAccountId(): string {
 }
 
 const CURRENT_FIELDS: (keyof CurrentChat)[] = [
-  'owner', 'projectName', 'chatName', 'runtimeKey', 'inheritedKey', 'pinned', 'projectAccount',
+  'owner', 'projectName', 'chatName', 'runtimeKey', 'inheritedKey', 'pinned', 'followsCodexDefault', 'projectAccount',
   'projectBackend', 'busy', 'error',
 ]
 
@@ -344,29 +353,40 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
         seeds.push({ key, seed: FIXED_TAGS[b.id] || b.id, fixed: !!FIXED_TAGS[b.id] })
       }
     } else {
-      const key = `${p.provider}::`
-      // With several Codex subscriptions the row says which one the numbers belong to.
-      const slot = p.provider === 'codex' ? usage?.codex_accounts?.find(a => a.active)?.label : undefined
-      const name = providerLabel(p.provider) + (slot ? ` · ${slot}` : '')
-      // Codex is the one adapter that publishes subscription windows (`usage.codex`). Every other
-      // adapter - and any provider this build has never heard of - is a muted row: unknown is never
-      // green, and a bar would be invented.
       const reports = providerReportsLimits(p.provider)
-      const codex = p.provider === 'codex' ? usage?.codex ?? null : null
-      const ts = codex?.ts ?? null
-      rows.push({
-        key, name,
-        plan: (codex?.plan_type || p.plan_type || '').toUpperCase(), provider: p.provider, account: null,
-        backend: '', available: p.available && p.enabled,
-        reason: !p.enabled ? `${name} is switched off in this install`
-          : p.available ? undefined : (p.error || `${name} is not available`),
-        hasQuota: reports,
-        ...(reports ? {} : { limitsNote: 'limits not reported' }),
-        windows: codex?.limits && Object.keys(codex.limits).length ? codex.limits : null,
-        ts, stale: ts != null && now - ts > LIMITS_STALE_AFTER_SEC, isGlobalDefault: false,
-        defaultModel,
+      const slots = p.provider === 'codex' && p.accounts?.length ? p.accounts : [null]
+      const tag = FIXED_TAGS[p.provider] || p.provider
+      slots.forEach((slot, i) => {
+        const key = `${p.provider}:${slot?.id ?? ''}:`
+        const label = slot?.label || p.subscription_label
+        const base = providerLabel(p.provider)
+        const name = label && label !== base ? `${base} · ${label}` : base
+        // Join by id, never by position or display name. The two requests can finish
+        // on opposite sides of a switch, rename, addition or removal.
+        const reading = p.provider !== 'codex' || (slot && !slot.available) ? null
+          : slot && usage?.codex_accounts ? usage.codex_accounts.find(a => a.id === slot.id)
+          : !slot || (slot.active && (!usage?.codex_account || usage.codex_account === slot.id)) ? usage?.codex : null
+        const ts = reading?.ts ?? null
+        const twin = slot?.same_login_as
+        if (twin && slot.available && p.accounts?.some(a => a.id === twin && a.available)) {
+          twinKeys[key] = `${p.provider}:${twin}:`
+        }
+        const plan = reading?.plan_type || slot?.plan || ((!slot || slot.active) && p.plan_type) || ''
+        rows.push({
+          key, name, plan: plan.toUpperCase().replace(/^PROLITE$/, 'PRO LITE'),
+          provider: p.provider, account: null, codexAccount: slot?.id, backend: '',
+          available: p.available && p.enabled && (!slot || slot.available),
+          reason: !p.enabled ? `${base} is switched off in this install`
+            : slot && !slot.available ? slot.reason || 'Signed out'
+            : p.available ? undefined : (p.error || `${base} is not available`),
+          hasQuota: reports,
+          ...(reports ? {} : { limitsNote: 'limits not reported' }),
+          windows: reading?.limits && Object.keys(reading.limits).length ? reading.limits : null,
+          ts, stale: ts != null && now - ts > LIMITS_STALE_AFTER_SEC,
+          isGlobalDefault: !!slot?.active, defaultModel,
+        })
+        seeds.push({ key, seed: slots.length > 1 ? `${tag}${i + 1}` : tag, fixed: !!FIXED_TAGS[p.provider] })
       })
-      seeds.push({ key, seed: FIXED_TAGS[p.provider] || p.provider, fixed: !!FIXED_TAGS[p.provider] })
     }
   }
   // Two registry entries with one key (a duplicated account id) would render as one React key
@@ -380,15 +400,12 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
   })
 }
 
-/** The Codex subscriptions that are not the default: nothing runs on them, so they are no runtime to
- *  pick, but their limits are why the operator keeps them. For the lists of windows only. */
-export function spareCodexRows(usage: UsageLimits | null, now: number): RuntimeRow[] {
-  return (usage?.codex_accounts ?? []).filter(a => !a.active).map(a => ({
-    key: `codex:${a.id}:`, tag: providerTag('codex') ?? 'C', name: `${providerLabel('codex')} · ${a.label}`,
-    plan: (a.plan_type || '').toUpperCase(), provider: 'codex', account: a.id, backend: '', available: true,
-    hasQuota: true, windows: a.limits && Object.keys(a.limits).length ? a.limits : null, ts: a.ts,
-    stale: a.ts != null && now - a.ts > LIMITS_STALE_AFTER_SEC, isGlobalDefault: false,
-  }))
+export function runtimeName(row: RuntimeRow): string {
+  return row.account && row.provider === 'claude' ? `Claude · ${row.name}` : row.name
+}
+
+export function defaultCodexAccount(providers: AgentProviderInfo[]): string {
+  return providers.find(p => p.provider === 'codex')?.accounts?.find(a => a.active)?.id ?? ''
 }
 
 /** The row to show when the registry does not list the runtime on screen (first paint, a
@@ -401,10 +418,7 @@ export function fallbackRuntimeRow(key: string, globalKey: string, usage: UsageL
   const own = key === globalKey && !!usage
   const tag = providerTag(provider) ?? (backend === 'ollama' ? 'L'
     : ((account || provider || '?')[0] || '?').toUpperCase())
-  // Only the cockpit's own harness has an account dimension; every other provider - a known
-  // adapter or a name this build has never heard of - is its own runtime, named from the table
-  // (an unknown one by its raw id). It gets NO quota unless it is one that publishes windows:
-  // the fallback must not paint a limit the server never reported.
+  // A missing registry entry gets no assumed quota.
   const native = !provider || (isKnownProvider(provider) && !isAdapterProvider(provider))
   const local = backend === 'ollama'
   const hasQuota = !local && providerReportsLimits(provider || DEFAULT_PROVIDER)
@@ -426,12 +440,12 @@ export function globalDefaultAccount(providers: AgentProviderInfo[], usage: Usag
     || 'main'
 }
 
-/** THE chain. The runtime a chat actually runs on: a non-Claude provider is its own runtime;
+/** THE chain. The runtime a chat actually runs on: Codex resolves chat -> Codex default;
  *  on Claude a project backend pin outranks the chat's (webapp `_resolve_run_backend`), and
  *  the account resolves chat -> project -> global -> main. Every surface that shows or
  *  highlights a chat's runtime must come through here. */
 export function effectiveRuntimeKey(
-  chat: Pick<Chat, 'provider' | 'account' | 'backend'> | null | undefined,
+  chat: Pick<Chat, 'provider' | 'account' | 'codex_account' | 'backend'> | null | undefined,
   project: { account?: string | null; backend?: string | null },
   globalAccount: string,
   /** Accounts that cannot run right now. The server treats a PROJECT pin on one of them as
@@ -439,8 +453,10 @@ export function effectiveRuntimeKey(
    *  project's account there would name a subscription nobody is spending. A CHAT pin is
    *  strict server-side (the turn is refused), so it is still shown as-is. */
   unusable?: ReadonlySet<string>,
+  codexDefault = '',
 ): string {
   const provider = chat?.provider ?? 'claude'
+  if (provider === 'codex') return `codex:${chat?.codex_account || codexDefault}:`
   if (provider !== 'claude') return `${provider}::`
   const backend = project.backend || chat?.backend || ''
   if (backend) return `claude::${backend}`
