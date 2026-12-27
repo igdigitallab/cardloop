@@ -29,6 +29,7 @@ import grok_jsonl
 from forget import ContentItem, SessionArtifacts
 
 _LINE_CAP = 16 * 1024 * 1024
+_ANSWER_CAP = 64 * 1024                   # streamed answer chunks are handed over in pieces of about this size
 _BUSY_SEC = 5.0                           # how long a locked db is waited for before it is a leftover
 _PROC_ROOT = Path("/proc")
 _SEARCH_DB = "session_search.sqlite"
@@ -289,6 +290,93 @@ def _grok_processes() -> "list[tuple[int, str, str, str]]":
 
 
 # ------------------------------------------------------------------------------------------
+# updates.jsonl
+# ------------------------------------------------------------------------------------------
+
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _update_ts(row: dict, meta: dict) -> "float | None":
+    """Epoch SECONDS of one update (attribution matches a prompt only when it has a time)."""
+    ms, sec = meta.get("agentTimestampMs"), row.get("timestamp")
+    if isinstance(ms, int) and not isinstance(ms, bool):
+        return ms / 1000
+    return float(sec) if isinstance(sec, int) and not isinstance(sec, bool) else None
+
+
+def _output_text(update: dict) -> str:
+    """What a finished tool call returned: its content blocks, else the raw output as JSON."""
+    content = update.get("content")
+    texts = [c["content"]["text"] for c in (content if isinstance(content, list) else [])
+             if isinstance(c, dict) and isinstance(c.get("content"), dict)
+             and isinstance(c["content"].get("text"), str)]
+    if texts:
+        return "\n".join(texts)
+    raw = update.get("rawOutput")
+    return json.dumps(raw, ensure_ascii=False) if raw else ""
+
+
+def _update_items(path: Path) -> Iterator[ContentItem]:
+    """``updates.jsonl`` from its start, no feed limits. After a compaction rewrote
+    ``chat_history.jsonl`` this file is the only place the older prompts, answers and tool output
+    are left. Streamed: at most ``_ANSWER_CAP`` of an answer is held."""
+    answer: "list[str]" = []
+    held, key, at = 0, None, None
+
+    def flush() -> "Iterator[ContentItem]":
+        nonlocal answer, held
+        text = "".join(answer)
+        answer, held = [], 0
+        if text.strip():
+            yield ContentItem("assistant", text, ts=at)
+
+    for _off, row in grok_jsonl.iter_jsonl(path, max_bytes=1 << 62, max_line=_LINE_CAP, from_head=True):
+        params = _dict(row.get("params"))
+        update = _dict(params.get("update"))
+        kind, meta = update.get("sessionUpdate"), _dict(params.get("_meta"))
+        content = _dict(update.get("content"))
+        if kind == "agent_message_chunk":
+            if not isinstance(content.get("text"), str):
+                continue
+            here = (str(meta.get("promptId")), str(meta.get("streamStartMs")))
+            if here != key or held >= _ANSWER_CAP:
+                yield from flush()
+                key, at = here, _update_ts(row, meta)
+            answer.append(content["text"])
+            held += len(content["text"])
+            continue
+        if kind == "user_message_chunk":
+            yield from flush()
+            if isinstance(content.get("text"), str) and content["text"].strip():
+                own = _dict(update.get("_meta"))
+                # only a message the operator sent counts as a turn (uuid); harness events do not
+                harness = own.get("hostTurn") or own.get("hideFromScrollback")
+                yield ContentItem("prompt", content["text"].strip(), ts=_update_ts(row, meta),
+                                  uuid=None if harness else f"{meta.get('eventId')}@{meta.get('agentTimestampMs')}")
+        elif kind == "tool_call":
+            yield from flush()
+            name, raw = grok_engine._Mapper._tool_name(update), update.get("rawInput")
+            try:
+                name, inp = grok_engine.map_tool(name, raw)
+            except Exception:  # noqa: BLE001 - odd arguments must not hide the rest of the file
+                inp = raw
+            inp = inp if isinstance(inp, dict) else {}
+            yield ContentItem("tool_use", json.dumps(inp, ensure_ascii=False), tool=name, tool_input=inp,
+                              uuid=str(update.get("toolCallId") or "") or None)
+        elif kind == "tool_call_update":
+            text = _output_text(update)
+            action = _dict(_dict(update.get("rawOutput")).get("action"))
+            if isinstance(action.get("query"), str):      # a backend web search: the query is only here
+                inp = {"query": action["query"]}
+                yield ContentItem("tool_use", json.dumps(inp, ensure_ascii=False), tool="WebSearch",
+                                  tool_input=inp, uuid=str(update.get("toolCallId") or "") or None)
+            if text:
+                yield ContentItem("tool_result", text, uuid=str(update.get("toolCallId") or "") or None)
+    yield from flush()
+
+
+# ------------------------------------------------------------------------------------------
 # the adapter
 # ------------------------------------------------------------------------------------------
 
@@ -399,6 +487,7 @@ class GrokAdapter:
                     content = row.get("content")
                     text = content if isinstance(content, str) else "\n".join(grok_history._parts_text(content))
                     yield ContentItem("tool_result", text, uuid=row.get("tool_call_id"))
+            yield from _update_items(sdir / "updates.jsonl")
 
     # -- delete -------------------------------------------------------------------------------
     def delete(self, ctx: Mapping[str, Any], art: SessionArtifacts) -> dict:

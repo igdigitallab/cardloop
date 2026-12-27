@@ -39,6 +39,30 @@ Switches (env):
   FAKE_GROK_LOG             append every received message (jsonl)
   FAKE_GROK_LEAK            a value written to stderr verbatim (the redaction test)
   FAKE_GROK_REALTIME=1      honour the fixture's `t` deltas
+
+Scenario mode (spec-102) - switched on with FAKE_GROK_SCENARIO=1
+  No fixture is replayed: the PROMPT TEXT picks what happens, and the fake keeps the session files the
+  real CLI keeps (``$GROK_HOME/sessions/<quoted cwd>/<uuid>/``: chat_history.jsonl, updates.jsonl,
+  summary.json, signals.json, compaction_checkpoints/), so history survives reloads and later turns.
+  Works for any number of turns, each in its own process, like the real `--no-leader` agent. Session
+  ids are real UUIDs. In the e2e harness (tests/e2e/grok_support.py) give a project
+  ``("synthetic_text", {"SCENARIO": "1"})`` in FIXTURE_BY_PROJECT - the wrapper turns the key into
+  FAKE_GROK_SCENARIO.
+
+  prompt                      what the turn does
+  (anything else)             answers "Fake Grok answer <turn>.", one model request
+  contains ``grok:bigctx``    ... and that request is FAKE_GROK_BIG_TOKENS large
+  contains ``grok:autocompact``  a tool call, an automatic compaction (start, pause, completed), the answer
+  ``/compact``                a manual compaction: pause, completed (no start event, as the real CLI).
+                              Chat history is REWRITTEN. session/cancel during the pause stops it
+  ``/compact fail``           pause, auto_compact_failed; nothing changes
+
+  FAKE_GROK_CONTEXT_TOKENS    request size of the first turn (default 120000); each later turn adds
+  FAKE_GROK_GROWTH            ... this much (default 1500)
+  FAKE_GROK_BIG_TOKENS        see grok:bigctx (default 200000)
+  FAKE_GROK_COMPACTED_TOKENS  `tokens_after` of a compaction, and where growth restarts (default 14000)
+  FAKE_GROK_COMPACT_PAUSE     seconds a compaction takes, so a UI test can see it run (default 1.5)
+  signals.json reports a tenth of the real size on purpose - the real CLI does (M18).
 """
 import json
 import os
@@ -49,7 +73,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "grok"
@@ -242,6 +268,209 @@ class Fake:
             self.generic(msg)
 
 
+class Scenario(Fake):
+    """FAKE_GROK_SCENARIO=1 (see the module docstring): the prompt text picks the behaviour."""
+
+    def __init__(self):
+        super().__init__()
+        self.prelude = {}      # request method -> the recorded result
+        methods = {}
+        for line in (FIXTURES / "synthetic_text.jsonl").read_text().splitlines():
+            entry = json.loads(line)
+            msg = entry["msg"]
+            if entry["dir"] == "c2a" and "method" in msg:
+                methods[msg.get("id")] = msg["method"]
+            elif entry["dir"] == "a2c" and "result" in msg and msg.get("id") in methods:
+                self.prelude[methods[msg["id"]]] = msg["result"]
+        self.sid = ""
+        self.dir = None
+        self.events = 0        # the real CLI numbers events per process
+
+    # --- session files ----------------------------------------------------------------
+    def open_session(self, sid, cwd):
+        self.sid = sid
+        self.cwd = cwd
+        self.dir = Path(ENV["GROK_HOME"]) / "sessions" / urllib.parse.quote(cwd, safe="") / sid
+        self.dir.mkdir(parents=True, exist_ok=True)
+        state = self.dir / "fake_state.json"
+        self.state = json.loads(state.read_text()) if state.exists() else {
+            "turns": 0, "prompts": 0, "answers": 0, "compactions": 0, "size": 0,
+            "created": datetime.now(timezone.utc).isoformat()}
+
+    def save(self):
+        (self.dir / "fake_state.json").write_text(json.dumps(self.state))
+        (self.dir / "summary.json").write_text(json.dumps({
+            "info": {"id": self.sid, "cwd": self.cwd}, "session_summary": "",
+            "created_at": self.state["created"], "updated_at": datetime.now(timezone.utc).isoformat(),
+            "current_model_id": "grok-4.7"}))
+        (self.dir / "signals.json").write_text(json.dumps({
+            "userMessageCount": self.state["prompts"], "assistantMessageCount": self.state["answers"],
+            "compactionCount": self.state["compactions"], "contextWindowTokens": 256000,
+            "contextTokensUsed": self.state["size"] // 10}))
+
+    def history(self, row, mode="a"):
+        with (self.dir / "chat_history.jsonl").open(mode) as fh:
+            fh.write(json.dumps(row) + "\n")
+
+    def update(self, kind, body=None, *, meta=None, wire=True, xai=False):
+        """One notification: on the wire (unless ``wire=False``) and appended to updates.jsonl."""
+        self.events += 1
+        now = time.time()
+        params = {"sessionId": self.sid, "update": {"sessionUpdate": kind, **(body or {})},
+                  "_meta": {"eventId": f"{self.sid}-{self.events}", "agentTimestampMs": int(now * 1000),
+                            **(meta or {})}}
+        if wire:
+            out({"jsonrpc": "2.0", "method": "_x.ai/session_notification" if xai else "session/update",
+                 "params": params})
+        with (self.dir / "updates.jsonl").open("a") as fh:
+            fh.write(json.dumps({"timestamp": int(now), "timestamp_us": int(now * 1e6),
+                                 "method": "_x.ai/session/update" if xai else "session/update",
+                                 "params": params}, separators=(",", ":")) + "\n")
+
+    # --- turns ------------------------------------------------------------------------
+    def pause(self, seconds):
+        """Wait like a busy agent. True when the client cancelled meanwhile."""
+        end = time.time() + seconds
+        while time.time() < end:
+            msg = self.recv(timeout=max(0.01, end - time.time()))
+            if msg == "timeout":
+                break
+            if msg is None:
+                self.eof()
+            if msg.get("method") == "session/cancel":
+                if not ENV.get("FAKE_GROK_IGNORE_CANCEL"):
+                    return True
+                continue
+            self.generic(msg)
+        return False
+
+    def respond(self, mid, stop="end_turn", meta=None):
+        out({"jsonrpc": "2.0", "id": mid, "result": {
+            "stopReason": stop, "_meta": {"sessionId": self.sid, "totalTokens": 0, **(meta or {})}}})
+
+    def compact(self, automatic):
+        """True = compacted, False = cancelled."""
+        before = self.state["size"] or int(ENV.get("FAKE_GROK_CONTEXT_TOKENS", "120000"))
+        after = int(ENV.get("FAKE_GROK_COMPACTED_TOKENS", "14000"))
+        if automatic:
+            self.update("auto_compact_started", {"tokens_used": before, "context_window": 256000,
+                                                 "percentage": before * 100 // 256000,
+                                                 "reason": "Context window 80% full"}, xai=True)
+        if self.pause(float(ENV.get("FAKE_GROK_COMPACT_PAUSE", "1.5"))):
+            self.update("auto_compact_cancelled", xai=True)
+            return False
+        checkpoints = self.dir / "compaction_checkpoints"
+        checkpoints.mkdir(exist_ok=True)
+        checkpoint = str(uuid.uuid4())
+        (checkpoints / f"{checkpoint}.json").write_text(json.dumps({"checkpoint_id": checkpoint}))
+        self.state.update(size=after, compactions=self.state["compactions"] + 1)
+        self.history({"type": "system", "content": "You are a fake."}, "w")
+        self.history({"type": "user", "synthetic_reason": "compaction_meta", "content": [
+            {"type": "text", "text": "This session is being continued from a summary."}]})
+        done = {"tokens_before": before, "tokens_after": after, "summary_preview": None}
+        if automatic:
+            done["elapsed_ms"] = int(float(ENV.get("FAKE_GROK_COMPACT_PAUSE", "1.5")) * 1000)
+        self.update("compaction_checkpoint", {"checkpoint_id": checkpoint}, wire=False, xai=True)
+        self.update("auto_compact_completed", done, xai=True)
+        self.save()
+        return True
+
+    def request(self, size):
+        self.update("response_completed", {"usage": {
+            "input_tokens": size - size // 2, "cache_read_input_tokens": size // 2,
+            "cache_creation_input_tokens": 0, "output_tokens": 20, "reasoning_tokens": 0}}, xai=True)
+
+    def turn_completed(self, started):
+        self.update("turn_completed", {"stop_reason": "end_turn",
+                                       "elapsed_ms": int((time.time() - started) * 1000)}, xai=True)
+
+    def prompt(self, mid, text):
+        started = time.time()
+        words = text.split()
+        self.state["turns"] += 1
+        if words[:1] == ["/compact"]:
+            if words[1:2] == ["fail"]:
+                if self.pause(float(ENV.get("FAKE_GROK_COMPACT_PAUSE", "1.5"))):
+                    self.update("auto_compact_cancelled", xai=True)
+                    self.respond(mid, "cancelled")
+                    return
+                self.update("auto_compact_failed", {"error": "scripted compaction failure"}, xai=True)
+                self.save()
+                self.respond(mid)
+                return
+            if not self.compact(automatic=False):
+                self.respond(mid, "cancelled")
+                return
+            self.update("user_message_chunk", {"content": {"type": "text", "text": text},
+                                               "_meta": {"hostTurn": True}}, wire=False)
+            self.turn_completed(started)
+            self.respond(mid)
+            return
+        index = self.state["prompts"]
+        self.state["prompts"] += 1
+        if not (self.dir / "chat_history.jsonl").exists():
+            self.history({"type": "system", "content": "You are a fake."})
+        self.history({"type": "user", "prompt_index": index, "content": [
+            {"type": "text", "text": f"<user_query>\n{text}\n</user_query>"}]})
+        self.update("user_message_chunk", {"content": {"type": "text", "text": text},
+                                           "_meta": {"modelId": "grok-4.7", "promptIndex": index}}, wire=False)
+        if "grok:autocompact" in text:
+            call = f"call-{self.state['turns']}"
+            stream = {"streamStartMs": int(time.time() * 1000)}
+            self.update("tool_call", {"toolCallId": call, "title": "read_file",
+                                      "rawInput": {"target_file": "notes.txt"},
+                                      "_meta": {"x.ai/tool": {"name": "read_file"}}}, meta=stream)
+            self.history({"type": "assistant", "content": "", "tool_calls": [
+                {"id": call, "name": "read_file", "arguments": json.dumps({"target_file": "notes.txt"})}]})
+            if not self.compact(automatic=True):
+                self.respond(mid, "cancelled")
+                return
+        self.state["answers"] += 1
+        answer = f"Fake Grok answer {self.state['turns']}."
+        self.update("agent_message_chunk", {"content": {"type": "text", "text": answer}},
+                    meta={"streamStartMs": int(time.time() * 1000) + 1})
+        self.history({"type": "assistant", "content": answer})
+        first = int(ENV.get("FAKE_GROK_CONTEXT_TOKENS", "120000"))
+        size = self.state["size"] + int(ENV.get("FAKE_GROK_GROWTH", "1500")) if self.state["size"] else first
+        if "grok:bigctx" in text:
+            size = int(ENV.get("FAKE_GROK_BIG_TOKENS", "200000"))
+        self.state["size"] = size
+        self.request(size)
+        self.turn_completed(started)
+        self.save()
+        self.respond(mid, meta={"inputTokens": size, "outputTokens": 20, "usage": {
+            "inputTokens": size, "outputTokens": 20, "totalTokens": size + 20,
+            "cachedReadTokens": size // 2, "reasoningTokens": 0, "costUsdTicks": 0}})
+
+    def run(self):
+        while True:
+            msg = self.recv()
+            if msg is None:
+                self.eof()
+            method, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+            if ENV.get("FAKE_GROK_EXIT_ON") == method:
+                self.die()
+            if ENV.get("FAKE_GROK_HANG_ON") == method:
+                while True:
+                    time.sleep(3600)
+            if method in ("initialize", "authenticate"):
+                result = json.loads(json.dumps(self.prelude[method]))
+                if method == "authenticate" and ENV.get("FAKE_GROK_AUTH_META"):
+                    result["_meta"].update(json.loads(ENV["FAKE_GROK_AUTH_META"]))
+                out({"jsonrpc": "2.0", "id": mid, "result": result})
+            elif method == "session/new":
+                self.open_session(str(uuid.uuid4()), params["cwd"])
+                self.save()
+                out({"jsonrpc": "2.0", "id": mid, "result": {**self.prelude[method], "sessionId": self.sid}})
+            elif method == "session/resume":
+                self.open_session(params["sessionId"], params["cwd"])
+                out({"jsonrpc": "2.0", "id": mid, "result": {"_meta": {"sessionId": self.sid}}})
+            elif method == "session/prompt":
+                self.prompt(mid, "".join(part.get("text", "") for part in params.get("prompt") or []))
+            else:
+                self.generic(msg)
+
+
 def main():
     argv = sys.argv[1:]
     dump("FAKE_GROK_ARGV_DUMP", argv)
@@ -279,7 +508,7 @@ def main():
         threading.Thread(target=pump, daemon=True).start()
     elif ENV.get("FAKE_GROK_STDERR_TEXT") and not ENV.get("FAKE_GROK_EXIT_ON"):
         errw(ENV["FAKE_GROK_STDERR_TEXT"] + "\n")
-    Fake().run()
+    (Scenario() if ENV.get("FAKE_GROK_SCENARIO") else Fake()).run()
 
 
 if __name__ == "__main__":

@@ -10,6 +10,11 @@ Pure logic over files, injectable root, no webapp/engine state. It returns the S
   ``name``, ``preview``, ``updatedAt``/``recencyAt`` as epoch SECONDS) plus a few additive keys.
 * ``search_sessions`` / ``iter_search_docs`` -> the global-search block's input.
 
+A COMPACTED session is read from ``updates.jsonl`` instead (spec-102 §5.3): a compaction REWRITES
+``chat_history.jsonl``, so everything said before it is gone from that file, while ``updates.jsonl``
+(the wire log, append-only) keeps it, with timestamps. ``history_feed`` names the file it read in an
+opaque ``feed_id``, because row ids and positions differ between the two.
+
 Why the disk and not an ACP ``session/load`` replay (D7): a replay spawns the agent and
 mutates ``updatedAt``; ``chat_history.jsonl`` is a plain file.
 
@@ -18,6 +23,8 @@ On-disk layout (measured on grok 1.0.46 and confirmed by the CLI's own bundled
 
     <GROK_HOME>/sessions/<urlencode(cwd)>/<session-id>/
         chat_history.jsonl   system | user | reasoning | assistant | tool_result rows
+        updates.jsonl        one JSON-RPC notification per line, as sent on the wire
+        compaction_checkpoints/  one file per compaction
         summary.json         info{id,cwd}, session_summary, generated_title, updated_at, ...
         signals.json         userMessageCount / assistantMessageCount (approximate counts)
 
@@ -29,6 +36,9 @@ On-disk layout (measured on grok 1.0.46 and confirmed by the CLI's own bundled
   back to a bounded scan that matches on the percent-DECODED name or on ``.cwd``.
 * ``chat_history`` rows carry no per-row timestamp and no message id: ``uuid`` is the opaque
   ``<session-id>:<byte offset of the row>`` (stable across tail windows), ``ts`` is not provided.
+* ``updates.jsonl`` rows have both: ``ts`` is epoch MILLISECONDS, ``uuid`` is
+  ``<session-id>:u<byte offset>``; a ``compact`` row's ``uuid`` is ``grok_engine.compaction_id`` of its
+  notification, the ``item_id`` the live ``compact`` event carried.
 
 SECURITY (session ids and cwds can originate from HTTP): the id is validated against the strict
 UUID format before ANY path join, the cwd must be absolute (its encoded name then starts ``%2F``
@@ -52,10 +62,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
+import context_meter
 import grok_engine
 import grok_jsonl
 
 PROVIDER = "grok"
+
+FEED_CHAT = "grok:chat"            # the feed was read from chat_history.jsonl
+FEED_UPDATES = "grok:updates"      # ... from updates.jsonl (a compacted session)
 
 # --- knobs (module constants so tests can shrink them) -----------------------------------------
 MAX_MESSAGES = 100                 # Codex parity: ``out[-100:]``
@@ -297,6 +311,12 @@ def user_query_text(row: dict) -> "str | None":
     return "\n".join(texts) if texts else None
 
 
+def _operator_text(row: dict) -> "str | None":
+    """``user_query_text`` for the FEED: ``/compact`` is a command, never a message of the conversation."""
+    text = user_query_text(row)
+    return None if text and context_meter.is_compact_command(text) else text
+
+
 def assistant_text(row: dict) -> str:
     return "".join(_parts_text(row.get("content")))
 
@@ -337,6 +357,20 @@ def _loads(raw: str):
         return None
 
 
+def _format(name: str, args, format_tool: Callable[[str, dict], dict]) -> "dict | None":
+    """One display row for a Grok (tool name, arguments), through the live engine's mapping."""
+    try:
+        mapped, inp = grok_engine.map_tool(name, args)  # a non-dict `args` becomes {} in there
+    except Exception:  # noqa: BLE001 - arguments of a shape no Grok tool produces (a model-written file)
+        return None
+    inp = inp if isinstance(inp, dict) else {}
+    try:
+        tool = format_tool(mapped, inp)
+    except Exception:  # noqa: BLE001 - a formatter bug must not take the whole history down
+        tool = default_format_tool(mapped, inp)
+    return tool if isinstance(tool, dict) else None
+
+
 def _tool_rows(row: dict, format_tool: Callable[[str, dict], dict]) -> list[dict]:
     """Tool rows of one assistant row, through the SAME mapping the live engine uses.
 
@@ -356,12 +390,8 @@ def _tool_rows(row: dict, format_tool: Callable[[str, dict], dict]) -> list[dict
         args = call.get("arguments")
         if isinstance(args, str):
             args = _loads(args) if len(args) <= MAX_ARGS_BYTES else None
-        mapped, inp = grok_engine.map_tool(name, args)  # a non-dict `args` becomes {} in there
-        try:
-            tool = format_tool(mapped, inp if isinstance(inp, dict) else {})
-        except Exception:  # noqa: BLE001 - a formatter bug must not take the whole history down
-            tool = default_format_tool(mapped, inp if isinstance(inp, dict) else {})
-        if isinstance(tool, dict):
+        tool = _format(name, args, format_tool)
+        if tool is not None:
             out.append(tool)
     return out
 
@@ -373,7 +403,7 @@ def _messages(path: Path, session_id: str, limit: int, format_tool: Callable[[st
     for offset, row in _iter_jsonl(path, max_bytes=max_bytes):
         kind = row.get("type")
         if kind == "user":
-            text = user_query_text(row)
+            text = _operator_text(row)
             if text:
                 keep.append({"role": "user", "text": text, "tools": [], "uuid": f"{session_id}:{offset}"})
         elif kind == "assistant":
@@ -384,6 +414,204 @@ def _messages(path: Path, session_id: str, limit: int, format_tool: Callable[[st
                              "uuid": f"{session_id}:{offset}"})
         # system / reasoning / tool_result (and anything unknown) are not conversation
     return list(keep)
+
+
+# ------------------------------------------------------------------------------------------
+# the feed of a compacted session, rebuilt from updates.jsonl (spec-102 §5.3)
+# ------------------------------------------------------------------------------------------
+
+# A real file is 15 MB, most of it tool output: a line is parsed only when it names one of these.
+_FEED_MARKS = (b'"user_message_chunk"', b'"agent_message_chunk"', b'"tool_call"', b'"turn_completed"',
+               b'"auto_compact_started"', b'"auto_compact_completed"',
+               b'"auto_compact_failed"', b'"auto_compact_cancelled"')
+
+
+def _iter_marked(path: Path, wanted: Callable[[bytes], bool], *, max_bytes: int,
+                 from_head: bool) -> Iterator[tuple[int, dict]]:
+    """``grok_jsonl.iter_jsonl`` (same bounds: regular file only, tail window, line cap, the size measured
+    at open) that parses only the lines ``wanted`` accepts."""
+    fh = _open_regular(path)
+    if fh is None:
+        return
+    with fh:
+        try:
+            size = os.fstat(fh.fileno()).st_size
+        except OSError:
+            return
+        if size > max_bytes and not from_head:
+            fh.seek(size - max_bytes - 1)
+            grok_jsonl._skip_line(fh, MAX_LINE_BYTES, size)
+        while True:
+            offset = fh.tell()
+            if offset >= size or (from_head and offset >= max_bytes):
+                return
+            line = fh.readline(min(MAX_LINE_BYTES + 1, size - offset))
+            if not line:
+                return
+            if len(line) > MAX_LINE_BYTES and not line.endswith(b"\n"):
+                grok_jsonl._skip_line(fh, MAX_LINE_BYTES, size)
+                continue
+            if not wanted(line):
+                continue
+            obj = _loads(line)
+            if isinstance(obj, dict):
+                yield offset, obj
+
+
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _int(value) -> "int | None":
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _row_ms(row: dict, meta: dict) -> "int | None":
+    ms = _int(meta.get("agentTimestampMs"))
+    if ms is not None:
+        return ms
+    sec = _int(row.get("timestamp"))
+    return None if sec is None else sec * 1000
+
+
+def _update_messages(path: Path, session_id: str, limit: int, format_tool: Callable[[str, dict], dict],
+                     *, max_bytes: int, from_head: bool = False) -> list[dict]:
+    """The last ``limit`` rows of a session from its ``updates.jsonl``: the operator's messages, one
+    assistant row per model response (what ``chat_history.jsonl`` calls one row) and one ``compact`` row
+    per finished compaction. Updates of another session (sub-agents) are ignored."""
+    keep: "collections.deque[dict]" = collections.deque(maxlen=limit)
+    answer: "dict | None" = None              # the open assistant row
+    answer_key: tuple = ()
+    chunks: list[str] = []
+    seen_calls: set[str] = set()
+    searches: dict[str, tuple] = {}           # toolCallId -> (tools list, index): the query comes later
+    auto: "dict | None" = None                # an `auto_compact_started` that has not ended yet
+    manual: "dict | None" = None              # a manual compact row still waiting for its turn's duration
+
+    def close() -> None:
+        nonlocal answer, chunks
+        if answer is not None:
+            answer["text"] = "".join(chunks)
+            if answer["text"].strip() or answer["tools"]:
+                keep.append(answer)
+        answer, chunks = None, []
+
+    def wanted(line: bytes) -> bool:
+        if any(mark in line for mark in _FEED_MARKS):
+            return True
+        return bool(searches) and any(call.encode("utf-8", "replace") in line for call in searches)
+
+    for offset, row in _iter_marked(path, wanted, max_bytes=max_bytes, from_head=from_head):
+        params = _dict(row.get("params"))
+        update = _dict(params.get("update"))
+        kind = update.get("sessionUpdate")
+        if params.get("sessionId") != session_id or not isinstance(kind, str):
+            continue
+        meta = _dict(params.get("_meta"))
+        content = _dict(update.get("content"))
+        if kind == "user_message_chunk":
+            close()
+            own = _dict(update.get("_meta"))
+            if any(m.get("hostTurn") or m.get("hideFromScrollback") for m in (own, meta)):
+                continue      # `/compact` itself and harness events
+            manual = None
+            raw = content.get("text")
+            if not isinstance(raw, str):
+                continue
+            # Wrapped and cleaned exactly like the chat_history row of the same prompt: the send ledger
+            # must recognise the operator's words from either file.
+            text = _operator_text({"content": [{"type": "text",
+                                                "text": f"<user_query>\n{raw}\n</user_query>"}]})
+            if text:
+                keep.append({"role": "user", "text": text, "tools": [], "uuid": f"{session_id}:u{offset}",
+                             "ts": _row_ms(row, meta)})
+        elif kind in ("agent_message_chunk", "tool_call"):
+            manual = None
+            key = (str(meta.get("promptId")), str(meta.get("streamStartMs")))
+            if answer is None or key != answer_key:
+                close()
+                answer_key = key
+                answer = {"role": "assistant", "text": "", "tools": [], "uuid": f"{session_id}:u{offset}",
+                          "ts": _row_ms(row, meta)}
+            if kind == "agent_message_chunk":
+                if isinstance(content.get("text"), str):
+                    chunks.append(content["text"])
+                continue
+            call_id = str(update.get("toolCallId") or "")
+            if call_id:
+                if call_id in seen_calls:
+                    continue
+                seen_calls.add(call_id)
+            name = grok_engine._Mapper._tool_name(update)
+            if name in grok_engine.SUBAGENT_TOOLS:
+                continue
+            tool = _format(name, update.get("rawInput"), format_tool)
+            if tool is not None:
+                answer["tools"].append(tool)
+                if name == "web_search" and call_id:
+                    searches[call_id] = (answer["tools"], len(answer["tools"]) - 1)
+        elif kind == "tool_call_update":
+            call_id = str(update.get("toolCallId") or "")
+            if call_id in searches and update.get("status") in ("completed", "failed"):
+                tools, at = searches.pop(call_id)
+                query = _dict(_dict(update.get("rawOutput")).get("action")).get("query")
+                tool = _format("web_search", {"query": query if isinstance(query, str) else ""}, format_tool)
+                if tool is not None:
+                    tools[at] = tool
+        elif kind == "auto_compact_started":
+            auto = {"tokens": _int(update.get("tokens_used")), "ms": _row_ms(row, meta)}
+        elif kind in ("auto_compact_failed", "auto_compact_cancelled"):
+            auto = None
+        elif kind == "auto_compact_completed":
+            close()
+            ts = _row_ms(row, meta)
+            pre = _int(update.get("tokens_before"))
+            duration = _int(update.get("elapsed_ms"))
+            if duration is None and auto and ts is not None and auto["ms"] is not None and ts >= auto["ms"]:
+                duration = ts - auto["ms"]
+            summary = update.get("summary_preview")
+            compact = {
+                "role": "compact", "text": summary if isinstance(summary, str) else "", "tools": [],
+                "uuid": grok_engine.compaction_id(meta) or f"{session_id}:u{offset}", "ts": ts,
+                "trigger": "auto" if auto else "manual",
+                "pre_tokens": pre if pre is not None else (auto or {}).get("tokens"),
+                "post_tokens": _int(update.get("tokens_after")), "post_approx": True, "duration_ms": duration,
+            }
+            keep.append(compact)
+            manual = compact if auto is None and duration is None else None
+            auto = None
+        elif kind == "turn_completed":
+            close()
+            if manual is not None:      # a manual compaction reports no duration; its turn does
+                manual["duration_ms"] = _int(update.get("elapsed_ms"))
+                manual = None
+    close()
+    return list(keep)
+
+
+def _compacted(sdir: Path) -> bool:
+    """Has this session been compacted (so ``chat_history.jsonl`` no longer holds all of it)?"""
+    checkpoints = sdir / "compaction_checkpoints"
+    if _is_real_dir(checkpoints):
+        try:
+            with os.scandir(checkpoints) as entries:
+                if next(entries, None) is not None:
+                    return True
+        except OSError:
+            pass
+    return bool(_signal_int(_read_json(sdir / "signals.json"), "compactionCount"))
+
+
+def _conversation(sdir: Path, session_id: str, limit: int, format_tool: Callable[[str, dict], dict],
+                  max_bytes: "int | None" = None) -> "tuple[list[dict], str]":
+    """``(rows, feed_id)``: the rebuilt feed for a compacted session, else (also when ``updates.jsonl``
+    is missing, unreadable or holds no message) the ``chat_history.jsonl`` rows."""
+    if _compacted(sdir):
+        rows = _update_messages(sdir / "updates.jsonl", session_id, limit, format_tool,
+                                max_bytes=MAX_READ_BYTES if max_bytes is None else max_bytes)
+        if any(m["role"] != "compact" for m in rows):
+            return rows, FEED_UPDATES
+    return _messages(sdir / "chat_history.jsonl", session_id, limit, format_tool, max_bytes), FEED_CHAT
 
 
 def _clamp_limit(limit) -> int:
@@ -398,22 +626,34 @@ def _clamp_limit(limit) -> int:
 # public API
 # ------------------------------------------------------------------------------------------
 
-def history_messages(session_id: str, cwd: str, *, grok_home=None, limit: int = MAX_MESSAGES,
-                     format_tool: "Callable[[str, dict], dict] | None" = None,
-                     max_bytes: "int | None" = None, data_dir=None) -> list[dict]:
-    """``[{role, text, tools, uuid}]`` of one Grok session, oldest first, newest ``limit`` kept.
+def history_feed(session_id: str, cwd: str, *, grok_home=None, limit: int = MAX_MESSAGES,
+                 format_tool: "Callable[[str, dict], dict] | None" = None,
+                 max_bytes: "int | None" = None, data_dir=None) -> "tuple[list[dict], str]":
+    """``(rows, feed_id)`` of one Grok session, oldest first, newest ``limit`` kept.
+
+    Rows are ``{role, text, tools, uuid}``; those of a compacted session also carry ``ts`` (epoch ms)
+    and include ``compact`` rows ``{role:"compact", text, tools, uuid, ts, trigger, pre_tokens,
+    post_tokens, post_approx, duration_ms}``. ``feed_id`` names the source (``FEED_CHAT`` /
+    ``FEED_UPDATES``): row ids and positions are comparable only within one.
 
     Raises ``ValueError`` for a malformed session id / cwd (the caller maps it to a 400) and
-    ``GrokHistoryError`` for an unsafe home; an absent or unvouched session is ``[]`` (``vouched``). ``format_tool`` turns a
-    mapped ``(name, input)`` into the display row (pass ``webapp._format_tool``); the default is a
-    parity-tested copy.
+    ``GrokHistoryError`` for an unsafe home; an absent or unvouched session has no rows (``vouched``).
+    ``format_tool`` turns a mapped ``(name, input)`` into the display row (pass
+    ``webapp._format_tool``); the default is a parity-tested copy.
     """
     home = _home(grok_home)
     sdir = _session_dir(session_id, cwd, home)
     if sdir is None or not vouched(session_id, cwd, data_dir):
-        return []     # absent, or a directory the cockpit never made for this cwd (see ``vouched``)
-    return _messages(sdir / "chat_history.jsonl", session_id, _clamp_limit(limit),
-                     format_tool or default_format_tool, max_bytes)
+        return [], FEED_CHAT   # absent, or a directory the cockpit never made for this cwd (see ``vouched``)
+    return _conversation(sdir, session_id, _clamp_limit(limit), format_tool or default_format_tool, max_bytes)
+
+
+def history_messages(session_id: str, cwd: str, *, grok_home=None, limit: int = MAX_MESSAGES,
+                     format_tool: "Callable[[str, dict], dict] | None" = None,
+                     max_bytes: "int | None" = None, data_dir=None) -> list[dict]:
+    """The rows of ``history_feed``."""
+    return history_feed(session_id, cwd, grok_home=grok_home, limit=limit, format_tool=format_tool,
+                        max_bytes=max_bytes, data_dir=data_dir)[0]
 
 
 def session_exists(session_id: str, cwd: str, *, grok_home=None) -> bool:
@@ -472,21 +712,25 @@ def _signal_int(signals: "dict | None", key: str) -> "int | None":
 
 
 def session_context(session_id: str, cwd: str, *, grok_home=None) -> dict:
-    """``{context_tokens, context_window}`` of a session from its ``signals.json`` (the size of
-    the LAST request's context and the model's window), None for whatever is not recorded - the
-    two numbers ``api_project_session_history`` returns for a Codex thread. Raises like
-    ``history_messages`` for a malformed id/cwd or an unsafe home."""
+    """``{context_window}`` of a session from its ``signals.json``, None when not recorded. The SIZE is
+    deliberately not read there: ``contextTokensUsed`` is about 10x too low (spec-102 M18); it comes from
+    ``context_meter.recall``. Raises like ``history_messages`` for a malformed id/cwd or an unsafe home."""
     sdir = _session_dir(session_id, cwd, _home(grok_home))
     signals = _read_json(sdir / "signals.json") if sdir is not None else None
-    return {"context_tokens": _signal_int(signals, "contextTokensUsed"),
-            "context_window": _signal_int(signals, "contextWindowTokens")}
+    return {"context_window": _signal_int(signals, "contextWindowTokens")}
 
 
-def _first_query_preview(chat: Path) -> str:
+def _first_query_preview(sdir: Path, session_id: str) -> str:
     """Head of a session that has no title yet: its first operator message."""
-    for _offset, row in _iter_jsonl(chat, max_bytes=HEAD_PREVIEW_BYTES, from_head=True):
+    if _compacted(sdir):
+        rows = _update_messages(sdir / "updates.jsonl", session_id, MAX_LIMIT, default_format_tool,
+                                max_bytes=HEAD_PREVIEW_BYTES, from_head=True)
+        for m in rows:
+            if m["role"] == "user":
+                return " ".join(m["text"].split())[:PREVIEW_CHARS]
+    for _offset, row in _iter_jsonl(sdir / "chat_history.jsonl", max_bytes=HEAD_PREVIEW_BYTES, from_head=True):
         if row.get("type") == "user":
-            text = user_query_text(row)
+            text = _operator_text(row)
             if text:
                 return " ".join(text.split())[:PREVIEW_CHARS]
     return ""
@@ -537,7 +781,7 @@ def _decorate(row: dict, sdir: Path) -> None:
     listing limit - a cockpit turn is often killed before Grok writes a title, so untitled
     sessions are the common case and every one of them would otherwise be opened."""
     if row["name"] is None:
-        row["preview"] = _first_query_preview(sdir / "chat_history.jsonl")
+        row["preview"] = _first_query_preview(sdir, row["id"])
     row["message_count"] = _count(_read_json(sdir / "signals.json"))
 
 
@@ -596,13 +840,13 @@ def iter_search_docs(cwd: str, *, grok_home=None, max_sessions: int = SEARCH_MAX
     for row, sdir in _list(cwd, _clamp_limit(max_sessions), _home(grok_home), decorate=False, data_dir=data_dir):
         if budget <= 0:
             break
-        chat = sdir / "chat_history.jsonl"
+        msgs, feed = _conversation(sdir, row["id"], MAX_LIMIT, default_format_tool, SEARCH_READ_BYTES)
+        source = sdir / ("updates.jsonl" if feed == FEED_UPDATES else "chat_history.jsonl")
         try:
-            budget -= min(os.lstat(chat).st_size, SEARCH_READ_BYTES)
+            budget -= min(os.lstat(source).st_size, SEARCH_READ_BYTES)
         except OSError:
             pass
-        msgs = _messages(chat, row["id"], MAX_LIMIT, default_format_tool, SEARCH_READ_BYTES)
-        text = "\n".join(m["text"] for m in msgs if m["text"].strip())
+        text = "\n".join(m["text"] for m in msgs if m["role"] != "compact" and m["text"].strip())
         yield {"id": row["id"], "cwd": cwd, "title": row["name"] or "",
                "updatedAt": row["updatedAt"], "text": text[-max_chars:]}
 
