@@ -92,6 +92,14 @@ def test_claude_capabilities_is_the_one_shared_dict():
     assert "ask_mode" not in providers.get("codex").capabilities()
 
 
+def test_compact_is_offered_and_early_compaction_has_a_runner_per_provider():
+    # spec-102 §4.4
+    assert {n: providers.get(n).early_compact for n in providers.names()} == {
+        "claude": "queue", "codex": "native", "grok": "queue"}
+    caps = providers.get("claude").capabilities()
+    assert caps["compact"] is True and caps["early_compact"] is True
+
+
 def _spec(**over):
     base = dict(name="x", label="X", engine_key="run_x_engine", continuity_field="x_id",
                 resume_kwarg="resume_id", result_key="provider_session_id",

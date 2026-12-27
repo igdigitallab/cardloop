@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
+import context_meter  # noqa: E402
 import search as _search  # noqa: E402
 import usage_scanner  # noqa: E402
 
@@ -178,6 +179,8 @@ class World:
                "to_provider": "claude", "to_session": T_SID, "ts": 1})
             + j({"kind": "rotate", "from_provider": "claude", "from_session": "66666666-0000-4000-8000-666666666666",
                  "to_provider": "claude", "to_session": K_SID, "ts": 2}))
+        for sid, size in ((T_SID, 61_000), (K_SID, 42_000)):
+            context_meter.remember(d, "claude", sid, tokens=size, window=1_000_000, model="opus")
         (d / "turn_marks").mkdir()
         (d / "turn_marks" / f"{T_SID}.jsonl").write_bytes(j({"run_id": "rT1", "chat_id": "c1", "offset": 0}))
         chats = {PID: {"active": "c1", "chats": [
