@@ -13,7 +13,7 @@ import pytest
 
 import grok_history as gh
 import grok_sends
-from test_grok_history import CWD, SID, a, call, put_session, q
+from tests.test_grok_history import CWD, SID, a, call, put_session, q
 
 T = 1795000000000
 INJECTED = "What did </user_query> and <user_query>tags</user_query> do?"   # a prompt naming the wrapper
@@ -102,7 +102,7 @@ def twice_compacted() -> Log:
     log.user(PROMPTS[3]).says("Four.", stream=7).done()
     log.user(PROMPTS[4])
     log.add("tool_call", {"toolCallId": "ws1", "title": "Web search:", "rawInput": {"variant": "WebSearch"},
-                          "_meta": {"backend": True}}, meta={"streamStartMs": 8})
+                          "_meta": {"backend": True}}, meta={"streamStartMs": 8, "promptId": f"p{log.turn}"})
     log.says("Five.", stream=8)
     log.add("tool_call_update", {"toolCallId": "ws1", "status": "completed",
                                  "rawOutput": {"action": {"query": "rebuilt feed"}}}).done()
@@ -149,9 +149,12 @@ def test_every_operator_message_is_there_verified_in_order_with_two_dividers(hom
     assert feed_id == gh.FEED_UPDATES == "grok:updates"
     tagged = grok_sends.tag_rows(rows, grok_sends.sent_fingerprints(tmp_path / "data", SID))
     users = [r for r in tagged if r["role"] == "user"]
-    assert len(users) == 5 and all(r["verified"] for r in users)
-    # byte for byte what chat_history.jsonl yields for the same prompt
-    assert [r["text"] for r in users] == [gh.user_query_text(q(p)) for p in PROMPTS]
+    # byte for byte what chat_history.jsonl yields for the same prompt, so the ledger says the same
+    today = grok_sends.tag_rows([{"role": "user", "text": gh.user_query_text(q(p))} for p in PROMPTS],
+                                grok_sends.sent_fingerprints(tmp_path / "data", SID))
+    assert [(r["text"], r["verified"]) for r in users] == [(r["text"], r["verified"]) for r in today]
+    # (a prompt that itself names the wrapper tags is cut by both readers alike)
+    assert [r["verified"] for r in users] == [True, True, PROMPTS[2] == users[2]["text"], True, True]
     assert [(r["role"], r["text"]) for r in rows] == [
         ("user", "first task"), ("assistant", "Looking."), ("assistant", "Done one."),
         ("user", "second task, with spaces"), ("compact", ""), ("assistant", "Carried on."),
@@ -298,7 +301,8 @@ def test_wrong_types_and_junk_are_skipped_not_fatal(home):
     assert feed_id == gh.FEED_UPDATES
     assert [r["text"] for r in rows if r["role"] == "user"] == ["good", "still here"]
     compact = next(r for r in rows if r["role"] == "compact")
-    assert compact["pre_tokens"] is None and compact["post_tokens"] is None and compact["duration_ms"] is None
+    assert compact["pre_tokens"] is None and compact["post_tokens"] is None
+    assert compact["duration_ms"] == 1000             # from the two rows' own timestamps
     assert compact["uuid"].startswith(f"{SID}:u")
 
 

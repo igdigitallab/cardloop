@@ -720,15 +720,17 @@ def session_context(session_id: str, cwd: str, *, grok_home=None) -> dict:
     return {"context_window": _signal_int(signals, "contextWindowTokens")}
 
 
-def _first_query_preview(sdir: Path, session_id: str) -> str:
-    """Head of a session that has no title yet: its first operator message."""
+def _first_query_preview(chat: Path) -> str:
+    """Head of a session that has no title yet: its first operator message. ``chat`` is its
+    ``chat_history.jsonl``; a compacted session is asked through ``updates.jsonl`` beside it."""
+    sdir = chat.parent
     if _compacted(sdir):
-        rows = _update_messages(sdir / "updates.jsonl", session_id, MAX_LIMIT, default_format_tool,
+        rows = _update_messages(sdir / "updates.jsonl", sdir.name, MAX_LIMIT, default_format_tool,
                                 max_bytes=HEAD_PREVIEW_BYTES, from_head=True)
         for m in rows:
             if m["role"] == "user":
                 return " ".join(m["text"].split())[:PREVIEW_CHARS]
-    for _offset, row in _iter_jsonl(sdir / "chat_history.jsonl", max_bytes=HEAD_PREVIEW_BYTES, from_head=True):
+    for _offset, row in _iter_jsonl(chat, max_bytes=HEAD_PREVIEW_BYTES, from_head=True):
         if row.get("type") == "user":
             text = _operator_text(row)
             if text:
@@ -781,7 +783,7 @@ def _decorate(row: dict, sdir: Path) -> None:
     listing limit - a cockpit turn is often killed before Grok writes a title, so untitled
     sessions are the common case and every one of them would otherwise be opened."""
     if row["name"] is None:
-        row["preview"] = _first_query_preview(sdir, row["id"])
+        row["preview"] = _first_query_preview(sdir / "chat_history.jsonl")
     row["message_count"] = _count(_read_json(sdir / "signals.json"))
 
 

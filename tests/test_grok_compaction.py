@@ -108,16 +108,16 @@ async def test_the_recorded_size_is_the_last_request_not_signals_json(env):
 
 
 async def test_a_turn_that_ends_in_an_error_still_records_what_it_measured(env):
-    env.fake("synthetic_text", stop_reason="refusal")
+    env.fake("synthetic_resume", stop_reason="refusal")
     events = await env.run(resume_session_id=RESUMED)
     assert "result" not in types(events) and types(events)[-1] == "error"
-    assert stored(env)["tokens"] == 1400
+    assert stored(env)["tokens"] == 100
 
 
 @pytest.mark.parametrize("switches", [{}, {"ignore_cancel": 1}], ids=["answered", "killed"])
 async def test_a_stopped_turn_that_measured_nothing_reports_the_old_size(env, switches):
     recorded(env, 5000)
-    events = await interrupt_at(env, "tool", "synthetic_cancel", "go", **switches)
+    events = await interrupt_at(env, "tool", "synthetic_resume_stop", "go", **switches)
     res = one(events, "result")
     assert res["context_tokens"] == 5000 and res["context_window"] == 256000
     assert res["prompt_tokens"] is None and res["cache_hit_pct"] is None
@@ -125,7 +125,7 @@ async def test_a_stopped_turn_that_measured_nothing_reports_the_old_size(env, sw
 
 
 async def test_a_stopped_turn_with_nothing_recorded_reports_unknown_not_zero(env):
-    events = await interrupt_at(env, "tool", "synthetic_cancel", "go")
+    events = await interrupt_at(env, "tool", "synthetic_resume_stop", "go")
     assert one(events, "result")["context_tokens"] is None
 
 
@@ -171,7 +171,7 @@ async def test_the_record_of_another_model_does_not_set_the_window(env):
 
 async def test_sub_agent_size_is_reported_when_it_moved_by_more_than_a_thousand(env):
     env.fake("synthetic_subagent_sizes")
-    events = await env.run()
+    events = await env.run(resume_session_id=RESUMED)
     progress = [e for e in only(events, "subagent") if e["subtype"] == "progress"]
     assert [e.get("context_tokens") for e in progress] == [12000, None, None, 13001, 45000, 14000]
     assert [e.get("context_window") for e in progress] == [200000, None, None, 200000, 200000, 200000]
@@ -314,7 +314,7 @@ async def test_stopped_manual_compaction(env, switches):
     recorded(env, 25000)
     events = await interrupt_at(env, "compact_start", "synthetic_compact_stop", "/compact", **switches)
     assert types(events) == ["compact_start", "compact_failed", "context", "result"]
-    assert events[1]["cancelled"] is True and events[1]["trigger"] == "manual"
+    assert events[1] == {"type": "compact_failed", "trigger": "manual", "cancelled": True, "error": None}
     assert events[-1]["context_tokens"] == 25000
 
 

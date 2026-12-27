@@ -1225,7 +1225,7 @@ def capabilities() -> dict:
 def _capabilities() -> dict:
     return {
         "chat": True, "board": True, "history": True, "search": True, "usage": True,
-        "interrupt": True, "multi_agent": True,
+        "interrupt": True, "multi_agent": True, "compact": True, "early_compact": True,
         "ask_mode": False, "plan_mode": False, "skills": False, "plugins": False,
     }
 
@@ -2141,8 +2141,8 @@ class _Mapper:
             return []
         self.compacting, self.compaction_failed = None, True
         cancelled = cancelled or self._stopping()
-        return [{"type": "compact_failed", "trigger": running["trigger"],
-                 "error": None if error is None else _redact(str(error))[:500], "cancelled": cancelled}]
+        return [{"type": "compact_failed", "trigger": running["trigger"], "cancelled": cancelled,
+                 "error": None if cancelled or error is None else _redact(str(error))[:500]}]
 
     def _compaction(self, kind: str, update: dict, meta) -> list[dict]:
         if kind == "auto_compact_started":
@@ -2415,11 +2415,10 @@ def _model_window(models_block, model_id: str | None) -> int | None:
 def _old_reading(data: Path, session_id: "str | None", model: str) -> "tuple[dict, int | None]":
     """What is known BEFORE the turn: the recorded size of the resumed session (the session files cannot
     answer that) and the window of this model. ``({}, None)`` when nothing is."""
-    record = (context_meter.recall(data, PROVIDER, session_id) if session_id else None) or {}
-    window = _window_cache.get(model) or (record.get("window") if record.get("model") == model else None)
-    if not window:
-        window = (context_meter.model_limits(data, PROVIDER, model) or {}).get("window")
-    return record, _size(window)
+    record = context_meter.recall(data, PROVIDER, session_id) or {}
+    window = _window_cache.get(model) or (context_meter.limits_for(data, PROVIDER, session_id, model)
+                                          or {}).get("window")
+    return record, window
 
 
 def _remember(data: Path, session_id: str, model: str, mapper: "_Mapper") -> None:
