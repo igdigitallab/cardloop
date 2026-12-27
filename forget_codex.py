@@ -475,7 +475,8 @@ class CodexAdapter:
                     paths.append(p)
         if row and row[5]:
             rp = Path(row[5])
-            if rp.is_file() and not rp.is_symlink() and _inside(rp, home) and rp not in paths:
+            # recorded through an extra account's `sessions` link it is the same file under another name
+            if rp.is_file() and not rp.is_symlink() and _inside(rp, home) and not any(rp.samefile(p) for p in paths):
                 paths.append(rp)
         paths.extend(_snapshots(home, tids))
         first = last = None
@@ -669,7 +670,10 @@ class CodexAdapter:
         return left
 
     def residue_roots(self, ctx: Mapping[str, Any]) -> "list[Path]":
-        return [_home()]
+        # Conversations of every account live in the main home; what Codex keeps per login is only looked at.
+        import codex_accounts
+        extra = codex_accounts.accounts_root()
+        return [_home(), *(sorted(p for p in extra.iterdir() if p.is_dir()) if extra.is_dir() else [])]
 
 
 ADAPTER = forget.register_adapter(CodexAdapter())

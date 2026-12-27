@@ -69,7 +69,8 @@ def local_server(tmp_path_factory):
 
 
 def _pick_runtime(page, selector: str) -> None:
-    page.locator(".usage-badge").first.hover()
+    if not page.locator(".usage-dropdown").count():      # a click on an open menu closes it
+        page.locator(".usage-badge").first.click()
     page.locator(f".usage-dropdown .rt-line{selector}").first.dispatch_event("mousedown")
 
 
@@ -81,7 +82,7 @@ def test_a_local_chat_is_measured_against_its_own_window(local_server, page):
     page.wait_for_selector(".chat-msg-assistant .chat-msg-body:has-text('e2e big context reply.')")
     expect(page.get_by_text(re.compile(r"612K\s*/\s*1M")).first).to_be_visible()
 
-    page.locator(".usage-badge").first.hover()
+    page.locator(".usage-badge").first.click()
     local = page.locator(".usage-dropdown .rt-line[data-runtime-key='claude::ollama']")
     expect(local).to_contain_text("Glimmer")
     if os.environ.get("E2E_SHOTS"):

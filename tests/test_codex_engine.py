@@ -196,7 +196,7 @@ async def test_a_turn_makes_the_stored_limits_due_again(monkeypatch, tmp_path):
         lambda: (_FakeCodex, SimpleNamespace(deny_all="deny_all"), SimpleNamespace(full_access="full", read_only="read")),
     )
 
-    async def read():
+    async def read(account=None):
         return {"primary": {"usedPercent": 5, "windowDurationMins": 300}}
     monkeypatch.setattr(codex_engine, "read_rate_limits", read)
     await codex_engine.refresh_rate_limits(tmp_path)

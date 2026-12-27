@@ -170,7 +170,7 @@ def test_muted_pill_and_menu(view):
         sheet = page.locator(".usage-dropdown")
         expect(sheet).to_be_visible()
     else:
-        page.locator(".usage-badge").first.hover()
+        page.locator(".usage-badge").first.click()
         sheet = page.locator(".usage-dropdown")
         expect(sheet).to_be_visible()
     row = sheet.locator(".rt-line[data-provider=grok]")
@@ -215,7 +215,7 @@ def test_handoff_marker_row(view):
     if view.phone:
         page.locator(".usage-compact .usage-badge").first.click()
     else:
-        page.locator(".usage-badge").first.hover()
+        page.locator(".usage-badge").first.click()
     page.locator(".usage-dropdown .rt-line[data-provider=grok]").dispatch_event("mousedown")
     page.wait_for_selector("text=Switch to Grok")
     shot(view, "handoff-modal")
@@ -237,13 +237,13 @@ def test_usage_tab_grok_card(view):
         page.evaluate("() => window.dispatchEvent(new CustomEvent('cops:open-usage'))")
     else:
         page.locator(".usage-badge").first.click()
+        page.locator(".usage-dropdown-cta").click()
     page.wait_for_selector(".usage-container")
     card = page.locator(".usage-card[data-provider=grok]")
     card.wait_for()
     expect(card).to_contain_text("API-equivalent")
     expect(card).to_contain_text("not spend")
     card.scroll_into_view_if_needed()
-    page.mouse.move(2, 2)                 # the pill's hover dropdown must not sit over the card
     shot(view, "usage-card")
     inside_viewport(view, card, "usage card")
     no_h_overflow(view)

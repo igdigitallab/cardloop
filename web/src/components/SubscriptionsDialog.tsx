@@ -1,141 +1,229 @@
-/** The subscriptions manager: every Claude subscription of this cockpit in one window — whose login it
- *  is, until when it works, who picked it — with the three things there are to do about one: sign it in
- *  again, make it the default, turn it off.
+/** The subscriptions window: every login the cockpit can spend — Claude, Codex, Grok — and everything there
+ *  is to do about one: add, sign in, sign out, make default, turn off, remove.
  *
- *  "Off" deletes nothing. The subscription leaves every menu, a broken one never falls back to it, and a
- *  chat or project that picked it runs on the default until it is turned on again. */
+ *  "Turn off" (Claude) deletes nothing: the subscription leaves every menu and a chat that picked it runs on
+ *  the default until it is on again. "Log out" deletes the login from the server, "Remove" the row as well;
+ *  chats and conversations stay in every case. */
 import { useCallback, useEffect, useState } from 'react'
-import { api, apiErrorMessage, type AccountPins, type AccountRow } from '../api'
+import { api, apiErrorMessage, type Subscription, type SubscriptionProvider } from '../api'
 import { Modal, ModalHead } from './Modal'
+import { DeviceLoginDialog, type DeviceLoginTarget } from './DeviceLoginDialog'
 import { RuntimeTagChip } from './RuntimeTag'
+import { fmtPct, limitLabel, pickClass } from './usageFormat'
 import { SUBSCRIPTIONS_OPEN, loginEndsText, openAccountLogin } from '../lib/accountLogin'
+import { providerLabel, providerTag } from '../lib/providers'
 import { buildRuntimeRows, refreshRuntimeStatus, useRuntimeProviders } from '../lib/runtimeStatus'
+
+type ProviderId = SubscriptionProvider['id']
+type Verb = 'default' | 'off' | 'logout' | 'remove'
 
 function plural(n: number, one: string): string {
   return `${n} ${one}${n === 1 ? '' : 's'}`
 }
 
 /** "14 chats and 1 project" · "" when nobody picked it. */
-function pinsText(p: AccountPins | undefined): string {
+function pinsText(p: Subscription['pins']): string {
   return [p?.chats ? plural(p.chats, 'chat') : '', p?.projects ? plural(p.projects, 'project') : '']
     .filter(Boolean).join(' and ')
 }
 
-function LoginLine({ a }: { a: AccountRow }) {
-  if (a.login_required) return <div className="subs-line subs-bad">Signed out: every turn on it is refused.</div>
-  if (!a.ok) return <div className="subs-line subs-bad">Cannot run: {a.reason}.</div>
-  if (!a.login_expires_at) return null
-  const until = new Date(a.login_expires_at)
-    .toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
-  return a.login_ends_soon
-    ? <div className="subs-line subs-warn">Login {loginEndsText(a.login_expires_at)} ({until}). Log in again to renew it.</div>
-    : <div className="subs-line">Login works until {until}</div>
+/** What goes with it: said before a login is deleted, because no button brings it back. */
+function consequences(provider: ProviderId, s: Subscription): string {
+  const out = []
+  if (s.default) out.push(s.stand_in ? `Its chats run on ${s.stand_in} until you log in again.`
+    : `${providerLabel(provider)} chats stop until you log in again.`)
+  if (s.standing_in) out.push('Chats run on it right now, because the default is signed out.')
+  if (s.is_main && provider !== 'grok') {
+    const cmd = provider === 'claude' ? 'claude' : 'codex'
+    out.push(`It is the server's own login: the ${cmd} command and other programs there that use it are signed out too.`)
+  }
+  return out.join(' ')
 }
 
-function SubscriptionsDialog({ onClose }: { onClose: () => void }) {
-  const [rows, setRows] = useState<AccountRow[] | null>(null)
+function Limits({ s }: { s: Subscription }) {
+  const rows = Object.entries(s.limits ?? {})
+  if (!rows.length) return null
+  return (
+    <div className="subs-line">
+      {rows.map(([k, d], i) => (
+        <span key={k}>{i > 0 && ' · '}{limitLabel(k, d)} <span className={pickClass(d)}>{fmtPct(d.utilization) || d.status}</span></span>
+      ))}
+    </div>
+  )
+}
+
+function Status({ provider, s, others }: { provider: ProviderId; s: Subscription; others: Subscription[] }) {
+  if (s.off) {
+    const who = pinsText(s.pins)
+    return <div className="subs-line">Not used anywhere.{who && ` ${who} picked it and run on the default meanwhile.`}</div>
+  }
+  if (!s.signed_in) {
+    const chats = !s.default ? '' : s.stand_in ? `: its chats run on ${s.stand_in} meanwhile` : ': its chats are refused until you log in'
+    return <div className="subs-line subs-bad">Signed out{chats}.</div>
+  }
+  const until = s.login_ends && new Date(s.login_ends)
+    .toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+  const who = pinsText(s.pins)
+  return <>
+    {s.problem && <div className="subs-line subs-bad">{s.problem}</div>}
+    {s.standing_in && <div className="subs-line subs-warn">Runs the chats of the default, which is signed out.</div>}
+    <Limits s={s} />
+    {s.twin && (
+      <div className="subs-line subs-warn">
+        Same {providerLabel(provider)} account as {others.find(o => o.id === s.twin)?.label ?? s.twin}: one limit for both.
+      </div>
+    )}
+    {s.login_ends_soon && s.login_ends
+      ? <div className="subs-line subs-warn">Login {loginEndsText(s.login_ends)} ({until}). Log in again to renew it.</div>
+      : until && <div className="subs-line">Login works until {until}{who && `. Picked by ${who}`}</div>}
+  </>
+}
+
+function Row({ provider, s, others, tag, busy, onLogin, onDo }: {
+  provider: ProviderId; s: Subscription; others: Subscription[]; tag: string; busy: boolean
+  onLogin: () => void
+  onDo: (verb: Verb, body?: object) => void
+}) {
+  const [asking, setAsking] = useState<'logout' | 'remove' | null>(null)
+  const button = (label: string, onClick: () => void, title?: string, primary = false) => (
+    <button className={`btn ${primary ? 'btn-primary' : 'btn-secondary'}`} disabled={busy} onClick={onClick} title={title}>{label}</button>
+  )
+  return (
+    <div className={`subs-row${s.off ? ' is-off' : ''}`} data-testid={`subscription-${provider}-${s.id}`}>
+      <div className="subs-head">
+        <RuntimeTagChip tag={tag} />
+        <span className="subs-name">{s.label}</span>
+        {s.plan && <span className="subs-plan">{s.plan.toUpperCase()}</span>}
+        <span className="subs-email" title={s.email}>{s.email}</span>
+        <span className="subs-state">{s.off ? 'Off' : s.default && provider !== 'grok' ? 'Default' : ''}</span>
+      </div>
+      <Status provider={provider} s={s} others={others} />
+      {asking ? (
+        <>
+          <div className="subs-line">
+            {asking === 'logout' ? `Log ${s.label} out?` : `Remove ${s.label}? This logs it out and takes it off the list; chats stay${pinsText(s.pins) ? `, and ${pinsText(s.pins)} that picked it follow the default` : ''}.`}
+            {' '}{consequences(provider, s)}
+          </div>
+          <div className="subs-actions">
+            {button(asking === 'logout' ? 'Yes, log out' : 'Yes, remove', () => { setAsking(null); onDo(asking) }, undefined, true)}
+            {button('Cancel', () => setAsking(null))}
+          </div>
+        </>
+      ) : (
+        <div className="subs-actions">
+          {s.off
+            ? button('Turn on', () => onDo('off', { off: false }))
+            : button(s.signed_in ? 'Log in again' : 'Log in', onLogin, undefined, !s.signed_in || s.login_ends_soon)}
+          {!s.off && s.signed_in && !s.default && button('Make default', () => onDo('default'))}
+          {provider === 'claude' && !s.off && !s.default && s.signed_in &&
+            button('Turn off', () => onDo('off', { off: true }), 'Out of every menu, never a fallback. The login stays; you can turn it on again.')}
+          {s.signed_in && button('Log out', () => setAsking('logout'))}
+          {!s.default && button('Remove', () => setAsking('remove'))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function Provider({ p, busy, tagOf, onAdd, onLogin, onDo }: {
+  p: SubscriptionProvider; busy: boolean
+  tagOf: (s: Subscription) => string
+  onAdd: (label: string) => void
+  onLogin: (s: Subscription) => void
+  onDo: (s: Subscription, verb: Verb, body?: object) => void
+}) {
+  const [naming, setNaming] = useState(false)
+  const [label, setLabel] = useState('')
+  // Grok has one login per cockpit, so there is nothing to name.
+  const add = () => (p.id === 'grok' ? onAdd('') : setNaming(true))
+  return (
+    <section className="subs-provider" data-testid={`subscriptions-${p.id}`}>
+      <div className="subs-provider-head">
+        {providerLabel(p.id)}
+        {p.can_add && !naming && <button className="btn btn-secondary" disabled={busy} onClick={add}>+ Add</button>}
+      </div>
+      {naming && (
+        <form className="subs-row" onSubmit={e => { e.preventDefault(); if (label.trim()) { setNaming(false); setLabel(''); onAdd(label) } }}>
+          <div className="subs-actions">
+            <input className="rename-input" autoFocus placeholder="Name, e.g. Personal" maxLength={40} value={label}
+                   onChange={e => setLabel(e.target.value)} aria-label={`Name of the new ${providerLabel(p.id)} subscription`} />
+            <button type="submit" className="btn btn-primary" disabled={busy || !label.trim()}>Log in</button>
+            <button type="button" className="btn btn-secondary" onClick={() => setNaming(false)}>Cancel</button>
+          </div>
+        </form>
+      )}
+      {p.rows.map(s => (
+        <Row key={s.id} provider={p.id} s={s} others={p.rows} tag={tagOf(s)} busy={busy}
+             onLogin={() => onLogin(s)} onDo={(verb, body) => onDo(s, verb, body)} />
+      ))}
+      {!p.rows.length && !naming && (
+        <div className="subs-row"><div className="subs-line">{p.enabled ? 'Not signed in.' : `Switched off on this server: ${p.reason}.`}</div></div>
+      )}
+    </section>
+  )
+}
+
+function SubscriptionsDialog({ onClose, onDeviceLogin }: { onClose: () => void; onDeviceLogin: (t: DeviceLoginTarget) => void }) {
+  const [list, setList] = useState<SubscriptionProvider[] | null>(null)
   const [error, setError] = useState('')
-  const [msg, setMsg] = useState('')
-  const [busy, setBusy] = useState('')
+  const [busy, setBusy] = useState(false)
   const runtimes = buildRuntimeRows(useRuntimeProviders(), null)
 
-  const load = useCallback(async () => {
-    try { setRows((await api.accounts()).accounts); setError('') }
-    catch (e) { setError(apiErrorMessage(e)) }
-  }, [])
-  useEffect(() => { void load() }, [load])
-
-  /** One action at a time; the window and the menu both re-read the server afterwards. */
-  async function act(id: string, run: () => Promise<string>) {
-    if (busy) return
-    setBusy(id); setError(''); setMsg('')
+  const act = useCallback(async (run: () => Promise<{ providers: SubscriptionProvider[]; added?: string }>) => {
+    setBusy(true); setError('')
     try {
-      const said = await run()
-      await load()
-      setMsg(said)
-    } catch (e) { setError(apiErrorMessage(e)) }
-    finally { setBusy(''); refreshRuntimeStatus() }
+      const r = await run()
+      setList(r.providers)
+      return r
+    } catch (e) { setError(apiErrorMessage(e)); return null }
+    finally { setBusy(false) }
+  }, [])
+  useEffect(() => { void act(api.subscriptions) }, [act])
+
+  const change = async (run: Parameters<typeof act>[0]) => {
+    const r = await act(run)
+    refreshRuntimeStatus()
+    return r
   }
 
-  const theDefault = rows?.find(a => a.active)?.label ?? 'the default'
+  function login(provider: ProviderId, id: string, label: string) {
+    onClose()
+    if (provider === 'claude') openAccountLogin(id, label, true)
+    else onDeviceLogin({ provider, id, label })
+  }
 
-  const makeDefault = (a: AccountRow) => act(a.id, async () => {
-    const r = await api.accountActivate(a.id)
-    return `${a.label} is the default now.`
-      + (r.in_flight ? ` ${plural(r.in_flight, 'turn')} already running will finish on the previous one.` : '')
-  })
-  const setOff = (a: AccountRow, off: boolean) => act(a.id, async () => {
-    const who = pinsText((await api.accountOff(a.id, off)).pins)
-    if (off) return `${a.label} is off.` + (who ? ` ${who} that picked it now run on ${theDefault}.` : '')
-    return `${a.label} is on again.` + (who ? ` ${who} that picked it are back on it.` : '')
-  })
+  async function add(provider: ProviderId, label: string) {
+    const r = await change(() => api.subscriptionAdd(provider, label))
+    if (r?.added) login(provider, r.added, r.providers.find(p => p.id === provider)?.rows.find(s => s.id === r.added)?.label ?? label)
+  }
 
   return (
     <Modal onClose={onClose} className="subs-modal">
-      <ModalHead title="Claude subscriptions" onClose={onClose} />
+      <ModalHead title="Subscriptions" onClose={onClose} />
       <div className="run-modal-body subs-body" data-testid="subscriptions">
-        {!rows && !error && <div className="subs-line">Loading…</div>}
-        {rows && [...rows].sort((x, y) => Number(!!x.off) - Number(!!y.off)).map(a => {
-          const who = pinsText(a.pins)
-          const tag = runtimes.find(r => r.key === `claude:${a.id}:`)?.tag ?? (a.label[0] || '?').toUpperCase()
-          return (
-            <div key={a.id} className={`subs-row${a.off ? ' is-off' : ''}`} data-testid={`subscription-${a.id}`}>
-              <div className="subs-head">
-                <RuntimeTagChip tag={tag} />
-                <span className="subs-name">{a.label}</span>
-                {a.plan && <span className="subs-state" style={{ marginLeft: 0 }}>{a.plan.toUpperCase()}</span>}
-                <span className="subs-email" title={a.email}>{a.email}</span>
-                <span className="subs-state">{a.off ? 'Off' : a.active ? 'Default' : ''}</span>
-              </div>
-              {a.off
-                ? <div className="subs-line">Not used anywhere.{who && ` ${who} picked it and run on ${theDefault} meanwhile.`}</div>
-                : <>
-                    <LoginLine a={a} />
-                    {a.same_login_as && (
-                      <div className="subs-line subs-warn">
-                        Same Claude account as {rows.find(o => o.id === a.same_login_as)?.label ?? a.same_login_as}: one limit for both.
-                      </div>
-                    )}
-                    <div className="subs-line">
-                      {a.active ? 'Runs everything that did not pick another one.' : ''}
-                      {who ? ` Picked by ${who}.` : a.active ? '' : 'Nobody picked it.'}
-                    </div>
-                  </>}
-              <div className="subs-actions">
-                {a.off
-                  ? <button className="btn btn-secondary" disabled={!!busy} onClick={() => void setOff(a, false)}>Turn on</button>
-                  : <>
-                      <button className={`btn ${a.login_required || a.login_ends_soon ? 'btn-primary' : 'btn-secondary'}`} disabled={!!busy}
-                              onClick={() => { onClose(); openAccountLogin(a.id, a.label) }}>
-                        {a.login_required ? 'Log in' : 'Log in again'}
-                      </button>
-                      {!a.active && <>
-                        <button className="btn btn-secondary" disabled={!!busy || !a.ok || a.login_required}
-                                onClick={() => void makeDefault(a)}>Make default</button>
-                        <button className="btn btn-secondary" disabled={!!busy} onClick={() => void setOff(a, true)}
-                                title="Out of every menu and never a fallback. Nothing is deleted; you can turn it on again.">
-                          Turn off
-                        </button>
-                      </>}
-                    </>}
-              </div>
-            </div>
-          )
-        })}
-        {msg && <div className="subs-msg" role="status">{msg}</div>}
-        {error && <div className="subs-msg rt-error" role="alert">⚠ {error}</div>}
+        {!list && !error && <div className="subs-line">Loading…</div>}
+        {error && <div className="rt-error" role="alert">⚠ {error}</div>}
+        {list?.map(p => (
+          <Provider key={p.id} p={p} busy={busy}
+            tagOf={s => providerTag(p.id) ?? runtimes.find(r => r.key === `claude:${s.id}:`)?.tag ?? (s.label[0] || '?').toUpperCase()}
+            onAdd={label => void add(p.id, label)}
+            onLogin={s => login(p.id, s.id, s.label)}
+            onDo={(s, verb, body) => void change(() => api.subscriptionDo(p.id, s.id, verb, body))} />
+        ))}
       </div>
     </Modal>
   )
 }
 
-/** The ONE place the window lives (see lib/accountLogin). */
+/** The ONE place the window lives (see lib/accountLogin). A sign-in replaces it and leads back to it. */
 export function SubscriptionsHost() {
   const [open, setOpen] = useState(false)
+  const [target, setTarget] = useState<DeviceLoginTarget | null>(null)
   useEffect(() => {
     const onOpen = () => setOpen(true)
     window.addEventListener(SUBSCRIPTIONS_OPEN, onOpen)
     return () => window.removeEventListener(SUBSCRIPTIONS_OPEN, onOpen)
   }, [])
-  return open ? <SubscriptionsDialog onClose={() => setOpen(false)} /> : null
+  if (target) return <DeviceLoginDialog {...target} onClose={() => { setTarget(null); setOpen(true) }} />
+  return open ? <SubscriptionsDialog onClose={() => setOpen(false)} onDeviceLogin={setTarget} /> : null
 }

@@ -50,10 +50,10 @@ def test_no_surface_offers_grok(e2e_server, logged_in_page):
     expect(page.locator(".composer-modelthink-menu")).to_be_visible()
     no_grok(page, "model menu")
     page.keyboard.press("Escape")
-    page.locator(".usage-badge").first.hover()
+    page.locator(".usage-badge").first.click()
     expect(page.locator(".usage-dropdown")).to_be_visible()
     no_grok(page, "runtime pill dropdown")
-    page.mouse.move(2, 2)
+    page.keyboard.press("Escape")
 
     # Board: the card editor's provider select.
     page.click(".tab-btn:has-text('Board')")
@@ -82,6 +82,7 @@ def test_usage_tab_and_free_chat_dialog_do_not_mention_grok(e2e_server, logged_i
     page = logged_in_page
     open_project(page, PROJECT)
     page.locator(".usage-badge").first.click()
+    page.locator(".usage-dropdown-cta").click()
     page.wait_for_selector(".usage-container")
     no_grok(page, "usage tab")
     expect(page.locator(".usage-card[data-provider=grok]")).to_have_count(0)

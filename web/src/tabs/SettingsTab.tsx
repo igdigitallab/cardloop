@@ -112,7 +112,7 @@ export function SettingsTab({ projectId, project, health, refreshHealth, models,
     let cancelled = false
     setLoading(true); setError(''); setProj(null); setProjMsg(''); setGlobMsg('')
     api.accounts()
-      .then(a => { if (!cancelled) { setAccounts(a.accounts.filter(x => !x.off)); setGlobalAccount(a.active) } })
+      .then(a => { if (!cancelled) { setAccounts(a.accounts); setGlobalAccount(a.active) } })
       .catch(() => { /* single-account install — row stays hidden */ })
     Promise.all([api.projectSettings(projectId), api.settings(), api.autopilotStatus().catch(() => null)])
       .then(([p, g, ap]) => {

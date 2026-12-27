@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { api, UsageDashboard, UsageLedger } from '../api'
 import { fmtReset, pickClass, fmtPct, limitLabel } from '../components/usageFormat'
-import { buildRuntimeRows, serverNow, useRuntimeStatus, windowKeys } from '../lib/runtimeStatus'
+import { buildRuntimeRows, serverNow, spareCodexRows, useRuntimeStatus, windowKeys } from '../lib/runtimeStatus'
 import {
   PROVIDER_IDS, isAdapterProvider, providerLabel, providerShort, providerSubscription, usageSectionVisible,
   type Provider, type UsageFilter,
@@ -101,7 +101,7 @@ function LiveLimitsPanel() {
   const status = useRuntimeStatus()
   const now = serverNow(status)
   const all = buildRuntimeRows(status.providers, status.usage)
-  const rows = all.filter(r => r.windows && !r.twin)
+  const rows = [...all, ...spareCodexRows(status.usage, now)].filter(r => r.windows && !r.twin)
   if (!rows.length) return <div className="usage-empty">No live limit data available yet.</div>
   return (
     <div className="usage-live-limits">

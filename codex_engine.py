@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import AsyncGenerator, Iterable
 
 import adapter_env
+import codex_accounts
 
 
 PROVIDER = "codex"
@@ -28,6 +29,8 @@ _registry_cache: dict = {"ts": 0.0, "data": None}
 _LIMITS_TTL_SEC = 300.0
 _LIMITS_TIMEOUT_SEC = 20.0
 _limits_state: dict = {"checked": 0.0, "task": None, "error": ""}
+_registry_epoch = 0
+_extra_limits: "dict[str, dict]" = {}      # the same three keys per account that is not the default
 
 
 def _configured_extra_models() -> list[str]:
@@ -84,23 +87,53 @@ def _sdk():
 
 
 # Names a Codex child never inherits from a project's env: a key there must not switch a subscription
-# turn to API billing (the account check would refuse the turn instead - still a lost turn).
-_ENV_DROP_NAMES = ("OPENAI_API_KEY", "CODEX_API_KEY")
+# turn to API billing (the account check would refuse the turn instead - still a lost turn), and a home
+# there must not switch the subscription that pays.
+_ENV_DROP_NAMES = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME", "CODEX_SQLITE_HOME")
 # The Codex shell drops *KEY*/*SECRET*/*TOKEN* names by default; a Claude turn's shell sees the
 # project's secrets.env in full, so a Codex turn does too (the cockpit's own secrets are already out of
 # os.environ: runtime_secrets).
 _SHELL_ENV_OVERRIDES = ("shell_environment_policy.ignore_default_excludes=true",)
 
 
-def _codex_config(env: "dict | None"):
-    """A CodexConfig carrying the project's env (merged over os.environ by the SDK), or None when
-    there is none - then the SDK's default client is used, unchanged."""
-    if not env:
+def _codex_config(env: "dict | None", account: "str | None" = None):
+    """A CodexConfig carrying the project's env and the subscription's home (merged over os.environ by
+    the SDK), or None when there is neither - then the SDK's default client is used, unchanged."""
+    home = codex_accounts.env(account)
+    if not env and not home:
         return None
     from openai_codex import CodexConfig
+    if not env:
+        return CodexConfig(env=home)
     merged = {k: v for k, v in adapter_env.with_tools_on_path(env).items()
               if isinstance(v, str) and k not in _ENV_DROP_NAMES}
-    return CodexConfig(env=merged, config_overrides=_SHELL_ENV_OVERRIDES)
+    return CodexConfig(env={**merged, **home}, config_overrides=_SHELL_ENV_OVERRIDES)
+
+
+def client(env: "dict | None" = None, account: "str | None" = None):
+    """An AsyncCodex on this subscription (None = the default one)."""
+    AsyncCodex, _, _ = _sdk()
+    config = _codex_config(env, account)
+    return AsyncCodex(config) if config is not None else AsyncCodex()
+
+
+def reset_cache() -> None:
+    """The default subscription changed, or one was signed in or out: ask Codex again."""
+    global _registry_epoch
+    _registry_epoch += 1                 # a probe already running answers for the previous login
+    _registry_cache.update(ts=0.0, data=None)
+    _limits_state["checked"] = 0.0
+    _extra_limits.clear()
+
+
+def _explain(exc: BaseException) -> BaseException:
+    """OpenAI seals a conversation's reasoning to the account that produced it, and refuses it from
+    another one with a sentence about encrypted content that says nothing to the operator."""
+    if "encrypted content" not in str(exc).lower().replace("_", " "):
+        return exc
+    return CodexUnavailableError(
+        "This conversation was started on another ChatGPT account and Codex will not continue it on this one. "
+        "Make the previous subscription the default again (limits menu → Manage subscriptions) or start a new chat.")
 
 
 def _account_auth(account_response) -> tuple[bool, str | None, str | None]:
@@ -130,14 +163,16 @@ async def provider_info(*, force: bool = False) -> dict:
     now = time.time()
     if not force and _registry_cache["data"] is not None and now - _registry_cache["ts"] < _REGISTRY_TTL_SEC:
         return _registry_cache["data"]
-    AsyncCodex, _, _ = _sdk()
+    _sdk()
+    epoch = _registry_epoch
     try:
-        async with AsyncCodex() as codex:
+        async with client() as codex:
             account = await codex.account()
             authenticated, auth_type, plan_type = _account_auth(account)
             if not authenticated:
                 raise CodexUnavailableError(
-                    "Codex must be signed in with ChatGPT subscription auth; API-key auth is not allowed"
+                    "Codex is not signed in with a ChatGPT subscription (an API key is not accepted): limits menu → "
+                    "Manage subscriptions → Log in"
                 )
             response = await codex.models()
             raw_models = response.model_dump(mode="json", by_alias=True).get("data") or []
@@ -190,7 +225,8 @@ async def provider_info(*, force: bool = False) -> dict:
             "capabilities": _capabilities(),
             "error": str(exc),
         }
-    _registry_cache.update(ts=now, data=data)
+    if epoch == _registry_epoch:
+        _registry_cache.update(ts=now, data=data)
     return data
 
 
@@ -357,22 +393,28 @@ def _append_usage(data_dir: Path | None, *, thread_id: str, model: str, project_
         print(f"[codex] usage ledger write failed: {exc}")
 
 
-def _save_rate_limits(data_dir: Path | None, snapshot: dict) -> None:
+def _limits_path(data_dir: Path, account: "str | None") -> Path:
+    aid = account or codex_accounts.active_id()
+    return data_dir / ("codex_rate_limits.json" if aid == codex_accounts.MAIN_ID else f"codex_rate_limits.{aid}.json")
+
+
+def _save_rate_limits(data_dir: Path | None, snapshot: dict, account: "str | None" = None, login: str = "") -> None:
     """Persist the newest rate-limit snapshot so the badge survives a restart, with the time it was
-    read; the UI dims an old one instead of presenting it as live."""
+    read; the UI dims an old one instead of presenting it as live. `login` = whose numbers they are
+    (codex_accounts.login_key when the question was asked)."""
     if data_dir is None or not snapshot:
         return
     try:
-        path = data_dir / "codex_rate_limits.json"
+        path = _limits_path(data_dir, account)
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({"ts": time.time(), "snapshot": snapshot}, ensure_ascii=False),
+        tmp.write_text(json.dumps({"ts": time.time(), "login": login, "snapshot": snapshot}, ensure_ascii=False),
                        encoding="utf-8")
         tmp.replace(path)
     except Exception as exc:
         print(f"[codex] rate-limit snapshot write failed: {exc}")
 
 
-async def read_rate_limits() -> dict:
+async def read_rate_limits(account: "str | None" = None) -> dict:
     """Ask Codex for the subscription's limits: a RateLimitSnapshot plus `ordinaryUsageAllowed`.
 
     Starts one app-server for about a second and spends no quota. Asking is the only way that works:
@@ -383,8 +425,7 @@ async def read_rate_limits() -> dict:
     class _Raw(BaseModel):
         model_config = ConfigDict(extra="allow")
 
-    AsyncCodex, _, _ = _sdk()
-    codex = AsyncCodex()
+    codex = client(account=account)
     try:
         # Not `async with`: when the timeout cancels a start that hangs, the SDK leaves the process
         # and its blocked worker thread behind, one more on every retry. close() ends both.
@@ -398,30 +439,34 @@ async def read_rate_limits() -> dict:
     return {**limits, "ordinaryUsageAllowed": raw.get("ordinaryUsageAllowed")} if limits else {}
 
 
-async def _refresh_rate_limits(data_dir: Path) -> None:
+async def _refresh_rate_limits(data_dir: Path, account: str, state: dict) -> None:
+    login = codex_accounts.login_key(account)
     try:
-        snapshot = await asyncio.wait_for(read_rate_limits(), _LIMITS_TIMEOUT_SEC)
+        snapshot = await asyncio.wait_for(read_rate_limits(account), _LIMITS_TIMEOUT_SEC)
         error = ""
     except Exception as exc:
         snapshot, error = {}, str(exc) or type(exc).__name__
-    if error and error != _limits_state["error"]:
-        print(f"[codex] could not read the limits: {error}")
-    _limits_state["error"] = error
-    _save_rate_limits(data_dir, snapshot)
+    if error and error != state["error"]:
+        print(f"[codex] could not read the limits of {account!r}: {error}")
+    state["error"] = error
+    _save_rate_limits(data_dir, snapshot, account, login)
 
 
-def refresh_rate_limits(data_dir: Path | None) -> "asyncio.Task | None":
+def refresh_rate_limits(data_dir: Path | None, account: "str | None" = None) -> "asyncio.Task | None":
     """Start reading the limits in the background when the last read is older than the TTL; None when
     it is not. Concurrent callers share one read, and a failed one waits out the TTL as well, so a
     signed-out Codex does not start a process on every poll of the badge."""
-    task = _limits_state["task"]
+    active = codex_accounts.active_id()
+    aid = account or active
+    state = _limits_state if aid == active else _extra_limits.setdefault(aid, {"checked": 0.0, "task": None, "error": ""})
+    task = state["task"]
     if task is not None and not task.done():
         return task
     now = time.time()
-    if data_dir is None or now - _limits_state["checked"] < _LIMITS_TTL_SEC:
+    if data_dir is None or now - state["checked"] < _LIMITS_TTL_SEC:
         return None
-    _limits_state.update(checked=now, task=asyncio.create_task(_refresh_rate_limits(data_dir)))
-    return _limits_state["task"]
+    state.update(checked=now, task=asyncio.create_task(_refresh_rate_limits(data_dir, aid, state)))
+    return state["task"]
 
 
 def _window_label(window: dict, fallback: str) -> str:
@@ -462,7 +507,7 @@ def _norm_codex_window(window: dict | None, fallback_label: str, *, reached: boo
     }
 
 
-def rate_limits_for_ui(data_dir: Path | None) -> dict | None:
+def rate_limits_for_ui(data_dir: Path | None, account: "str | None" = None) -> dict | None:
     """Last known Codex limits in the frontend's row shape, or None if never read.
 
     `ts` is when the snapshot was read — a window may have rolled over since, and the badge shows
@@ -471,9 +516,12 @@ def rate_limits_for_ui(data_dir: Path | None) -> dict | None:
     if data_dir is None:
         return None
     try:
-        raw = json.loads((data_dir / "codex_rate_limits.json").read_text(encoding="utf-8"))
+        raw = json.loads(_limits_path(data_dir, account).read_text(encoding="utf-8"))
     except Exception:
         return None
+    now_in = codex_accounts.login_key(account)
+    if raw.get("login") and now_in and raw["login"] != now_in:
+        return None                                       # the previous login's numbers
     snapshot = raw.get("snapshot") or {}
     # "A limit was reached" names no window: blame the spent one, and both only when neither is
     # (a workspace or credit limit). Otherwise a used-up week would lead with the 5-hour window's
@@ -518,22 +566,24 @@ async def run_codex_engine(
     if not codex_enabled():
         yield {"type": "error", "exc": CodexUnavailableError("Codex is disabled by CODEX_ENABLED=false")}
         return
-    AsyncCodex, ApprovalMode, Sandbox = _sdk()
+    _, ApprovalMode, Sandbox = _sdk()
+    account_id = codex_accounts.active_id()     # who pays for this turn, whatever is switched meanwhile
+    login = codex_accounts.login_key(account_id)
     selected_model = model or default_model()
     selected_effort = effort if effort in CODEX_REASONING_LEVELS else None
     sandbox = Sandbox.read_only if plan_mode else Sandbox.full_access
     developer_instructions = _developer_instructions(
         project_name, cwd, plan_mode=plan_mode, multi_agent=multi_agent, media=adapter_env.media_hint(env),
     )
-    config = _codex_config(env)
-    codex = AsyncCodex(config) if config is not None else AsyncCodex()
+    codex = client(env, account_id)
     turn = None
     try:
         await codex.__aenter__()
         authenticated, auth_type, _ = _account_auth(await codex.account())
         if not authenticated:
             raise CodexUnavailableError(
-                f"Codex requires ChatGPT subscription auth (current auth: {auth_type or 'none'})"
+                f"Codex requires ChatGPT subscription auth (current auth: {auth_type or 'none'}): limits menu → "
+                "Manage subscriptions → Log in"
             )
         if not selected_model:
             # Cold registry cache and no CODEX_MODEL: ask this session's registry rather than let
@@ -569,7 +619,9 @@ async def run_codex_engine(
                 if event["type"] == "text":
                     final_text = event.get("text", "")
                 elif event["type"] == "rate_limit" and event.get("snapshot"):
-                    _save_rate_limits((ctx or {}).get("DATA"), event["snapshot"])
+                    _save_rate_limits((ctx or {}).get("DATA"), event["snapshot"], account_id, login)
+                elif event["type"] == "error" and event.get("exc") is not None:
+                    event = {**event, "exc": _explain(event["exc"])}
                 yield event
             payload = notification.payload
             payload_kind = type(payload).__name__
@@ -597,7 +649,7 @@ async def run_codex_engine(
             "context_window": usage_data.get("context_window"), "usage": usage_data,
         }
     except Exception as exc:
-        yield {"type": "error", "exc": exc}
+        yield {"type": "error", "exc": _explain(exc)}
     finally:
         if ctx is not None and turn is not None and ctx.get("running", {}).get(session_key) is turn:
             # The web handler owns final lock removal. Restore its sentinel so a
@@ -608,8 +660,7 @@ async def run_codex_engine(
 
 async def read_thread(thread_id: str) -> dict:
     """Read a Codex thread with turns without consulting Claude transcripts."""
-    AsyncCodex, _, _ = _sdk()
-    async with AsyncCodex() as codex:
+    async with client() as codex:
         # thread/read does not require resume and works for inactive threads.
         response = await codex._client.thread_read(thread_id, include_turns=True)
         return response.model_dump(mode="json", by_alias=True)
@@ -635,8 +686,7 @@ def history_messages(thread_payload: dict) -> list[dict]:
 
 
 async def list_threads(*, cwd: str | None = None, limit: int = 30, search_term: str | None = None) -> list[dict]:
-    AsyncCodex, _, _ = _sdk()
-    async with AsyncCodex() as codex:
+    async with client() as codex:
         response = await codex.thread_list(limit=limit, search_term=search_term)
         rows = response.model_dump(mode="json", by_alias=True).get("data") or []
     if cwd:
@@ -661,10 +711,9 @@ def usage_rows(data_dir: Path, *, days: int | None = None) -> list[dict]:
 
 
 def codex_home() -> Path:
-    """CODEX_HOME as the Codex CLI resolves it: the env var, else ``~/.codex``. This module sets
-    none, so the cockpit shares that home with the operator's own Codex (spec-098)."""
-    raw = os.environ.get("CODEX_HOME", "").strip()
-    return Path(os.path.expanduser(raw)) if raw else Path.home() / ".codex"
+    """Where every conversation lives, whichever subscription ran it: the home the cockpit shares with
+    the operator's own Codex (spec-098; codex_accounts keeps the databases and rollouts there)."""
+    return codex_accounts.main_home()
 
 
 async def delete_thread(thread_id: str) -> None:
@@ -680,6 +729,5 @@ async def delete_thread(thread_id: str) -> None:
     class _Raw(BaseModel):
         model_config = ConfigDict(extra="allow")
 
-    AsyncCodex, _, _ = _sdk()
-    async with AsyncCodex() as codex:
+    async with client() as codex:
         await codex._client.request("thread/delete", {"threadId": thread_id}, response_model=_Raw)

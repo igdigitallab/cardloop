@@ -9,7 +9,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, apiErrorMessage, type AccountLoginSession } from '../api'
 import { Modal, ModalHead } from './Modal'
 import {
-  ACCOUNT_LOGIN_OPEN, announceAccountLogin, cleanLoginCode, type AccountLoginRequest,
+  ACCOUNT_LOGIN_OPEN, announceAccountLogin, cleanLoginCode, openSubscriptions, type AccountLoginRequest,
 } from '../lib/accountLogin'
 import { refreshRuntimeStatus, useRuntimeProviders } from '../lib/runtimeStatus'
 
@@ -193,12 +193,13 @@ export function AccountLoginHost() {
   useEffect(() => {
     function onOpen(e: Event) {
       const d = (e as CustomEvent<AccountLoginRequest>).detail
-      if (d?.account) setReq({ account: d.account, label: d.label })
+      if (d?.account) setReq(d)
     }
     window.addEventListener(ACCOUNT_LOGIN_OPEN, onOpen)
     return () => window.removeEventListener(ACCOUNT_LOGIN_OPEN, onOpen)
   }, [])
   if (!req) return null
   // keyed by account: a second request for another account restarts cleanly.
-  return <AccountLoginDialog key={req.account} account={req.account} label={req.label} onClose={() => setReq(null)} />
+  return <AccountLoginDialog key={req.account} account={req.account} label={req.label} 
+    onClose={() => { setReq(null); if (req.back) openSubscriptions() }} />
 }

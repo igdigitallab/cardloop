@@ -11,10 +11,12 @@ export const ACCOUNT_LOGIN_DONE = 'cops:account-login-done'
 export interface AccountLoginRequest {
   account: string
   label?: string
+  /** Asked for from the subscriptions window: closing the dialog leads back to it. */
+  back?: boolean
 }
 
-export function openAccountLogin(account: string, label?: string): void {
-  window.dispatchEvent(new CustomEvent<AccountLoginRequest>(ACCOUNT_LOGIN_OPEN, { detail: { account, label } }))
+export function openAccountLogin(account: string, label?: string, back = false): void {
+  window.dispatchEvent(new CustomEvent<AccountLoginRequest>(ACCOUNT_LOGIN_OPEN, { detail: { account, label, back } }))
 }
 
 /** The subscriptions manager, from anywhere (components/SubscriptionsDialog owns the window). */

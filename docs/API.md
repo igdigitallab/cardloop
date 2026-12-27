@@ -344,15 +344,34 @@ terminal fallback.
 
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
-| `GET` | `/api/accounts` | Every account, turned-off ones included: `{id,label,is_main,active,ok,reason,email,plan,shared_ok,shared_broken,same_login_as,login_required,login_expires_at,login_ends_soon,off,pins}` + `active`, `accounts_root`, `login_hint`. `login_required` = the CLI says signed out (or the credentials a login would write are missing) | Yes |
+| `GET` | `/api/accounts` | All selectable accounts: `{id,label,is_main,active,ok,reason,email,plan,shared_ok,shared_broken,same_login_as,login_required,login_expires_at,login_ends_soon}` + `active`, `accounts_root`, `login_hint`. `login_required` = the CLI says signed out (or the credentials a login would write are missing) | Yes |
 | `POST` | `/api/accounts` | `{id,label?}` → scaffold `~/.claude-accounts/<id>` with shared symlinks and register it. Returns `linked[]` and `next_step` (the login command). Not usable until logged in | Yes |
 | `POST` | `/api/accounts/active` | `{id}` → every SUBSEQUENT run uses that subscription. `400` + reason if the account has no readable credentials. Response `in_flight` = runs still executing on the previous account | Yes |
-| `POST` | `/api/accounts/off` | `{id, off: true\|false}` → turn a subscription off or back on. Off = in no menu, never a fallback, and an explicit pick of it (chat, project, queued message) counts as "follow the default"; no record is rewritten, so turning it on restores the picks. `400` for the default one. Returns `{active, pins:{chats,projects}}` | Yes |
 | `POST` | `/api/accounts/remove` | `{id}` → forget the account (files on disk are left untouched); active falls back to `main` | Yes |
 | `POST` | `/api/accounts/{id}/login` | Start `claude auth login --claudeai` for that account (its own `CLAUDE_CONFIG_DIR`; `main` = none) → `{login_id, account, state:"waiting_code", url, expires_in}`. One sign-in per account: a new start cancels the previous one. An abandoned or failed attempt never touches existing credentials. `400` + reason if no URL appears within 25 s | Yes |
 | `POST` | `/api/accounts/login/{login_id}/code` | `{code}` → written to the waiting CLI's stdin (never logged). `200 {state:"done", email, account_info, shares_login_with}` (label of another account already on this subscription, "" = none: claude.ai approves whoever is signed in to that browser) or `400 {state:"failed", error}` with the CLI's own reason; a refused code ends that CLI run, so retry = a new `/login` | Yes |
 | `POST` | `/api/accounts/login/{login_id}/cancel` | Kill the waiting CLI | Yes |
 | `GET` | `/api/accounts/{id}/auth-status` | Fresh sign-in state `{account, status:{logged_in,method,email,expires_at}\|null, login_required}`. A credentials file with a token and a future `refreshTokenExpiresAt` answers without spawning the CLI; otherwise `claude auth status --json` | Yes |
+
+### All subscriptions in one shape (`features/subscriptions/`)
+
+Claude, Codex and Grok logins behind the "Manage subscriptions" window. `{provider}` = `claude` \| `codex` \| `grok`;
+`{account}` = `main` or a slot id. Every verb answers with the fresh overview; a refusal is `400 {error}`.
+
+| Method | Path | Description | Auth |
+|--------|------|-------------|------|
+| `GET` | `/api/subscriptions` | `{providers:[{id,enabled,reason,can_add,rows:[{id,label,is_main,default,off,signed_in,email,plan,login_ends,login_ends_soon,problem,twin,stand_in,standing_in,pins,limits}]}]}` | Yes |
+| `POST` | `/api/subscriptions/{provider}` | `{label}` → a new signed-out slot, `added` = its id | Yes |
+| `POST` | `/api/subscriptions/{provider}/{account}/default` | Everything without a pick of its own runs on it from the next turn | Yes |
+| `POST` | `/api/subscriptions/{provider}/{account}/off` | `{off: bool}`, Claude only: out of every menu, never a fallback, its picks ignored; `false` restores all of it | Yes |
+| `POST` | `/api/subscriptions/{provider}/{account}/logout` | Delete the login from the server; the slot stays | Yes |
+| `POST` | `/api/subscriptions/{provider}/{account}/remove` | Log out and take it off the list. Refused for the default one. Chats stay, their pick of it is dropped | Yes |
+| `POST` | `/api/subscriptions/{provider}/{account}/login` | Codex, Grok: `{mode?: "code"\|"link"}` → `{login_id,url,user_code,state,error,email,mode,expires_in}` (`link` is Codex only). Claude signs in through `/api/accounts/{id}/login` | Yes |
+| `GET` | `/api/subscriptions/login/{login_id}` | Poll it: `state` = `waiting` \| `done` \| `failed` \| `cancelled` | Yes |
+| `POST` | `/api/subscriptions/login/{login_id}/link` | `{url}` = the `http://localhost:…/auth/callback?…` address the browser ended on (`mode: "link"`) | Yes |
+| `POST` | `/api/subscriptions/login/{login_id}/cancel` | Stop waiting; the previous login stays | Yes |
+
+`/api/usage` carries `codex_accounts` (limits per Codex subscription) while more than one is signed in.
 
 A chat send on a signed-out subscription is refused BEFORE the engine runs: `409 {error, login_required:true, account}` — the chat renders a "Log in" button and puts the text back in the composer. `/api/agent-providers` account rows carry `login_required`, `login_expires_at`, `login_ends_soon` (3 days or less) and `falls_back` (the server swaps an inherited pin only on a failed file check, never on a CLI-reported sign-out).
 

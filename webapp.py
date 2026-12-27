@@ -80,6 +80,7 @@ import transcript_stats as _transcript_stats
 import history_index as _history_index
 import session_links as _session_links
 import session_lineage as _session_lineage   # spec-098: delivered-handoff lineage rows
+import codex_accounts as _codex_accounts
 import codex_engine as _codex
 import grok_engine as _grok
 import grok_history as _grok_history
@@ -9347,6 +9348,22 @@ async def _codex_limits(ctx: dict) -> "dict | None":
     return limits
 
 
+def _codex_account_limits(ctx: dict) -> "list[dict] | None":
+    """Limits of every signed-in Codex subscription, or None while there is only one: `codex` says it all."""
+    slots = [a for a in _codex_accounts.list_accounts() if a["signed_in"]]
+    if len(slots) < 2:
+        return None
+    refresh = ctx.get("codex_refresh_limits")
+    rows = []
+    for a in slots:
+        if refresh and not a["active"]:
+            refresh(ctx.get("DATA"), a["id"])            # behind the answer, for the next poll
+        got = _codex.rate_limits_for_ui(ctx.get("DATA"), a["id"]) or {}
+        rows.append({"id": a["id"], "label": a["label"], "active": a["active"],
+                     "plan_type": got.get("plan_type") or a["plan"], "limits": got.get("limits"), "ts": got.get("ts")})
+    return rows
+
+
 async def api_usage(req: web.Request) -> web.Response:
     ctx = req.app["ctx"]
     now = time.time()
@@ -9371,6 +9388,7 @@ async def api_usage(req: web.Request) -> web.Response:
     # that dict (badge dropdown, Usage tab) treats each key as a Claude window, so merging
     # them would silently relabel a Codex window as a Claude one.
     codex_limits = await _codex_limits(ctx) if _codex.codex_enabled() else None
+    codex_accounts = _codex_account_limits(ctx) if _codex.codex_enabled() else None
 
     # Multi-subscription: only emit the accounts block when the operator actually registered a
     # second one, so a single-account install sees the exact same payload it always did.
@@ -9401,6 +9419,7 @@ async def api_usage(req: web.Request) -> web.Response:
                 row.update(shared)
 
     return web.json_response({"limits": cached, "codex": codex_limits, "now": time.time(),
+                              **({"codex_accounts": codex_accounts} if codex_accounts else {}),
                               "account": active, "accounts": accounts_block,
                               "billing": _claude_billing()})
 
@@ -9409,37 +9428,14 @@ async def api_usage(req: web.Request) -> web.Response:
 # GET  /api/accounts           → every selectable account + which one new runs use
 # POST /api/accounts           → scaffold + register an extra config dir (login happens in a terminal)
 # POST /api/accounts/active    → switch every subsequent run to another subscription
-# POST /api/accounts/off       → turn a subscription off or on (menus, fallback, pins)
 # POST /api/accounts/remove    → forget an account (its files on disk are left alone)
 
-def _account_pins(ctx: dict) -> "dict[str, dict[str, int]]":
-    """{account id: {"chats": n, "projects": n}} — who picked a subscription explicitly. Raw records: the
-    pins of a subscription that is off count too, they are what turning it on brings back."""
-    pins: dict[str, dict[str, int]] = {}
-
-    def add(account, kind: str) -> None:
-        if account:
-            pins.setdefault(str(account), {"chats": 0, "projects": 0})[kind] += 1
-
-    chats = _load_chats(ctx)
-    for project in _collect_projects(ctx):  # chats.json also keeps the chats of deleted projects
-        add((ctx["topics"].get(project["session_key"]) or {}).get("account"), "projects")
-        for chat in (chats.get(project["id"]) or {}).get("chats", []):
-            add(chat.get("account"), "chats")
-    return pins
-
-
 async def api_accounts(req: web.Request) -> web.Response:
-    ctx = req.app["ctx"]
-    accounts = _accounts.list_accounts(include_off=True)
-    pins = _account_pins(ctx)
-    for a in accounts:
-        a["pins"] = pins.get(a["id"], {"chats": 0, "projects": 0})
-    probe = ctx.get("account_auth_status")
+    accounts = _accounts.list_accounts()
+    probe = req.app["ctx"].get("account_auth_status")
     if probe is not None:
-        on = [a for a in accounts if not a["off"]]   # an off one may cost a CLI start, and nobody asks
-        res = await asyncio.gather(*(probe(a["id"]) for a in on), return_exceptions=True)
-        for a, st in zip(on, res):
+        res = await asyncio.gather(*(probe(a["id"]) for a in accounts), return_exceptions=True)
+        for a, st in zip(accounts, res):
             st = None if isinstance(st, BaseException) else st
             a["login_required"] = _account_login.needs_login(st) or (
                 not a.get("ok") and any(r in (a.get("reason") or "") for r in _LOGIN_FIXABLE_REASONS))
@@ -9495,24 +9491,6 @@ async def api_accounts_activate(req: web.Request) -> web.Response:
     in_flight = sum(1 for v in (ctx.get("running") or {}).values() if v)
     return web.json_response({"ok": True, "active": aid, "in_flight": in_flight,
                               "account": _accounts.inspect(aid)})
-
-
-async def api_accounts_off(req: web.Request) -> web.Response:
-    ctx = req.app["ctx"]
-    try:
-        body = await req.json()
-    except Exception:
-        return web.json_response({"error": "bad request"}, status=400)
-    if not isinstance(body, dict) or not isinstance(body.get("off"), bool):
-        return web.json_response({"error": "expected {id, off: true|false}"}, status=400)
-    aid = str(body.get("id") or "").strip()
-    ok, reason = _accounts.set_off(aid, body["off"])
-    if not ok:
-        return web.json_response({"error": reason}, status=400)
-    # Nothing is evicted: the account is part of the live-client fingerprint, so each chat moves with its
-    # next turn, and a turn or a background shell already running finishes where it started.
-    return web.json_response({"ok": True, "off": body["off"], "active": _accounts.active_id(),
-                              "pins": _account_pins(ctx).get(aid, {"chats": 0, "projects": 0})})
 
 
 async def api_accounts_remove(req: web.Request) -> web.Response:
@@ -21921,7 +21899,6 @@ async def start(ctx: dict) -> None:
         app.router.add_get("/api/accounts", api_accounts)
         app.router.add_post("/api/accounts", api_accounts_create)
         app.router.add_post("/api/accounts/active", api_accounts_activate)
-        app.router.add_post("/api/accounts/off", api_accounts_off)
         app.router.add_post("/api/accounts/remove", api_accounts_remove)
         app.router.add_post("/api/accounts/{id}/login", api_account_login_start)
         app.router.add_post("/api/accounts/login/{login_id}/code", api_account_login_code)
@@ -22062,6 +22039,8 @@ async def start(ctx: dict) -> None:
         _register_load_monitor(app, ctx)
         from features.project_health import register as _register_project_health  # deferred import
         _register_project_health(app, ctx)
+        from features.subscriptions import register as _register_subscriptions  # deferred import
+        _register_subscriptions(app, ctx)
         from features.session_retention import register as _register_retention  # deferred import
         _register_retention(app, ctx)
 

@@ -229,7 +229,7 @@ def test_the_runtime_row_for_grok_is_muted_never_a_bar(e2e_grok_server, grok_pag
     expect(badge).not_to_have_class(COLOURED)
     assert "limits not reported" in (badge.get_attribute("title") or "")
 
-    badge.hover()
+    badge.click()
     row = page.locator(".usage-dropdown .rt-line[data-provider=grok]")
     expect(row).to_be_visible()
     stat = row.locator(".rt-line-stat")
@@ -288,7 +288,7 @@ def test_switching_a_claude_chat_to_grok_passes_a_handoff_and_leaves_a_marker(e2
     page.wait_for_selector(".chat-msg-assistant .chat-msg-body:has-text('scripted e2e reply')", timeout=15_000)
     page.wait_for_timeout(1500)     # let the post-turn reconcile settle before switching
 
-    page.locator(".usage-badge").first.hover()
+    page.locator(".usage-badge").first.click()
     page.locator(".usage-dropdown .rt-line[data-provider=grok]").dispatch_event("mousedown")
     page.wait_for_selector("text=Switch to Grok")
     handoff = page.locator("textarea.input").first.input_value()

@@ -536,6 +536,43 @@ async def submit(login_id: str, code: str) -> LoginSession:
     return sess
 
 
+async def log_out(account_id: str) -> None:
+    """Sign a subscription out: the CLI's own `auth logout`, minus its side effect.
+
+    The CLI deletes the whole credentials file, and with it `mcpOAuth` — the sign-ins of the MCP servers,
+    which belong to the machine and are mirrored from `main` to every account (measured, CLI 2.1.354).
+    They are put back. A CLI that is missing or fails still leaves the slot signed out here."""
+    if not _known_account(account_id):
+        raise LoginError(f"unknown account {account_id!r}")
+    # A sign-in waiting for its code would put a login back after this one is gone.
+    for sess in [s for s in _sessions.values() if s.account_id == account_id]:
+        sess.state = "cancelled"
+        _drop(sess)
+    path = Path(accounts.creds_path(account_id))
+    try:
+        mcp = json.loads(path.read_text(encoding="utf-8")).get("mcpOAuth")
+    except Exception:
+        mcp = None
+    cli = cli_binary()
+    if cli:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                cli, "auth", "logout", env=account_env(account_id), start_new_session=True,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=EXCHANGE_WAIT_SEC)
+            except asyncio.TimeoutError:
+                _kill(proc)
+        except Exception as exc:
+            print(f"[account-login] {account_id}: `claude auth logout` failed: {exc!r}")
+    if mcp:
+        fsutil.atomic_write(path, json.dumps({"mcpOAuth": mcp}, indent=2), 0o600)
+    else:
+        path.unlink(missing_ok=True)
+    invalidate_status(account_id)
+    print(f"[account-login] {account_id}: signed out")
+
+
 def account_id_is_extra(account_id: str) -> bool:
     return bool(account_id) and account_id != accounts.MAIN_ID
 
@@ -553,5 +590,5 @@ def cancel(login_id: str) -> bool:
 __all__ = [
     "LoginError", "LoginSession", "cli_binary", "account_env", "account_config_dir",
     "auth_status", "cached_status", "needs_login", "invalidate_status",
-    "start", "submit", "get", "cancel", "clean_code",
+    "start", "submit", "get", "cancel", "clean_code", "log_out",
 ]

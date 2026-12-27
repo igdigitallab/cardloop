@@ -5,7 +5,7 @@ import { RuntimeLine, RuntimeTagChip, rowStats, runtimeStats } from './RuntimeTa
 import { loginEndsText, openAccountLogin, openSubscriptions } from '../lib/accountLogin'
 import {
   useRuntimeStatus, buildRuntimeRows, fallbackRuntimeRow, globalDefaultAccount, refreshRuntimeStatus,
-  serverNow, windowKeys, type RuntimeRow,
+  serverNow, spareCodexRows, windowKeys, type RuntimeRow,
 } from '../lib/runtimeStatus'
 
 const USAGE_URL = 'https://claude.ai/settings/usage'
@@ -134,8 +134,8 @@ function AccountSignIn({ rows, onOpen }: { rows: RuntimeRow[]; onOpen: () => voi
 export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onOpen?: () => void } = {}) {
   const status = useRuntimeStatus()
   const { usage, providers, providersLoaded, current } = status
-  const [hover, setHover] = useState(false)
-  // compact (mobile): tap toggles the full breakdown instead of opening an external link.
+  // A press opens the menu and it stays until the next press outside or Escape. It used to open on hover
+  // on the desktop and vanished on the way to the row the operator was about to pick (2026-12-27).
   const [expanded, setExpanded] = useState(false)
   const [switchMsg, setSwitchMsg] = useState('')
   const wrapRef = useRef<HTMLDivElement>(null)
@@ -162,20 +162,19 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
     }
   }, [compact, expanded])
 
-  // Hover opens the desktop dropdown; a TOUCH "hover" (the synthetic mouseenter a tap fires)
-  // has no mouseleave to close it, so it is ignored and any outside press closes both states.
-  const showDropdown = compact ? expanded : (hover || expanded)
   useEffect(() => {
-    if (!showDropdown) return
+    if (!expanded) return
     function onOut(e: PointerEvent) {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setExpanded(false)
-        setHover(false)
-      }
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setExpanded(false)
     }
+    function onKey(e: KeyboardEvent) { if (e.key === 'Escape') setExpanded(false) }
     document.addEventListener('pointerdown', onOut)
-    return () => document.removeEventListener('pointerdown', onOut)
-  }, [showDropdown])
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onOut)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [expanded])
 
   const rows = useMemo(() => buildRuntimeRows(providers, usage), [providers, usage])
   // Countdowns run on the server clock advanced locally; re-render twice a minute even when a
@@ -197,7 +196,10 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
   const claudeAccounts = rows.filter(r => r.provider === 'claude' && r.account)
   // Every subscription's windows, not only the one on screen: the pill and the list carry one
   // number each, and a free 5-hour window says nothing about the week behind it.
-  const detailed = (rows.some(r => r.key === shown.key) ? rows : [shown, ...rows]).filter(r => r.windows && !r.twin)
+  const spare = spareCodexRows(usage, now)
+  const detailed = [...(rows.some(r => r.key === shown.key) ? rows : [shown, ...rows]), ...spare].filter(r => r.windows && !r.twin)
+  // "C · Week" twice would not say whose week it is.
+  const whose = (r: RuntimeRow) => (spare.length && r.provider === 'codex' ? r.name.replace('Codex · ', `${r.tag} `) : r.tag)
   const scope = current ? 'this chat' : 'default (no chat on screen)'
 
   function handleSwitched(msg: string) {
@@ -219,33 +221,17 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
     <div
       className={`usage-badge-wrap${compact ? ' usage-compact' : ''}`}
       ref={wrapRef}
-      onPointerEnter={e => { if (e.pointerType === 'mouse') setHover(true) }}
-      onPointerLeave={e => { if (e.pointerType === 'mouse') setHover(false) }}
     >
-      {compact ? (
-        // Mobile: a button that toggles the full breakdown (no external navigation).
-        <button
-          className={`usage-badge ${stats.cls}`}
-          onClick={() => setExpanded(e => !e)}
-          title={`${stats.title} — ${scope}. Tap for every subscription`}
-          aria-expanded={expanded}
-        >
-          {pillBody}
-        </button>
-      ) : (
-        <a
-          className={`usage-badge ${stats.cls}`}
-          href={USAGE_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          onClick={(e) => { if (onOpen) { e.preventDefault(); onOpen() } else { openUsage(e) } }}
-          title={`${stats.title} — ${scope}. Click for Usage & cost, hover for every subscription`}
-        >
-          {pillBody}
-        </a>
-      )}
+      <button
+        className={`usage-badge ${stats.cls}`}
+        onClick={() => setExpanded(e => !e)}
+        title={`${stats.title} — ${scope}. Click for every subscription`}
+        aria-expanded={expanded}
+      >
+        {pillBody}
+      </button>
 
-      {showDropdown && (
+      {expanded && (
         <div
           className="usage-dropdown"
           style={compact && sheetBottom != null
@@ -258,7 +244,7 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
           <button
             className="usage-dropdown-cta"
             onClick={() => {
-              setExpanded(false); setHover(false)
+              setExpanded(false)
               if (onOpen) onOpen()
               else window.dispatchEvent(new CustomEvent('cops:open-usage'))
             }}
@@ -305,7 +291,7 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
             )}
           </div>
           {current?.error && <div className="usage-accounts-msg rt-error">{current.error}</div>}
-          <AccountSignIn rows={claudeAccounts} onOpen={() => { setExpanded(false); setHover(false) }} />
+          <AccountSignIn rows={claudeAccounts} onOpen={() => setExpanded(false)} />
 
           {detailed.length > 0 && (
             <div className="rt-windows">
@@ -313,7 +299,7 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
                 const d = r.windows![k]
                 return (
                   <div key={`${r.key}${k}`} className={`usage-row ${r.stale || d.utilization == null ? (d.status === 'rejected' ? 'usage-red' : 'usage-dim') : pickClass(d)}`}>
-                    <span className="usage-row-label">{r.tag} · {limitLabel(k, d)}</span>
+                    <span className="usage-row-label">{whose(r)} · {limitLabel(k, d)}</span>
                     <span className="usage-row-pct">{fmtPct(d.utilization) || d.status}</span>
                     <span className="usage-row-reset">
                       {d.resets_at ? `resets ${fmtReset(d.resets_at, now)}` : ''}

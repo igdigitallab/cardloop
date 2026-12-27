@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -114,6 +115,12 @@ def load_state() -> dict[str, Any]:
         off = [a for a in ([MAIN_ID, *clean] if isinstance(raw_off, list) else []) if a in raw_off and a != active]
         if off:
             state["off"] = off
+        gone = [a for a in raw["removed"] if isinstance(a, str) and a not in clean] \
+            if isinstance(raw.get("removed"), list) else []
+        if gone:
+            state["removed"] = gone          # ids whose pins no longer count (live_pin)
+        if isinstance(raw.get("main_label"), str) and raw["main_label"].strip():
+            state["main_label"] = raw["main_label"].strip()
         return state
     except Exception:
         return {"active": MAIN_ID, "accounts": {}}
@@ -157,10 +164,14 @@ def is_off(account_id: str, state: "dict | None" = None) -> bool:
 
 
 def live_pin(account_id: "str | None") -> "str | None":
-    """A chat's or project's pin as it counts now: a pin on a subscription that is off is no pin.
+    """A chat's or project's pin as it counts now: a pin on a subscription that is off, or was removed, is
+    no pin.
 
     The record itself is left alone, so turning the subscription back on restores every pin."""
-    return account_id if account_id and not is_off(str(account_id)) else None
+    if not account_id:
+        return None
+    state = load_state()
+    return None if is_off(str(account_id), state) or account_id in state.get("removed", ()) else account_id
 
 
 def active_id() -> str:
@@ -353,7 +364,7 @@ def inspect(account_id: str) -> dict[str, Any]:
     ok, reason = _validate(account_id, state)
     info: dict[str, Any] = {
         "id": account_id,
-        "label": ("Main" if is_main else (rec["label"] if rec else account_id)),
+        "label": (state.get("main_label", "Main") if is_main else (rec["label"] if rec else account_id)),
         "config_dir": str(cdir) if cdir else "",
         "is_main": is_main,
         "active": state["active"] == account_id,
@@ -492,6 +503,8 @@ def set_off(account_id: str, off: bool) -> "tuple[bool, str]":
     if off and account_id == state["active"]:
         return False, "this is the default subscription — make another one the default first"
     others = [a for a in state.pop("off", []) if a != account_id]
+    if not off:                    # "Turn on" from a window that has not heard of the removal yet
+        state["removed"] = [a for a in state.get("removed", []) if a != account_id]
     if off or others:
         state["off"] = others + ([account_id] if off else [])
     _save_state(state)
@@ -514,16 +527,68 @@ def register(account_id: str, label: str, cdir: str) -> "tuple[bool, str]":
     return True, ""
 
 
+def slug(label: str, fallback: str, taken: "set[str]") -> str:
+    """An account id (a folder name) from what the operator typed, not in `taken`."""
+    base = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")[:32].strip("-") or fallback
+    aid, n = base, 2
+    while aid in taken:
+        aid, n = f"{base}-{n}", n + 1
+    return aid
+
+
+def has_login(account_id: str) -> bool:
+    """Is there a token in this slot's credentials file? (Not: does the plan behind it still serve.)"""
+    try:
+        path = Path(creds_path(account_id))
+        return bool(json.loads(path.read_text(encoding="utf-8"))["claudeAiOauth"]["accessToken"])
+    except Exception:
+        return False
+
+
+def is_removed(account_id: str) -> bool:
+    """`main` is the plain ~/.claude and has no record to delete: removed = off, plus this mark. The
+    manager stops listing it, and the next subscription added takes its place.
+
+    A mark, not "off and signed out": a keychain login (macOS) leaves no file to look at."""
+    return account_id in load_state().get("removed", ())
+
+
+def add(label: str) -> str:
+    """A new, signed-out slot named by the operator; returns its id."""
+    label = label.strip()[:40]
+    if is_removed(MAIN_ID):
+        state = load_state()
+        state["removed"] = [a for a in state["removed"] if a != MAIN_ID]
+        state["off"] = [a for a in state.get("off", []) if a != MAIN_ID]
+        _save_state({**state, "main_label": label or "Main"})
+        return MAIN_ID
+    # A folder that still holds a login (removed in a terminal, files left) must not lend it to a new slot.
+    lent = {p.parent.name for p in accounts_root().glob("*/.credentials.json")}
+    aid = slug(label, "claude", {MAIN_ID, *load_state()["accounts"], *lent})
+    cdir, _ = scaffold(aid)
+    ok, reason = register(aid, label or aid, str(cdir))
+    if not ok:
+        raise ValueError(reason)
+    return aid
+
+
 def unregister(account_id: str) -> "tuple[bool, str]":
-    """Forget an account (its config dir and credentials are left on disk, untouched)."""
-    if account_id == MAIN_ID:
-        return False, "cannot remove the main account"
+    """Forget an account (its config dir and credentials are left on disk, untouched). `main` has no
+    record: it is marked removed and turned off (`is_removed`)."""
     state = load_state()
+    if account_id == MAIN_ID:
+        if state["active"] == MAIN_ID:
+            return False, "this is the default subscription — make another one the default first"
+        state["removed"] = [*(a for a in state.get("removed", []) if a != MAIN_ID), MAIN_ID]
+        state["off"] = [*(a for a in state.get("off", []) if a != MAIN_ID), MAIN_ID]
+        _save_state(state)
+        return True, ""
     if account_id not in state["accounts"]:
         return False, "not registered"
     if state["active"] == account_id and is_off(MAIN_ID, state):
         return False, f"this is the default subscription and {MAIN_ID} is off — make another one the default first"
     state["accounts"].pop(account_id)
+    state["removed"] = [*state.get("removed", []), account_id]
     if is_off(account_id, state):          # or a slot registered under this id later would start off
         state["off"].remove(account_id)
     if state["active"] == account_id:
@@ -578,7 +643,7 @@ __all__ = [
     "MAIN_ID", "SHARED_LINKS", "accounts_root", "main_config_dir", "load_state",
     "sync_shared_config",
     "config_dir", "creds_path", "active_id", "env_overrides", "inspect", "list_accounts", "twin_of",
-    "set_active", "set_off", "is_off", "live_pin", "login_deadline", "login_ends_soon",
+    "add", "slug", "has_login", "is_removed", "set_active", "set_off", "is_off", "live_pin", "login_deadline", "login_ends_soon",
     "register", "unregister", "scaffold", "summary_for_prompt", "touched_at",
     "resolve", "validate",
 ]

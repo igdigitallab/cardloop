@@ -22,13 +22,24 @@ Versions follow semver-like conventions (0.x while the project is under active d
   longer shows in a chat that costs nothing. Cloud chats are unchanged.
 
 ### Added — a subscriptions manager
-- Limits menu → "Manage subscriptions": every Claude subscription with its owner, plan, the date its login
-  works until and how many chats and projects picked it. From there: log in again, make default, turn off.
-- "Turn off" is for a plan you cancelled. It leaves every menu, nothing falls back to it any more, and the
-  chats and projects that picked it run on the default. Nothing is deleted: "Turn on" puts them all back.
+- Limits menu → "Manage subscriptions": every Claude, Codex and Grok login in one window, with its owner,
+  plan, limits and, for Claude, the date the login works until. Add one, log in, log out, make it the
+  default, remove it, all without a terminal.
+- **Several Codex subscriptions.** The server's own `~/.codex` login stays as it is; each further one lives in
+  `~/.codex-accounts/<id>`. Conversations are shared, so a chat opens whichever subscription is the default.
+  Codex chats run on the default one; the limits of all of them are in the menu and the Usage tab.
+- **Codex and Grok sign in from any device:** open the page, enter the code shown in the cockpit. For Codex
+  there is also a link, for accounts where OpenAI does not allow codes.
+- "Turn off" (Claude) is for a plan you may come back to: it leaves every menu, nothing falls back to it, and
+  the chats that picked it run on the default until "Turn on". "Remove" also logs it out; chats stay.
+- Logging Claude out keeps the sign-ins of MCP servers. The CLI's own logout deletes them with the login.
 - A login that ends within 3 days is announced: a yellow row in the menu, a mark on the limits pill, a line
   in `doctor`, and one notification per login. Until now a cockpit went silent about a month after sign-in.
 - `doctor` no longer calls an idle subscription EXPIRED because its hourly token lapsed.
+
+### Changed — the limits menu opens on a click
+- On the desktop it opened on hover and vanished on the way to a row. It now opens on a click and stays until
+  a click outside or Escape. The Usage tab, which a click on the pill used to open, is the first button in it.
 
 ### Fixed — helpers and saves that ignored the chosen subscription
 - The rotation digest, the session title and conversation rewind ran on `main` whatever subscription was the

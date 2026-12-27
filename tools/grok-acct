@@ -107,8 +107,8 @@ cmd_logout() {
   [ -d "$h" ] || die "no Grok home at $h — nothing to sign out"
   [ ! -L "$h" ] || die "GROK_HOME $h is a symlink — refusing"
   (cd "$h" && GROK_HOME="$h" "$BIN" logout)
-  "$PY" -c "import os,sys; sys.path.insert(0, os.environ['CARDLOOP_REPO']); import grok_engine; grok_engine.clear_account_pin()"
-  echo "account pin cleared"
+  "$PY" -c "import os,sys; sys.path.insert(0, os.environ['CARDLOOP_REPO']); import grok_engine; grok_engine.mark_signed_out()"
+  echo "account pin cleared: the next login has to be made here or in the cockpit"
 }
 
 case "${1:-}" in

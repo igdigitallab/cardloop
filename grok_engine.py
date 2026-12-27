@@ -1074,6 +1074,19 @@ def clear_account_pin(ctx: dict | None = None) -> None:
         _account_pin_path(ctx).unlink()
 
 
+def mark_signed_out(ctx: dict | None = None) -> None:
+    """The operator signed Grok out. Not the same as "never pinned": a turn still alive could write a login of
+    its own choosing into auth.json, and the next turn would pin it as the first verified one."""
+    _atomic_write(_account_pin_path(ctx), json.dumps({"signed_out": True}) + "\n", 0o600)
+
+
+def signed_out(ctx: dict | None = None) -> bool:
+    try:
+        return json.loads(_account_pin_path(ctx).read_text(encoding="utf-8")).get("signed_out") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _account_pin_problem(facts: dict, ctx: dict | None = None) -> str | None:
     """`auth.json` is WRITABLE by the model's shell (measured on grok 1.0.46: an append from a turn landed on
     the host). A prompt-injected turn could therefore swap in another account's login, after which every later
@@ -1082,6 +1095,9 @@ def _account_pin_problem(facts: dict, ctx: dict | None = None) -> str | None:
     refused until the operator runs `tools/grok-acct login`, which re-pins on purpose."""
     email = facts.get("email")
     pin = read_account_pin(ctx)
+    if signed_out(ctx):
+        return ("Grok was signed out in this cockpit, and the login in GROK_HOME was not made through it since: "
+                "limits menu → Manage subscriptions → Log in, or `tools/grok-acct login`")
     if not isinstance(email, str) or not email:
         return ("the Grok login names no account, so it cannot be checked against the one this cockpit was set "
                 "up with — run `tools/grok-acct login`") if pin else None

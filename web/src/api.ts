@@ -89,6 +89,11 @@ export interface CodexLimits {
 export interface UsageLimits {
   limits: Record<string, UsageLimitRow>
   codex?: CodexLimits | null
+  /** Every signed-in Codex subscription, only while there are several; `codex` is the default one's. */
+  codex_accounts?: {
+    id: string; label: string; active: boolean; plan_type?: string | null
+    limits: Record<string, UsageLimitRow> | null; ts: number | null
+  }[]
   now: number
   /** id of the subscription every new run uses. */
   account?: string
@@ -123,13 +128,55 @@ export interface AccountRow {
   login_expires_at?: string | null
   /** The login ended or ends within days (the server owns the threshold). */
   login_ends_soon?: boolean
-  /** Turned off by the operator: in no menu, never a fallback, its pins ignored. */
-  off?: boolean
-  /** Explicit picks of this subscription; those of an off one count too — turning it on restores them. */
-  pins?: AccountPins
 }
 
-export interface AccountPins { chats: number; projects: number }
+/** One login of one provider, in the subscriptions window. */
+export interface Subscription {
+  id: string
+  label: string
+  /** The server's own login (~/.claude, ~/.codex): other programs there may use it too. */
+  is_main: boolean
+  default: boolean
+  /** Claude: turned off — in no menu, never a fallback, its pins ignored. */
+  off: boolean
+  signed_in: boolean
+  email: string
+  plan: string
+  /** ISO time the login ends, when the CLI writes one (Claude). */
+  login_ends: string | null
+  login_ends_soon: boolean
+  problem: string
+  /** Id of an earlier login of the SAME subscription, "" = its own. */
+  twin: string
+  /** Claude, on the default: who runs its chats while it is signed out ("" = nobody, they are refused). */
+  stand_in: string
+  /** Claude `main`: it runs the default's chats right now. */
+  standing_in: boolean
+  /** Claude: explicit picks; those of an off one count too — turning it on restores them. */
+  pins: { chats: number; projects: number } | null
+  limits: Record<string, UsageLimitRow> | null
+}
+
+export interface SubscriptionProvider {
+  id: 'claude' | 'codex' | 'grok'
+  enabled: boolean
+  reason: string
+  can_add: boolean
+  rows: Subscription[]
+}
+
+/** A sign-in where the code goes from this screen to the provider's page (Codex, Grok). */
+export interface DeviceLogin {
+  login_id: string
+  mode: 'code' | 'link'
+  url: string
+  user_code: string
+  state: 'waiting' | 'done' | 'failed' | 'cancelled'
+  error: string
+  email: string
+}
+
+type SubscriptionsAnswer = { providers: SubscriptionProvider[]; added?: string }
 
 /** One cockpit sign-in (`claude auth login` running on the server, waiting for the code). */
 export interface AccountLoginSession {
@@ -201,6 +248,9 @@ export type SystemLoad = {
   /** Set when the server's sampler is failing (the numbers cannot be trusted). */
   error?: string
 }
+
+/** The endpoints that delete logins take nothing else (a plain cross-site form cannot send it). */
+const POST_JSON: RequestInit = { method: 'POST', headers: { 'Content-Type': 'application/json' } }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { ...OPTS, ...init })
@@ -802,12 +852,24 @@ export const api = {
   accountActivate: (id: string) =>
     apiFetch<{ ok: boolean; active: string; in_flight: number }>(
       '/api/accounts/active', { method: 'POST', body: JSON.stringify({ id }) }),
-  accountOff: (id: string, off: boolean) =>
-    apiFetch<{ ok: boolean; off: boolean; active: string; pins: AccountPins }>(
-      '/api/accounts/off', { method: 'POST', body: JSON.stringify({ id, off }) }),
   accountRemove: (id: string) =>
     apiFetch<{ ok: boolean; active: string }>(
       '/api/accounts/remove', { method: 'POST', body: JSON.stringify({ id }) }),
+  // Every subscription of every provider; each verb answers with the fresh list.
+  subscriptions: () => apiFetch<SubscriptionsAnswer>('/api/subscriptions'),
+  subscriptionAdd: (provider: string, label: string) =>
+    apiFetch<SubscriptionsAnswer>(`/api/subscriptions/${provider}`, { ...POST_JSON, body: JSON.stringify({ label }) }),
+  subscriptionDo: (provider: string, id: string, verb: 'default' | 'off' | 'logout' | 'remove', body: object = {}) =>
+    apiFetch<SubscriptionsAnswer>(
+      `/api/subscriptions/${provider}/${encodeURIComponent(id)}/${verb}`, { ...POST_JSON, body: JSON.stringify(body) }),
+  deviceLoginStart: (provider: string, id: string, mode: 'code' | 'link') =>
+    apiFetch<DeviceLogin>(
+      `/api/subscriptions/${provider}/${encodeURIComponent(id)}/login`, { ...POST_JSON, body: JSON.stringify({ mode }) }),
+  deviceLogin: (loginId: string) => apiFetch<DeviceLogin>(`/api/subscriptions/login/${loginId}`),
+  deviceLoginLink: (loginId: string, url: string) =>
+    apiFetch<DeviceLogin>(`/api/subscriptions/login/${loginId}/link`, { ...POST_JSON, body: JSON.stringify({ url }) }),
+  deviceLoginCancel: (loginId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/subscriptions/login/${loginId}/cancel`, { ...POST_JSON, body: '{}' }),
   /** Start `claude auth login` for this account on the server → the sign-in URL. */
   accountLoginStart: (id: string) =>
     apiFetch<AccountLoginSession>(

@@ -186,7 +186,7 @@ def test_handoff_out_of_grok_carries_sent_prompts_and_drops_forged_rows(e2e_grok
     page.reload()
     page.wait_for_selector(".chat-textarea", timeout=10_000)
     expect(page.locator(".chat-feed")).to_contain_text("FORGED-ORDER")        # shown as history, like any transcript
-    page.locator(".usage-badge").first.hover()
+    page.locator(".usage-badge").first.click()
     page.locator(".usage-dropdown .rt-line[data-provider=claude]:not([data-runtime-key*='ollama'])").first \
         .dispatch_event("mousedown")
     page.wait_for_selector("text=Switch to")

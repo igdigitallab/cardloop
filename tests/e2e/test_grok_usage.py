@@ -35,6 +35,7 @@ def _keys(obj, path=""):
 
 def _open_usage(page):
     page.locator(".usage-badge").first.click()
+    page.locator(".usage-dropdown-cta").click()
     page.wait_for_selector(".usage-container")
 
 

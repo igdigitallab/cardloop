@@ -75,6 +75,16 @@ def _cold_codex_registry(monkeypatch):
     import codex_engine
     monkeypatch.setattr(codex_engine, "_registry_cache", {"ts": 0.0, "data": None})
     monkeypatch.setattr(codex_engine, "_limits_state", {"checked": 0.0, "task": None, "error": ""})
+    monkeypatch.setattr(codex_engine, "_extra_limits", {})
+
+
+@pytest.fixture(autouse=True)
+def _one_codex_account(monkeypatch, tmp_path_factory):
+    """The Codex accounts of the machine running the suite must not decide a test: with an extra one as
+    the default, every faked client would be built with a config."""
+    import codex_accounts
+    path = tmp_path_factory.mktemp("codex-accounts") / "codex_accounts.json"
+    monkeypatch.setattr(codex_accounts, "_state_path", lambda: path)
 
 
 @pytest.fixture

@@ -345,7 +345,9 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
       }
     } else {
       const key = `${p.provider}::`
-      const name = providerLabel(p.provider)
+      // With several Codex subscriptions the row says which one the numbers belong to.
+      const slot = p.provider === 'codex' ? usage?.codex_accounts?.find(a => a.active)?.label : undefined
+      const name = providerLabel(p.provider) + (slot ? ` · ${slot}` : '')
       // Codex is the one adapter that publishes subscription windows (`usage.codex`). Every other
       // adapter - and any provider this build has never heard of - is a muted row: unknown is never
       // green, and a bar would be invented.
@@ -376,6 +378,17 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
     const twin = unique.find(o => o.key === twinKeys[r.key])
     return { ...r, tag: tags[r.key], ...(twin ? { twin: { key: twin.key, tag: tags[twin.key], name: twin.name } } : {}) }
   })
+}
+
+/** The Codex subscriptions that are not the default: nothing runs on them, so they are no runtime to
+ *  pick, but their limits are why the operator keeps them. For the lists of windows only. */
+export function spareCodexRows(usage: UsageLimits | null, now: number): RuntimeRow[] {
+  return (usage?.codex_accounts ?? []).filter(a => !a.active).map(a => ({
+    key: `codex:${a.id}:`, tag: providerTag('codex') ?? 'C', name: `${providerLabel('codex')} · ${a.label}`,
+    plan: (a.plan_type || '').toUpperCase(), provider: 'codex', account: a.id, backend: '', available: true,
+    hasQuota: true, windows: a.limits && Object.keys(a.limits).length ? a.limits : null, ts: a.ts,
+    stale: a.ts != null && now - a.ts > LIMITS_STALE_AFTER_SEC, isGlobalDefault: false,
+  }))
 }
 
 /** The row to show when the registry does not list the runtime on screen (first paint, a

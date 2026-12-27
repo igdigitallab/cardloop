@@ -335,6 +335,30 @@ def test_a_slot_removed_while_off_starts_on_when_added_again(acct):
     assert acct.is_off("work") is False
 
 
+def test_a_pin_on_a_removed_slot_counts_as_no_pin(acct):
+    """An id that was never registered stays a strict pin: that is a broken install, not a decision."""
+    _slot(acct, "work")
+    assert acct.unregister("work") == (True, "")
+    assert acct.live_pin("work") is None and acct.live_pin("ghost") == "ghost"
+    _slot(acct, "work")
+    assert acct.live_pin("work") == "work"
+
+
+def test_add_names_the_slot_and_reuses_a_removed_main(acct):
+    assert acct.add("Office (Team)") == "office-team" and acct.add("Office Team") == "office-team-2"
+    assert acct.add("Рабочая") == "claude"
+    assert {r["id"]: r["label"] for r in acct.list_accounts()}["claude"] == "Рабочая"
+    _login(acct, "claude")
+    acct.set_active("claude")
+    _off(acct, "main")
+    Path(acct.creds_path("main")).unlink()
+    assert acct.is_removed("main") is False, "off, and its login may live in a keychain: not removed"
+    assert acct.unregister("main") == (True, "")
+    assert acct.is_removed("main") and acct.live_pin("main") is None and acct.active_id() == "claude"
+    assert acct.add("Personal") == "main"
+    assert acct.is_off("main") is False and acct.inspect("main")["label"] == "Personal"
+
+
 def test_an_off_slot_leaves_the_lists_but_not_the_manager(acct):
     _signed_in_as(acct, "main", "person-1", "org-personal")
     _slot(acct, "work", "person-1", "org-personal")
