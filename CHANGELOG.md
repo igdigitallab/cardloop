@@ -7,6 +7,20 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Added — a local model that can do what a subscription does
+- **Its real context window.** A chat on the local backend was drawn against the cloud window ("60K / 1M"),
+  and the CLI assumed 200K for a model it does not know, while ollama silently drops the start of an
+  oversized prompt — system prompt and tools first. The window is now read from the model (`num_ctx`), or
+  from `OLLAMA_CONTEXT_WINDOW`; the CLI compacts before it, and the meter divides by it from the moment the
+  chat is switched over.
+- **Web search.** The built-in WebSearch runs on Anthropic's servers and always failed here. With
+  `LOCAL_SEARCH_URL` pointing at a SearXNG instance, local runs and their sub-agents get a search tool.
+- **Sub-agents.** Roles pinned to a Claude model run on the chat's local model instead of asking the
+  endpoint for a name it does not serve.
+- `OLLAMA_LABEL` and `OLLAMA_MODEL_LABELS` name the local row and its models in the menus.
+- A wrap-up summary of a local chat is refused: its summarizer is a cloud model. The re-billing banner no
+  longer shows in a chat that costs nothing. Cloud chats are unchanged.
+
 ### Added — a subscriptions manager
 - Limits menu → "Manage subscriptions": every Claude subscription with its owner, plan, the date its login
   works until and how many chats and projects picked it. From there: log in again, make default, turn off.
@@ -676,7 +690,6 @@ first-class citizen, file undo, real diffs, global search, and a deploy safety n
 
 ### Changed
 - **spec-063 Stage 2a** — the seq-ordered activity stream is the single render source for every turn (own sends included); the direct POST body is a control channel only. The four-writer canvas (direct SSE / bus / poll / hydrate) that bred duplicate-and-chopped-bubble bugs is gone; sub-agent lane and model-fallback strips now render live from the bus. Stage 2b (single vocabulary + dead-code deletion) remains.
-
 
 ## [v0.15.0] — 2026-07-05
 

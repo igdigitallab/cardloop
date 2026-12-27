@@ -58,6 +58,7 @@ import load_monitor as _load_monitor     # spec-094: shared working-set measure 
 import runtime_secrets as _rs             # spec-096 P3b: startup snapshot of the secrets scrubbed from os.environ
 import fs_browser as _fs_browser          # Files tab policy; here only its 'files the agent wrote' log
 import policy_rules as _policy_rules      # declarative Markdown policy rules (PreToolUse, docs/RULES.md)
+import local_search as _local_search      # web search for runs on the local backend (no server-side WebSearch there)
 from board import (
     board_summary,
     open_cards,
@@ -418,7 +419,19 @@ def _roster_models(effective_agents: "dict | None") -> str:
                             for model, names in sorted(by_model.items())) + ")"
 
 
-def _delegation_prompt(effective_agents: "dict | None") -> str:
+_DELEGATION_MODELS = ("the named agent types run on the model pinned in their own definition, not on "
+                      "yours{roster}; `fork` and the general-purpose types run on your model.")
+# On the local backend there is one model and one GPU: the pins do not apply, and "independent
+# ones together" would only queue behind each other.
+_DELEGATION_MODELS_LOCAL = ("every agent type runs on your own model here, on one GPU: a second agent is a "
+                            "fresh context, not a different or a cheaper mind, and agents started together "
+                            "wait for each other.")
+assert _DELEGATION_MODELS in DELEGATION_PROMPT  # a reworded paragraph must not lose the local variant
+
+
+def _delegation_prompt(effective_agents: "dict | None", local: bool = False) -> str:
+    if local:
+        return DELEGATION_PROMPT.replace(_DELEGATION_MODELS, _DELEGATION_MODELS_LOCAL)
     return DELEGATION_PROMPT.replace("{roster}", _roster_models(effective_agents))
 
 
@@ -3875,6 +3888,20 @@ async def run_engine(  # type: ignore[return]
                 for _n, _d in effective_agents.items()
             }
 
+    # On the local backend every sub-agent runs on the session's model: the endpoint serves no
+    # Claude names. Dropping the pins here (not only through CLAUDE_CODE_SUBAGENT_MODEL) keeps
+    # the delegation paragraph and the agent monitor from naming a model that is not running.
+    if backend == _runtime.OLLAMA_BACKEND and effective_agents:
+        effective_agents = {_n: dataclasses.replace(_d, model=None)
+                            for _n, _d in effective_agents.items()}
+
+    # A local run has no server-side WebSearch; when the operator runs a search instance, this
+    # run gets its own search tool and the dead built-in is denied (local_search.py).
+    _local_search_on = backend == _runtime.OLLAMA_BACKEND and _local_search.enabled()
+    if _local_search_on:
+        effective_agents = _local_search.swap_agent_tools(effective_agents)
+        disallowed_tools_extra = list(set(disallowed_tools_extra or []) | {"WebSearch"})
+
     # N1 fix (A2-audit.md): ClaudeAgentOptions(agents={}) is NOT "no sub-agents" — the SDK
     # drops a falsy dict entirely (claude_agent_sdk/_internal/client.py, query.py), so the
     # initialize request carries no `agents` key at all and the CLI falls back to ITS OWN
@@ -3894,7 +3921,8 @@ async def run_engine(  # type: ignore[return]
     # disabled (the tools that could start one are denied just above).
     _delegation_active = (not skip_conductor_prompt and not plan_mode
                           and not (effective_agents is not None and not effective_agents))
-    _delegation_text = _delegation_prompt(effective_agents) if _delegation_active else ""
+    _delegation_text = (_delegation_prompt(effective_agents, local=backend == _runtime.OLLAMA_BACKEND)
+                        if _delegation_active else "")
     if _delegation_text:
         existing_append = system_prompt.get("append") or ""
         sep = "\n\n" if existing_append else ""
@@ -3988,6 +4016,12 @@ async def run_engine(  # type: ignore[return]
             system_prompt["append"] = _existing_append + _sep + _browser_prompt(_browser_backend, _agent_actions)
     except Exception as _browser_mcp_exc:
         print(f"[browser] MCP wiring skipped: {_browser_mcp_exc!r}")
+    if _local_search_on:
+        _mcp_servers.update(_local_search.build_server())
+        _search_append = system_prompt.get("append") or ""
+        system_prompt = dict(system_prompt)
+        system_prompt["append"] = (_search_append + ("\n\n" if _search_append else "")
+                                   + _local_search.PROMPT)
     # spec-038: tell the agent how to surface an image inline. Gate on the media env actually being
     # present (cockpit chat + card runs set it) so the hint only appears when the plumbing is live.
     if (env or {}).get("COPS_MEDIA_DIR"):
@@ -4014,6 +4048,8 @@ async def run_engine(  # type: ignore[return]
     _subagent_contract = SUBAGENT_CONTRACT
     if (env or {}).get("COPS_MEDIA_DIR"):
         _subagent_contract += "\n\n" + SUBAGENT_FILES_PROMPT
+    if _local_search_on:
+        _subagent_contract += "\n\n" + _local_search.SUBAGENT_PROMPT
 
     # FIX 2: a hash of everything Cardloop puts in the system prompt and the sub-agent prompt,
     # so a change in any of it (a toggled module, RESPONSE_LANGUAGE, an edited role) reconnects
@@ -4065,6 +4101,8 @@ async def run_engine(  # type: ignore[return]
               f"(CLAUDE_CONFIG_DIR={_account_env['CLAUDE_CONFIG_DIR']})")
     _effective_env = {**(env or {}), **_memory_env_overrides(_memory_mode), **_account_env}
 
+    # spec-099 A: the window a local model really runs in (None on a cloud run, or when unknown).
+    _local_window: "int | None" = None
     # spec-092 P3: the inference backend. Ollama serves a native Anthropic /v1/messages, so
     # routing a run at it is an env overlay on the SAME harness — no second engine.
     #
@@ -4077,6 +4115,11 @@ async def run_engine(  # type: ignore[return]
     try:
         import runtime as _runtime_mod
         import ollama_backend as _ollama_mod
+        if backend == _runtime_mod.OLLAMA_BACKEND:
+            _local_window = _ollama_mod.context_window(resolved_model)
+            if not _local_window:
+                print(f"[runtime] {session_key}: context window of {resolved_model} unknown — "
+                      "set OLLAMA_CONTEXT_WINDOW, or the CLI will compact too late")
         _overlay = _runtime_mod.ollama_env_overlay(
             _runtime_mod.RunContext(
                 origin_kind="chat", origin_id=session_key or "run", provider="claude",
@@ -4085,6 +4128,7 @@ async def run_engine(  # type: ignore[return]
             ),
             base_url=_ollama_mod.base_url() if backend == _runtime_mod.OLLAMA_BACKEND else None,
             auth_token=_ollama_mod.auth_token(),
+            context_window=_local_window,
         )
         for _name in _overlay.to_unset:
             _effective_env.pop(_name, None)
@@ -4108,6 +4152,10 @@ async def run_engine(  # type: ignore[return]
             _project_plugin_cfgs.append({"type": "local", "path": _pp})
         else:
             print(f"[skills] project plugin {_pid!r} not found in installed_plugins.json — skipped")
+
+    # The CLI reads the window at launch, so a changed one must reconnect a live client. Joined to
+    # the backend part of the fingerprint; a cloud run's fingerprint is what it always was.
+    _backend_key = f"{backend}:{_local_window}" if _local_window else backend
 
     opts = ClaudeAgentOptions(
         model=resolved_model,
@@ -4642,7 +4690,7 @@ async def run_engine(  # type: ignore[return]
         live = await _get_or_create_live_client(
             ctx, session_key, opts, ephemeral=ephemeral,
             stable_append_hash=_stable_append_hash, effort=_eff_effort,
-            memory_mode=_memory_mode, account=_account_id, backend=backend,
+            memory_mode=_memory_mode, account=_account_id, backend=_backend_key,
         )
     except Exception as _lc_exc:
         # Live-client setup failure must never silently swallow the turn — degrade gracefully.
@@ -4656,7 +4704,7 @@ async def run_engine(  # type: ignore[return]
     # loudly instead.
     if (plan_mode or ask_mode) and live is not None and not _plan_client_fingerprint_ok(
             ctx, session_key, opts, _stable_append_hash, _eff_effort, _memory_mode, _account_id,
-            backend=backend):
+            backend=_backend_key):
         _mode_name = "Plan mode" if plan_mode else "Ask mode"
         print(f"[{'plan' if plan_mode else 'ask'}-gate] {session_key}: live client pinned by "
               f"running background tasks — aborting gated turn instead of running ungated")

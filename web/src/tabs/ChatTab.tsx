@@ -19,6 +19,7 @@ import {
   unusableAccounts, leadPlanWindow,
   type RuntimeRow,
 } from '../lib/runtimeStatus'
+import { LOCAL_WARN_AT, LOCAL_WARN_RED, localContextWindow } from '../lib/localContext'
 import { decodeFileRef, FILE_REF_PREFIX, looksLikeFileRef, remarkFileRefs, stripLineSuffix } from '../lib/fileRefs'
 import { OpenFileContext } from '../lib/openFileContext'
 import {
@@ -1526,6 +1527,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     && !backendModels.some(m => m.value === activeModelRaw))
     ? backendModels[0].value
     : activeModelRaw
+  // spec-099 A2: a local model's window comes with its registry row, so the meter is right in a
+  // fresh chat and the moment a chat is switched over. undefined = cloud chat, null = unknown.
+  const isLocalChat = activeProvider === 'claude' && !!effectiveBackend
+  const localWindow = localContextWindow(isLocalChat, backendModels, activeModel)
   const activeProviderModels = backendModels?.length
     ? backendModels.map(m => ({ value: m.value, label: m.label }))
     : isAdapterProvider(activeProvider)
@@ -1649,15 +1654,21 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const olderAnchorRef = useRef<{ height: number; top: number } | null>(null)
   const [pendingHandoff, setPendingHandoff] = useState<string | null>(null)
   const [contextTokens, setContextTokens] = useState<number | null>(null)
-  const [contextWindow, setContextWindow] = useState<number>(1_000_000)
+  // What the server reports for the cloud runtimes; a local chat reads `localWindow` instead, and
+  // never writes here, so switching back to a cloud chat finds its own numbers.
+  const [servedWindow, setContextWindow] = useState<number>(1_000_000)
+  const contextWindow = localWindow ?? servedWindow
+  const contextMax = localWindow === null ? '?' : formatMax(contextWindow)
   // Two-tier cost-management thresholds (delivered by the backend; defaults match webapp.py).
   // CONTEXT_WARN_YELLOW = 300K (yellow banner), CONTEXT_WARN_RED = 500K (red banner).
   // These are ABSOLUTE cost values, NOT fractions of the 1M window.
   // Mirrors webapp.py CONTEXT_WARN_YELLOW / CONTEXT_WARN_RED (1M-window era: 500K / 700K).
   const CONTEXT_WARN_YELLOW_DEFAULT = 500_000
   const CONTEXT_WARN_RED_DEFAULT    = 700_000
-  const [contextWarnAt, setContextWarnAt] = useState<number>(CONTEXT_WARN_YELLOW_DEFAULT)
-  const [contextWarnRed, setContextWarnRed] = useState<number>(CONTEXT_WARN_RED_DEFAULT)
+  const [servedWarnAt, setContextWarnAt] = useState<number>(CONTEXT_WARN_YELLOW_DEFAULT)
+  const [servedWarnRed, setContextWarnRed] = useState<number>(CONTEXT_WARN_RED_DEFAULT)
+  const contextWarnAt = localWindow ? Math.round(localWindow * LOCAL_WARN_AT) : servedWarnAt
+  const contextWarnRed = localWindow ? Math.round(localWindow * LOCAL_WARN_RED) : servedWarnRed
   // Auto-compaction threshold (CONTEXT_ROTATE_AT, opt-in per chat) — named on the composer toggle.
   const [contextRotateAt, setContextRotateAt] = useState<number>(750_000)
   // Narrow-viewport flag: on mobile the context/model/think cluster is rendered inside
@@ -4836,7 +4847,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                 </span>
                 <span style={{ color: tokenColor, cursor: 'default' }} title={tokenTip}>
                   {real ? '' : '~'}{formatTokens(tokens)}
-                  <span style={{ color: 'var(--text2)' }}> / {formatMax(contextWindow)}</span>
+                  <span style={{ color: 'var(--text2)' }}> / {contextMax}</span>
                 </span>
                 {(lastTurnEndMs !== null || lastCacheHitPct != null || lastAssistantMetrics != null) && (
                   <CacheCountdownBadge
@@ -5353,6 +5364,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           // Two-tier absolute cost thresholds from the backend.
           // contextWarnAt  = CONTEXT_WARN_YELLOW (yellow, default 300K)
           // contextWarnRed = CONTEXT_WARN_RED    (red,    default 500K)
+          // The banner is about re-billed tokens. A local turn costs nothing and compacts by
+          // itself, so there the meter's colour is the whole signal (spec-099 A2).
+          if (isLocalChat) return null
           const YELLOW_THRESHOLD = contextWarnAt
           const RED_THRESHOLD    = contextWarnRed
           const isRed    = warnTokens >= RED_THRESHOLD
@@ -5861,7 +5875,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                         type="button"
                         className="composer-meta-ctx"
                         style={{ color }}
-                        title={`Context ${real ? '' : '~'}${formatTokens(tokens)} / ${formatMax(contextWindow)} · cache ${warm ? 'warm' : 'cold'}`}
+                        title={`Context ${real ? '' : '~'}${formatTokens(tokens)} / ${contextMax} · cache ${warm ? 'warm' : 'cold'}`}
                         onClick={() => setCtxOpen(o => !o)}
                       >
                         {warm ? <Flame size={15} /> : <Snowflake size={15} />}
@@ -5869,7 +5883,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                       </button>
                       {ctxOpen && (
                         <div className="composer-meta-popover" onClick={() => setCtxOpen(false)}>
-                          <div>Context: {real ? '' : '~'}{formatTokens(tokens)} / {formatMax(contextWindow)}</div>
+                          <div>Context: {real ? '' : '~'}{formatTokens(tokens)} / {contextMax}</div>
                           <div style={{ color: 'var(--text2)' }}>Cache: {warm ? 'warm' : 'cold'}</div>
                         </div>
                       )}

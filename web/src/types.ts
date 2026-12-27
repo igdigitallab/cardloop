@@ -132,7 +132,8 @@ export interface AgentProviderBackend {
   id: string
   label: string
   available: boolean
-  models: AgentProviderModel[] | { value: string; label: string }[]
+  /** `context_window`: what a local model really runs in; absent when the server does not know. */
+  models: (AgentProviderModel | { value: string; label: string; context_window?: number })[]
   error?: string | null
 }
 

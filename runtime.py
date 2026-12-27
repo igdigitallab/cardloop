@@ -726,6 +726,7 @@ def ollama_env_overlay(
     base_url: "str | None" = None,
     auth_token: str = "local",
     haiku_model: "str | None" = None,
+    context_window: "int | None" = None,
 ) -> EnvOverlay:
     """Env additions/removals that route (or don't route) a run at the ollama shim.
 
@@ -746,15 +747,29 @@ def ollama_env_overlay(
         return EnvOverlay(to_set={}, to_unset=OLLAMA_ENV_VAR_NAMES)
     if not base_url:
         raise RuntimeResolutionError("an ollama backend requires a base_url to overlay")
-    return EnvOverlay(
-        to_set={
-            "ANTHROPIC_BASE_URL": base_url,
-            "ANTHROPIC_AUTH_TOKEN": auth_token,
-            "ANTHROPIC_MODEL": rc.model,
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL": haiku_model or rc.model,
-        },
-        to_unset=(),
-    )
+    to_set = {
+        "ANTHROPIC_BASE_URL": base_url,
+        "ANTHROPIC_AUTH_TOKEN": auth_token,
+        "ANTHROPIC_MODEL": rc.model,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": haiku_model or rc.model,
+        # Every other name the CLI can ask for: a skill or a role pinned to a cloud tier would
+        # otherwise request a model this endpoint does not serve, and the sub-agent dies on a
+        # 404. FORCE makes the sub-agent model win over a role's own explicit pin.
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": rc.model,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": rc.model,
+        "ANTHROPIC_DEFAULT_FABLE_MODEL": rc.model,
+        "CLAUDE_CODE_SUBAGENT_MODEL": rc.model,
+        "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+    }
+    if context_window:
+        # The CLI assumes 200K for a model id it does not know, so it would compact too late (or
+        # never) for a smaller window: MAX_CONTEXT_TOKENS is its documented way to state the real
+        # one. AUTO_COMPACT_WINDOW has to follow, or the service's own cloud value (500k, 1M)
+        # rides in. ⚠️ Neither name belongs in OLLAMA_ENV_VAR_NAMES: those are REMOVED from every
+        # cloud run, which would delete the operator's cloud compaction setting (spec-099 A1).
+        to_set["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(context_window)
+        to_set["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(context_window)
+    return EnvOverlay(to_set=to_set, to_unset=())
 
 
 # ─────────────────── which `claude` binary serves a run ───────────────────

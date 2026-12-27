@@ -13066,7 +13066,7 @@ async def api_agent_providers(req: web.Request) -> web.Response:
     if ollama_info.get("enabled"):
         claude_backends.append({
             "id": runtime.OLLAMA_BACKEND,
-            "label": "Ollama (local)",
+            "label": _ollama.label(),
             "available": bool(ollama_info.get("available")),
             "models": ollama_info.get("models") or [],
             "error": ollama_info.get("error"),
@@ -17854,6 +17854,8 @@ async def api_project_rotate(req: web.Request) -> web.Response:
             status=409)
 
     result = await _rotate_session_core(ctx, project, session_key, do_handoff)
+    if result.get("refused"):
+        return web.json_response({"error": result["refused"]}, status=409)
     if result.get("busy"):
         return web.json_response({"error": "project busy"}, status=409)
     return web.json_response(result)
@@ -17960,6 +17962,7 @@ async def _rotate_session_core(ctx: dict, project: dict, session_key: str, do_ha
       {"ok": True, "reset": True,  "handoff": bool}  — rotated
       {"ok": True, "reset": False, "reason": str}    — nothing to clear
       {"busy": True}                                  — a turn is in flight; caller decides 409/skip
+      {"refused": str}                                — a handoff would leave the local backend
     """
     # Refuse if project is currently running (a turn in flight) — caller maps to 409 / skip.
     if ctx["running"].get(session_key) is not None:
@@ -18002,6 +18005,14 @@ async def _rotate_session_core(ctx: dict, project: dict, session_key: str, do_ha
             return await _rotate_adapter_chat(
                 ctx, project, session_key, do_handoff, _rot_chat,
                 providers.get(_chat_provider(_rot_chat)), trigger, context_tokens)
+
+        # spec-099 A4: the summarizer below is a cloud model. A chat (or project) pinned to the
+        # local backend must not be shipped there by a button that says "wrap up"; a plain reset
+        # sends nothing anywhere and stays.
+        if do_handoff and runtime.OLLAMA_BACKEND in (
+                project.get("backend"), (_rot_chat or {}).get("backend")):
+            return {"refused": "a wrap-up summary would send this local chat to a cloud model — "
+                               "reset without it, or send /compact to let the local model summarize"}
 
         effective_sid = _layer1_sid or _active_chat_sid
 
