@@ -14,7 +14,7 @@ An account is a CODEX_HOME that holds its own ``auth.json``:
 its twin out at the first refresh: sign in again instead of copying.
 
 Every Codex turn runs on the default account. ``data/codex_accounts.json`` holds
-``{"active": id, "accounts": {id: {"label": str}}, "hidden": true?}``; no token is ever written there.
+``{"active": id, "accounts": {id: {"label": str}}, "hidden": true?, "main_label": str?}``; no token is ever written there.
 """
 from __future__ import annotations
 
@@ -59,7 +59,10 @@ def load_state() -> "dict[str, Any]":
     known = {a: {"label": str(r.get("label") or a)} for a, r in recs.items()
              if a != MAIN_ID and valid_id(a) and isinstance(r, dict)}
     active = raw["active"] if isinstance(raw.get("active"), str) and raw["active"] in known else MAIN_ID
-    return {"active": active, "accounts": known, "hidden": raw.get("hidden") is True and active != MAIN_ID}
+    state: dict[str, Any] = {"active": active, "accounts": known, "hidden": raw.get("hidden") is True and active != MAIN_ID}
+    if isinstance(raw.get("main_label"), str) and raw["main_label"].strip():
+        state["main_label"] = raw["main_label"].strip()
+    return state
 
 
 def _save_state(state: "dict[str, Any]") -> None:
@@ -147,7 +150,7 @@ def list_accounts() -> "list[dict[str, Any]]":
         who = identity(aid)
         if aid == MAIN_ID and state["hidden"] and not who["signed_in"]:
             continue
-        rows.append({"id": aid, "label": "Main" if aid == MAIN_ID else state["accounts"][aid]["label"],
+        rows.append({"id": aid, "label": state.get("main_label", "Main") if aid == MAIN_ID else state["accounts"][aid]["label"],
                      "is_main": aid == MAIN_ID, "active": aid == state["active"], **who})
     return rows
 
@@ -157,7 +160,7 @@ def add(label: str) -> str:
     home everything else on the server uses."""
     state = load_state()
     if state["hidden"] and not identity(MAIN_ID)["signed_in"]:
-        _save_state({**state, "hidden": False})
+        _save_state({**state, "hidden": False, "main_label": label.strip()[:40] or "Main"})
         return MAIN_ID
     lent = {p.parent.name for p in accounts_root().glob("*/auth.json")}     # a login nobody lists any more
     aid = _claude.slug(label, "codex", {MAIN_ID, *state["accounts"], *lent})
@@ -165,6 +168,19 @@ def add(label: str) -> str:
     _link(aid)
     _save_state(state)
     return aid
+
+
+def rename(account_id: str, label: str) -> "tuple[bool, str]":
+    """Keep the same CODEX_HOME, login and limit history under a new display name."""
+    state = load_state()
+    if account_id == MAIN_ID and (not state["hidden"] or identity(account_id)["signed_in"]):
+        state["main_label"] = label
+    elif account_id in state["accounts"]:
+        state["accounts"][account_id]["label"] = label
+    else:
+        return False, "not registered"
+    _save_state(state)
+    return True, ""
 
 
 def set_active(account_id: str) -> "tuple[bool, str]":
@@ -187,6 +203,7 @@ def forget(account_id: str) -> "tuple[bool, str]":
         return False, "this is the default account — make another one the default first"
     if account_id == MAIN_ID:
         state["hidden"] = True
+        state.pop("main_label", None)
     else:
         state["accounts"].pop(account_id)
     _save_state(state)

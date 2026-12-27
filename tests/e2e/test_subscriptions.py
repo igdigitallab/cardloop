@@ -27,6 +27,7 @@ def clean_slots(logged_in_page, e2e_server):
     req, base = logged_in_page.request, f"{e2e_server['base_url']}/api/subscriptions"
     req.post(f"{base}/claude/main/off", data={"off": False})
     req.post(f"{base}/claude/main/default", data={})
+    req.post(f"{base}/claude/main/rename", data={"label": "Main"})
     for p in req.get(base).json()["providers"]:
         for s in p["rows"]:
             if p["id"] == "claude" and not s["is_main"]:
@@ -110,6 +111,40 @@ def test_a_claude_subscription_from_add_to_remove(clean_slots, logged_in_page, e
     office.get_by_role("button", name="Remove").click()
     office.get_by_role("button", name="Yes, remove").click()
     expect(office).to_have_count(0)
+
+
+def test_rename_updates_the_limits_menu_and_survives_reopening(clean_slots, logged_in_page):
+    page = logged_in_page
+    window = _window(page)
+    row = window.locator("[data-testid=subscription-claude-main]")
+    rename = row.get_by_role("button", name="Rename")
+    rename.click()
+    name = row.get_by_role("textbox")
+    expect(name).to_have_value("Main")
+    name.fill("   ")
+    save = row.get_by_role("button", name="Save")
+    expect(save).to_be_disabled()
+    name.fill("Draft")
+    row.get_by_role("button", name="Cancel").click()
+    expect(row.locator(".subs-name")).to_have_text("Main")
+    rename.click()
+    name.press("Escape")
+    expect(rename).to_be_visible()
+    rename.click()
+    name.fill("  Personal  ")
+    save.click()
+    expect(row.locator(".subs-name")).to_have_text("Personal")
+    page.keyboard.press("Escape")
+    expect(_menu(page)).to_contain_text("Personal")
+    _window(page)
+    expect(row.locator(".subs-name")).to_have_text("Personal")
+
+    page.set_viewport_size({"width": 360, "height": 720})
+    rename.click()
+    name.fill("W" * 40)
+    name.press("Enter")
+    expect(row.locator(".subs-name")).to_have_text("W" * 40)
+    assert window.evaluate("el => el.scrollWidth <= el.clientWidth")
 
 
 def test_a_login_about_to_end_is_announced(clean_slots, logged_in_page, e2e_server):

@@ -1,5 +1,5 @@
 /** The subscriptions window: every login the cockpit can spend — Claude, Codex, Grok — and everything there
- *  is to do about one: add, sign in, sign out, make default, turn off, remove.
+ *  is to do about one: add, rename, sign in, sign out, make default, turn off, remove.
  *
  *  "Turn off" (Claude) deletes nothing: the subscription leaves every menu and a chat that picked it runs on
  *  the default until it is on again. "Log out" deletes the login from the server, "Remove" the row as well;
@@ -15,7 +15,7 @@ import { providerLabel, providerTag } from '../lib/providers'
 import { buildRuntimeRows, refreshRuntimeStatus, useRuntimeProviders } from '../lib/runtimeStatus'
 
 type ProviderId = SubscriptionProvider['id']
-type Verb = 'default' | 'off' | 'logout' | 'remove'
+type Verb = Parameters<typeof api.subscriptionDo>[2]
 
 function plural(n: number, one: string): string {
   return `${n} ${one}${n === 1 ? '' : 's'}`
@@ -79,12 +79,35 @@ function Status({ provider, s, others }: { provider: ProviderId; s: Subscription
   </>
 }
 
+function NameForm({ provider, initial = '', busy, onSubmit, onCancel }: {
+  provider: ProviderId; initial?: string; busy: boolean
+  onSubmit: (label: string) => void
+  onCancel: () => void
+}) {
+  const [draft, setDraft] = useState(initial)
+  const label = draft.trim()
+  const disabled = busy || !label || label === initial
+  return (
+    <form className="subs-actions"
+          onSubmit={e => { e.preventDefault(); if (!disabled) onSubmit(label) }}
+          onKeyDown={e => {
+            if (e.key === 'Escape') { e.stopPropagation(); if (!busy) onCancel() }
+          }}>
+      <input className="rename-input" autoFocus placeholder="Name, e.g. Personal" maxLength={40} value={draft}
+             disabled={busy} onFocus={e => e.target.select()} onChange={e => setDraft(e.target.value)}
+             aria-label={initial ? `Rename ${providerLabel(provider)} subscription` : `Name of the new ${providerLabel(provider)} subscription`} />
+      <button type="submit" className="btn btn-primary" disabled={disabled}>{initial ? 'Save' : 'Log in'}</button>
+      <button type="button" className="btn btn-secondary" disabled={busy} onClick={onCancel}>Cancel</button>
+    </form>
+  )
+}
+
 function Row({ provider, s, others, tag, busy, onLogin, onDo }: {
   provider: ProviderId; s: Subscription; others: Subscription[]; tag: string; busy: boolean
   onLogin: () => void
-  onDo: (verb: Verb, body?: object) => void
+  onDo: (verb: Verb, body?: object) => Promise<boolean>
 }) {
-  const [asking, setAsking] = useState<'logout' | 'remove' | null>(null)
+  const [asking, setAsking] = useState<'logout' | 'remove' | 'rename' | null>(null)
   const button = (label: string, onClick: () => void, title?: string, primary = false) => (
     <button className={`btn ${primary ? 'btn-primary' : 'btn-secondary'}`} disabled={busy} onClick={onClick} title={title}>{label}</button>
   )
@@ -98,7 +121,10 @@ function Row({ provider, s, others, tag, busy, onLogin, onDo }: {
         <span className="subs-state">{s.off ? 'Off' : s.default && provider !== 'grok' ? 'Default' : ''}</span>
       </div>
       <Status provider={provider} s={s} others={others} />
-      {asking ? (
+      {asking === 'rename' ? (
+        <NameForm provider={provider} initial={s.label} busy={busy} onCancel={() => setAsking(null)}
+                  onSubmit={async label => { if (await onDo('rename', { label })) setAsking(null) }} />
+      ) : asking ? (
         <>
           <div className="subs-line">
             {asking === 'logout' ? `Log ${s.label} out?` : `Remove ${s.label}? This logs it out and takes it off the list; chats stay${pinsText(s.pins) ? `, and ${pinsText(s.pins)} that picked it follow the default` : ''}.`}
@@ -117,6 +143,7 @@ function Row({ provider, s, others, tag, busy, onLogin, onDo }: {
           {!s.off && s.signed_in && !s.default && button('Make default', () => onDo('default'))}
           {provider === 'claude' && !s.off && !s.default && s.signed_in &&
             button('Turn off', () => onDo('off', { off: true }), 'Out of every menu, never a fallback. The login stays; you can turn it on again.')}
+          {button('Rename', () => setAsking('rename'))}
           {s.signed_in && button('Log out', () => setAsking('logout'))}
           {!s.default && button('Remove', () => setAsking('remove'))}
         </div>
@@ -130,11 +157,10 @@ function Provider({ p, busy, tagOf, onAdd, onLogin, onDo }: {
   tagOf: (s: Subscription) => string
   onAdd: (label: string) => void
   onLogin: (s: Subscription) => void
-  onDo: (s: Subscription, verb: Verb, body?: object) => void
+  onDo: (s: Subscription, verb: Verb, body?: object) => Promise<boolean>
 }) {
   const [naming, setNaming] = useState(false)
-  const [label, setLabel] = useState('')
-  // Grok has one login per cockpit, so there is nothing to name.
+  // Grok has a single slot. It appears with its default name once signed in.
   const add = () => (p.id === 'grok' ? onAdd('') : setNaming(true))
   return (
     <section className="subs-provider" data-testid={`subscriptions-${p.id}`}>
@@ -143,14 +169,10 @@ function Provider({ p, busy, tagOf, onAdd, onLogin, onDo }: {
         {p.can_add && !naming && <button className="btn btn-secondary" disabled={busy} onClick={add}>+ Add</button>}
       </div>
       {naming && (
-        <form className="subs-row" onSubmit={e => { e.preventDefault(); if (label.trim()) { setNaming(false); setLabel(''); onAdd(label) } }}>
-          <div className="subs-actions">
-            <input className="rename-input" autoFocus placeholder="Name, e.g. Personal" maxLength={40} value={label}
-                   onChange={e => setLabel(e.target.value)} aria-label={`Name of the new ${providerLabel(p.id)} subscription`} />
-            <button type="submit" className="btn btn-primary" disabled={busy || !label.trim()}>Log in</button>
-            <button type="button" className="btn btn-secondary" onClick={() => setNaming(false)}>Cancel</button>
-          </div>
-        </form>
+        <div className="subs-row">
+          <NameForm provider={p.id} busy={busy} onCancel={() => setNaming(false)}
+                    onSubmit={label => { setNaming(false); onAdd(label) }} />
+        </div>
       )}
       {p.rows.map(s => (
         <Row key={s.id} provider={p.id} s={s} others={p.rows} tag={tagOf(s)} busy={busy}
@@ -208,7 +230,7 @@ function SubscriptionsDialog({ onClose, onDeviceLogin }: { onClose: () => void; 
             tagOf={s => providerTag(p.id) ?? runtimes.find(r => r.key === `claude:${s.id}:`)?.tag ?? (s.label[0] || '?').toUpperCase()}
             onAdd={label => void add(p.id, label)}
             onLogin={s => login(p.id, s.id, s.label)}
-            onDo={(s, verb, body) => void change(() => api.subscriptionDo(p.id, s.id, verb, body))} />
+            onDo={async (s, verb, body) => !!(await change(() => api.subscriptionDo(p.id, s.id, verb, body)))} />
         ))}
       </div>
     </Modal>

@@ -13,6 +13,7 @@ import accounts
 import codex_accounts
 import codex_engine
 import device_login
+import fsutil
 import grok_engine
 from features.subscriptions import logic
 
@@ -99,6 +100,26 @@ async def api_subscription_add(req: web.Request) -> web.Response:
 
 
 @_verb
+async def api_subscription_rename(req: web.Request) -> web.Response:
+    """Change the display name only. Every chat keeps its pick and every limit stays with its login."""
+    value = (await _body(req)).get("label")
+    label = value.strip() if isinstance(value, str) else ""
+    if not label or len(label) > 40 or not label.isprintable():
+        raise Refused("Use a name with 1 to 40 printable characters.")
+    provider, account = _target(req)
+    ctx = req.app["ctx"]
+    if provider == "claude":
+        _ok(accounts.rename(account, label))
+    elif provider == "codex":
+        _ok(codex_accounts.rename(account, label))
+    else:
+        if not grok_engine.read_auth_facts(grok_engine.grok_home(ctx))["oidc"]:
+            raise Refused("no such Grok subscription")
+        fsutil.atomic_write(logic.grok_label_path(ctx), label)
+    return await _overview(ctx)
+
+
+@_verb
 async def api_subscription_default(req: web.Request) -> web.Response:
     """Everything of this provider without a pick of its own runs on this subscription from the next turn."""
     provider, account = _target(req)
@@ -131,6 +152,8 @@ async def _log_out(ctx: dict, provider: str, account: str) -> None:
         await device_login.codex_logout(account)
     else:
         await device_login.grok_logout()
+        # Unlike Claude and Codex, Grok has no signed-out slot. The next login starts with a fresh name.
+        logic.grok_label_path(ctx).unlink(missing_ok=True)
     await after_change(ctx, provider, account)
 
 
@@ -219,6 +242,7 @@ def add_routes(app: web.Application) -> None:
     app.router.add_post("/api/subscriptions/login/{login_id}/link", api_subscription_login_link)
     app.router.add_post("/api/subscriptions/login/{login_id}/cancel", api_subscription_login_cancel)
     app.router.add_post("/api/subscriptions/{provider}", api_subscription_add)
+    app.router.add_post("/api/subscriptions/{provider}/{account}/rename", api_subscription_rename)
     app.router.add_post("/api/subscriptions/{provider}/{account}/default", api_subscription_default)
     app.router.add_post("/api/subscriptions/{provider}/{account}/off", api_subscription_off)
     app.router.add_post("/api/subscriptions/{provider}/{account}/logout", api_subscription_logout)

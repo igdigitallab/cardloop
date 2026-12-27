@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import account_login
@@ -82,6 +83,18 @@ def _codex(ctx: dict) -> "dict[str, Any]":
     return {"id": "codex", "enabled": True, "reason": "", "can_add": True, "rows": rows}
 
 
+def grok_label_path(ctx: dict) -> Path:
+    # The single Grok slot has no accounts registry. Keep its name separate from the CLI login and pin.
+    return grok_engine.data_dir(ctx) / "grok_label.txt"
+
+
+def grok_label(ctx: dict) -> str:
+    try:
+        return grok_label_path(ctx).read_text(encoding="utf-8").strip() or "Grok"
+    except (OSError, UnicodeError):
+        return "Grok"
+
+
 def _grok(ctx: dict) -> "dict[str, Any]":
     if not grok_engine.grok_enabled():
         return {"id": "grok", "enabled": False, "reason": "GROK_ENABLED is not true in .env", "can_add": False, "rows": []}
@@ -95,7 +108,7 @@ def _grok(ctx: dict) -> "dict[str, Any]":
         if pin and (facts["email"] or "").lower() != pin else "")
     # One Grok login per cockpit: its home also holds the sandbox profile and the conversations.
     return {"id": "grok", "enabled": True, "reason": "", "can_add": False, "rows": [_row(
-        id="main", label="Grok", is_main=True, default=True, signed_in=True, email=facts["email"] or "", problem=problem or "")]}
+        id="main", label=grok_label(ctx), is_main=True, default=True, signed_in=True, email=facts["email"] or "", problem=problem or "")]}
 
 
 async def overview(ctx: dict) -> "list[dict[str, Any]]":

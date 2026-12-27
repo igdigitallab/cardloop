@@ -1,4 +1,4 @@
-"""One window for every subscription: Claude, Codex, Grok — add, sign in, sign out, default, off, remove.
+"""One window for every subscription: Claude, Codex, Grok — add, rename, sign in, sign out, default, off, remove.
 
 The CLIs are fakes that speak as the real ones were measured to (2026-12-27: Claude 2.1.354, codex-cli
 0.180.0, grok 1.0.116). Nothing here may touch a real login: every home is a temp dir.
@@ -20,7 +20,7 @@ import codex_engine
 import device_login
 import grok_engine
 import webapp as _webapp
-from features.subscriptions import register, routes
+from features.subscriptions import logic, register, routes
 
 ROOT = Path(__file__).parent.parent
 
@@ -276,14 +276,49 @@ async def test_logging_codex_out_survives_a_damaged_login_file(api, world):
 
 
 @pytest.mark.asyncio
+async def test_rename_only_changes_the_label(api):
+    await _add_work(api)
+    await api.call("/api/subscriptions/claude/main/off", {"off": True})
+    extra = codex_accounts.add("Pro")
+    _codex_login(codex_accounts.home(extra), "new@example.com", "pro", "acc-new")
+    claude_dir, codex_dir = accounts.config_dir("work"), codex_accounts.home(extra)
+    for provider, labels in (("claude", {"main": "Personal", "work": "Studio"}),
+                             ("codex", {"main": "Team", extra: "Pro 100"})):
+        before = await api.rows(provider)
+        for aid, name in labels.items():
+            result = await api.call(f"/api/subscriptions/{provider}/{aid}/rename", {"label": f"  {name}  "})
+            rows = next(p for p in result["providers"] if p["id"] == provider)["rows"]
+            assert next(row for row in rows if row["id"] == aid)["label"] == name
+        assert await api.rows(provider) == {aid: {**row, "label": labels[aid]} for aid, row in before.items()}
+    assert accounts.config_dir("work") == claude_dir and codex_accounts.home(extra) == codex_dir
+    await api.call("/api/subscriptions/claude/main/off", {"off": False})
+    assert (await api.rows("claude"))["work"]["stand_in"] == "Personal"
+    await api.call(f"/api/subscriptions/codex/{extra}/default", {})
+    assert (await api.rows("codex"))["main"]["label"] == "Team"
+
+
+@pytest.mark.asyncio
+async def test_rename_rejects_invalid_labels_and_stale_rows(api):
+    for value in (None, 1, {}, [], " ", "X" * 41, "a\nb"):
+        await api.call("/api/subscriptions/claude/main/rename", {"label": value}, status=400)
+    assert accounts.inspect("main")["label"] == "Main"
+    await _add_work(api)
+    await api.call("/api/subscriptions/claude/main/remove", {})
+    for target in ("claude/main", "codex/missing", "grok/main"):
+        await api.call(f"/api/subscriptions/{target}/rename", {"label": "Too late"}, status=400)
+
+
+@pytest.mark.asyncio
 async def test_a_removed_codex_main_comes_back_with_the_next_add(api):
     added = (await api.call("/api/subscriptions/codex", {"label": "Pro"}))["added"]
     _codex_login(codex_accounts.home(added), "new@example.com", "pro", "acc-new")
     await api.call(f"/api/subscriptions/codex/{added}/default", {})
     await api.call("/api/subscriptions/codex/main/remove", {})
     assert set(await api.rows("codex")) == {added}
+    await api.call("/api/subscriptions/codex/main/rename", {"label": "Too late"}, status=400)
     assert (await api.call("/api/subscriptions/codex", {"label": "Again"}))["added"] == "main"
-    assert set(await api.rows("codex")) == {"main", added}
+    rows = await api.rows("codex")
+    assert set(rows) == {"main", added} and rows["main"]["label"] == "Again"
 
 
 @pytest.mark.asyncio
@@ -310,6 +345,9 @@ async def test_the_limits_of_both_codex_subscriptions_are_reported(api, monkeypa
     assert sorted(asked) == ["main", "pro"], "one read each, then the TTL"
     assert (got["main"]["limits"]["primary"]["utilization"], got["pro"]["limits"]["primary"]["utilization"]) == (0.9, 0.05)
     assert got["main"]["active"] and not got["pro"]["active"]
+    await api.call("/api/subscriptions/codex/main/rename", {"label": "Studio"})
+    renamed = next(a for a in (await api.call("/api/usage"))["codex_accounts"] if a["id"] == "main")
+    assert renamed["label"] == "Studio" and renamed["limits"] == got["main"]["limits"]
     await api.call("/api/subscriptions/codex/pro/default", {})
     assert (await api.call("/api/usage"))["codex"]["plan_type"] == "pro", "the pill follows the default"
 
@@ -331,7 +369,11 @@ async def test_grok_signs_in_pins_the_account_and_signs_out(api, world):
     assert (await _settled(api, login["login_id"]))["state"] == "done"
     row = (await api.rows("grok"))["main"]
     assert row["email"] == "New@Example.com" and row["problem"] == "" and grok_engine.read_account_pin(api.ctx) == "new@example.com"
+    await api.call("/api/subscriptions/grok/main/rename", {"label": "Research"})
+    assert (await api.rows("grok"))["main"] == {**row, "label": "Research"}
+    assert logic.grok_label(api.ctx) == "Research" and grok_engine.read_account_pin(api.ctx) == "new@example.com"
     await api.call("/api/subscriptions/grok/main/logout", {})
+    assert logic.grok_label(api.ctx) == "Grok"
     assert await api.rows("grok") == {} and grok_engine.read_account_pin(api.ctx) is None
 
     # A turn that was still alive writes an account of its own choosing: never "the first verified login".

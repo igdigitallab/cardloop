@@ -493,6 +493,19 @@ def set_active(account_id: str) -> "tuple[bool, str]":
     return True, ""
 
 
+def rename(account_id: str, label: str) -> "tuple[bool, str]":
+    """Change only the name. Pins and the login directory keep the original id."""
+    state = load_state()
+    if account_id == MAIN_ID and account_id not in state.get("removed", ()):
+        state["main_label"] = label
+    elif account_id in state["accounts"]:
+        state["accounts"][account_id]["label"] = label
+    else:
+        return False, "not registered"
+    _save_state(state)
+    return True, ""
+
+
 def set_off(account_id: str, off: bool) -> "tuple[bool, str]":
     """Turn a subscription off (or back on): out of every menu, never a fallback, its pins ignored.
 
@@ -643,7 +656,7 @@ __all__ = [
     "MAIN_ID", "SHARED_LINKS", "accounts_root", "main_config_dir", "load_state",
     "sync_shared_config",
     "config_dir", "creds_path", "active_id", "env_overrides", "inspect", "list_accounts", "twin_of",
-    "add", "slug", "has_login", "is_removed", "set_active", "set_off", "is_off", "live_pin", "login_deadline", "login_ends_soon",
+    "add", "rename", "slug", "has_login", "is_removed", "set_active", "set_off", "is_off", "live_pin", "login_deadline", "login_ends_soon",
     "register", "unregister", "scaffold", "summary_for_prompt", "touched_at",
     "resolve", "validate",
 ]

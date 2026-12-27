@@ -859,7 +859,7 @@ export const api = {
   subscriptions: () => apiFetch<SubscriptionsAnswer>('/api/subscriptions'),
   subscriptionAdd: (provider: string, label: string) =>
     apiFetch<SubscriptionsAnswer>(`/api/subscriptions/${provider}`, { ...POST_JSON, body: JSON.stringify({ label }) }),
-  subscriptionDo: (provider: string, id: string, verb: 'default' | 'off' | 'logout' | 'remove', body: object = {}) =>
+  subscriptionDo: (provider: string, id: string, verb: 'default' | 'off' | 'logout' | 'remove' | 'rename', body: object = {}) =>
     apiFetch<SubscriptionsAnswer>(
       `/api/subscriptions/${provider}/${encodeURIComponent(id)}/${verb}`, { ...POST_JSON, body: JSON.stringify(body) }),
   deviceLoginStart: (provider: string, id: string, mode: 'code' | 'link') =>

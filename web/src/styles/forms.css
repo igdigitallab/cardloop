@@ -302,11 +302,11 @@
 .subs-row { padding: 9px 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; }
 .subs-row.is-off .subs-head { color: var(--text3); }
 .subs-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.subs-name { font-weight: 600; white-space: nowrap; }
+.subs-name { font-weight: 600; overflow-wrap: anywhere; }
 .subs-plan { font-size: 11px; color: var(--text3); }
 .subs-email { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text3); font-size: 12px; }
 .subs-state { margin-left: auto; flex: 0 0 auto; font-size: 11px; color: var(--text3); }
-.subs-line { font-size: 12px; color: var(--text2); }
+.subs-line { font-size: 12px; color: var(--text2); overflow-wrap: anywhere; }
 .subs-warn { color: var(--yellow); }
 .subs-bad { color: var(--red); }
 .subs-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding-top: 2px; }
