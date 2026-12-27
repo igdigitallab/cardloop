@@ -166,8 +166,10 @@ export const en = {
   'timeline.event_rotated_manual': 'Session rotated manually',
   'timeline.rotated_handoff': ' · handoff saved',
   'timeline.rotated_no_handoff': ' · no handoff',
-  'timeline.event_compacted_auto': 'Context compacted by the CLI — {pre} → {post}, same session',
-  'timeline.event_compacted_manual': 'Context compacted (/compact) — {pre} → {post}, same session',
+  'timeline.event_compacted': 'Context compacted {how} — {pre} → {post} · {engine} · same session',
+  'timeline.compacted_auto': 'automatically',
+  'timeline.compacted_manual': 'by hand',
+  'timeline.compacted_early': 'early',
   'timeline.live_badge': 'live',
 
   // ── Project header / rename ──────────────────────────────────
@@ -330,7 +332,6 @@ export const en = {
   'chat.empty_hint': 'Start a chat with the agent about this project.',
   'chat.empty_session_hint': 'The session persists across the cockpit and board runs.',
   'chat.model_hint': 'Model takes effect on the next request',
-  'chat.token_count_rough': 'Rough estimate (4 chars ≈ 1 token) — exact tokens will appear after the first response.',
   'chat.attach_file_title': 'Attach file (or drag & drop / Ctrl+V)',
   'chat.attach_file_aria': 'Attach file',
   'chat.prompts_title': 'Prompt templates',
@@ -713,12 +714,6 @@ export const en = {
   'chat.ask_deny_cancel': 'Back',
   'chat.ask_feedback_placeholder': 'Why not? (sent to the model so it can adapt)',
 
-
-  // ── Auto-rotate toggle (spec-059 / T3) ──────────────────────────
-  'chat.autorotate_label': 'Auto-rotate',
-  'chat.autorotate_toggle': 'Auto-compact at {at}',
-  'chat.autorotate_hint': 'Caps cost: once the context passes this size, a /compact runs after the turn and the SAME session goes on from the model\'s own summary. Off by default; the CLI also compacts by itself near its window (CLAUDE_CODE_AUTO_COMPACT_WINDOW). Remembered per chat.',
-
   // ── Composer "+" tools menu ──────────────────────────────────────
   'chat.tools_menu_aria': 'Open tools menu',
   'chat.tools_menu_attach': 'Attach file',
@@ -855,36 +850,14 @@ export const en = {
   'chat.tabs_working': 'Working in this chat…',
   'chat.tabs_ready': 'Reply ready in this chat',
 
-  // ── Spec-039: session-health (no auto-reset) ─────────────────────────────────
-  // Session health bar tooltip
-  'chat.session_bar_tip': 'Actual session context size: {tokens} tokens (full prompt sent each turn). There is an incompressible base floor — Claude Code system prompt + tools + CLAUDE.md + memory — that stays even after /reset. Amber from 75% of window · Red from 90% of window. The session is NEVER auto-reset; native auto-compact fires near the limit and compacts in place keeping the session.',
+  // ── Spec-039: session reset ──────────────────────────────────────────────────
   // Reset button label + tooltip (Spec-040: button is icon-only; this stays as aria-label)
   'chat.reset_session_btn': '↺ Reset session',
   'chat.reset_session_tip': 'Compact this session or start a fresh one. Use when the context is large or a clean slate is needed.',
-  // Spec-040: secondary stats folded into the token-count tooltip (one line each)
-  'chat.session_bar_messages': '💬 {n} messages in this session',
-  'chat.session_bar_delta': '↕ {delta} tokens since last turn',
-  'chat.session_bar_cache_running': '♨️ Cache warm — agent is running and re-warming the prefix',
-  'chat.session_bar_cache_warm': '♨️ Cache warm — ~{remaining} left in the 5-min window (last turn hit {pct})',
-  'chat.session_bar_cache_cold': '⚪ Cache cold — next turn re-reads the full prompt at full price',
-  'chat.session_bar_util': '⏱ {pct}% subscription utilization this turn',
   // Reset result toasts
   'chat.reset_done': 'Session reset — fresh start',
   'chat.reset_no_session': 'No active session to reset',
   'chat.reset_failed': 'Reset failed: {reason}',
-  // Auto-compact toast (Spec-039: native CLI compact fired)
-  'chat.compact_toast': 'Context compacted · session kept',
-  // Live compaction in-progress indicator (shown while compact is running, before toast resolves)
-  'chat.compacting_inprogress': 'Compacting context to free up space… keeps the session',
-  // Context warn banner — COST framing (every turn re-bills the whole context; reset to cut it)
-  'chat.ctx_warn_approaching': '⚠ Context ~{nK}K — getting expensive (every turn re-bills it). Consider resetting.',
-  'chat.ctx_warn_critical': '⚠ Context {nK}K — at the cost cap; the session auto-rotates soon (a handoff is kept). Reset now to control it.',
-  'chat.auto_rotate_toast': 'Session auto-rotated to control cost — context carried via handoff',
-  'chat.auto_compact_toast': 'Context passed the auto-compact size — compacting this session next',
-  'chat.reset_modal_title_claude': 'Compact or start over',
-  'chat.reset_modal_lead_claude': 'Compacting keeps this session: the agent replaces the earlier conversation with its own summary and goes on.',
-  'chat.compact_now': 'Compact this session',
-  'chat.compact_now_hint': 'Runs /compact: same session, the model summarizes the whole context and keeps the recent messages verbatim. Keeps more of what the next turns need than a new session with a handoff.',
   // context-limit error card
   'chat.wall_error_msg': 'Session hit the context limit — window overflow.',
   'chat.wall_reset_btn': 'Reset session',
@@ -1012,11 +985,12 @@ export const en = {
   'context.banner_capacity_red': '{head} Automatic compaction is close and can interrupt an answer. Compact now to pick the moment.',
   'context.banner_cost': '{size} in context. Every step re-reads all of it and uses up your limit faster. Compact when you reach a stopping point.',
   'context.banner_cost_red': '{size} in context. Each step is now expensive. Compact now, or start a new session for a different task.',
+  'context.banner_dismiss': 'Dismiss context warning',
+  'context.early_failed': 'Could not change Compact early: {reason}',
   'context.compacting': 'Compacting context',
   'context.compacting_size': 'Compacting context · {size}',
   'context.row_title': 'Context compacted',
   'context.trigger_auto': 'automatic',
-  'context.trigger_manual': 'by hand',
   'context.trigger_early': 'early',
   'context.same_session': 'same session',
   'context.freed': 'freed {pct}',

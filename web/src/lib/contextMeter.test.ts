@@ -7,6 +7,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  bannerDismissed,
   bannerText, cacheState, cacheText, changeLine, compactDisabledReason, durationText, formatTokens,
   meterView, meterVisible, panelPlacement, type ContextReading,
 } from './contextMeter'
@@ -194,4 +195,15 @@ test('the panel stays inside the viewport, on both layouts', () => {
   // Phone: full width, above the chip.
   assert.deepEqual(panelPlacement({ top: 700, bottom: 728, right: 90 }, { width: 360, height: 760 }, true),
     { top: 'auto', bottom: 66, left: 8, right: 8, maxHeight: 686 })
+})
+
+test('a dismissed banner returns after 20K more, or on turning red', () => {
+  const at = (tokens: number) => ({ context_tokens: tokens, context_warn_at: 200, context_warn_red: 30_000 })
+  assert.equal(bannerDismissed(at(1_000), null), false)
+  assert.equal(bannerDismissed(at(1_000), 1_000), true)
+  assert.equal(bannerDismissed(at(20_999), 1_000), true)
+  assert.equal(bannerDismissed(at(21_000), 1_000), false)
+  assert.equal(bannerDismissed(at(30_000), 29_000), false)   // first time red since the ✕
+  assert.equal(bannerDismissed(at(31_000), 30_000), true)    // dismissed in red stays
+  assert.equal(bannerDismissed({ context_tokens: null }, 1_000), false)
 })

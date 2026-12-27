@@ -14,6 +14,7 @@ import { SessionInfo } from '../types'
 import { Modal, ModalHead } from './Modal'
 import { ForgetDialog } from './ForgetDialog'
 import { useRuntimeProviders } from '../lib/runtimeStatus'
+import { formatTokens } from '../lib/contextMeter'
 import { canDeleteSession } from '../lib/providers'
 
 interface Props {
@@ -67,13 +68,6 @@ function fmtSessionTime(iso: string): string {
   } catch {
     return ''
   }
-}
-
-/** Format a context token count as a compact string: 168000 → "168K", 1200000 → "1.2M". */
-function fmtCtx(n: number): string {
-  if (n < 1000) return `${n}`
-  if (n < 1_000_000) return `${Math.round(n / 1000)}K`
-  return `${(n / 1_000_000).toFixed(1)}M`
 }
 
 /** Anchor width used when clamping the dropdown to avoid right-edge overflow. */
@@ -245,7 +239,7 @@ export function SessionSelector({ projectId, onSessionChange, onRequestReset, re
       ? ` · ${s.message_count} msgs`
       : ''
     const ctx = typeof s.context_tokens === 'number' && s.context_tokens > 0
-      ? ` · ${fmtCtx(s.context_tokens)}`
+      ? ` · ${formatTokens(s.context_tokens)}`
       : ''
     const primaryLine = `Session · ${timeStr}${msgs}${ctx}`
 

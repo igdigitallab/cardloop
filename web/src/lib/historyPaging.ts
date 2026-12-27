@@ -11,8 +11,59 @@
 // context reset: a `session_break` row marks the reset, the previous session's pages go above it,
 // and so on back. Every scroll-back row carries the session it came from (`sid`); the rows after
 // the last break belong to the window's own session.
-import type { ChatMessage, PrevSession, SessionHistoryResponse } from '../types'
+import type { ChatMessage, HistoryMessage, PrevSession, SessionHistoryResponse } from '../types'
+import { compactionFromHistory, isCompactCommand } from './compaction'
 import { continuityId, providerShort } from './providers'
+
+/** History rows as feed rows. Rows of an earlier session (scrolled back past a reset) carry its
+ *  id so positions cannot collide. */
+export function historyToMessages(items: readonly HistoryMessage[], otherSession?: string): ChatMessage[] {
+  const out: ChatMessage[] = []
+  const prefix = otherSession ? `hist-${otherSession.slice(0, 12)}-` : 'hist-'
+  // Inside the output of a `/compact` turn, whose prompt is not drawn.
+  let compactTurn = false
+  items.forEach((m, i) => {
+    if (m.role === 'user') {
+      compactTurn = isCompactCommand(m.text)
+      if (compactTurn) return
+    }
+    const msg: ChatMessage = {
+      // The feed position keeps an id stable across hydrates and unique across pages.
+      id: `${prefix}${m.idx ?? i}`, role: m.role, text: m.text, tools: m.tools, streaming: false,
+      ...(m.idx != null ? { idx: m.idx } : {}),
+      ...(m.uuid ? { uuid: m.uuid } : {}),
+      ...(m.ts != null ? { ts: m.ts } : {}),
+      ...(m.note ? { note: true } : {}),
+      ...(m.role === 'compact' ? { compaction: compactionFromHistory(m) } : {}),
+      ...(compactTurn && m.role === 'assistant' ? { compactTurn: true } : {}),
+    }
+    // The transcript logs one line per raw model turn, so a no-narration tool chain
+    // (call → result → call, with no text in between) becomes several adjacent
+    // assistant lines here. Live streaming already folds those into one bubble
+    // (appendChunk keeps appending to the open bubble while its text is empty) —
+    // mirror that same rule here so a reload doesn't fragment the identical chain
+    // into several single-tool bubbles the tool-group spoiler can't collapse.
+    // Requiring the previous bubble to already carry a tool (not just text) keeps
+    // this from swallowing an unrelated tool call that follows a narrated remark.
+    const prev = out[out.length - 1]
+    if (prev && prev.role === 'assistant' && msg.role === 'assistant' &&
+        msg.text === '' && msg.tools.length > 0 && prev.tools.length > 0) {
+      prev.tools = [...prev.tools, ...msg.tools]
+      return
+    }
+    out.push(msg)
+  })
+  return out
+}
+
+/** The session and reader (`feed_id`) of the last adopted history window. */
+export interface FeedSource { sid: string | null; feed: string | null }
+
+/** The server reads the SAME session from another source now (a compacted Grok session): row ids
+ *  and positions changed, so pages loaded from the old one no longer fit. */
+export function feedSwitched(before: FeedSource, sid: string | null, feed: string | null | undefined): boolean {
+  return !!feed && !!before.feed && before.sid === sid && before.feed !== feed
+}
 
 /** Each history reader returns its own id. An adapter's session_id is always null. */
 export function historyId(res: SessionHistoryResponse): string | null {

@@ -1,5 +1,7 @@
 // spec-095: the provider list lives in ONE table (lib/providers.ts); `Provider` is derived from
 // it, so adding an engine there widens every `Provider`-typed field below at once.
+import type { CompactEvent, CompactFailedEvent, CompactionInfo, CompactStartEvent } from './lib/compaction'
+import type { ContextReading } from './lib/contextMeter'
 import type { Provider } from './lib/providers'
 export type { Provider }
 
@@ -473,12 +475,13 @@ export interface TimelineEvent {
   chars?: number
   /** session_rotated / auto_rotated: why the session was rotated + the context at the time */
   trigger?: 'auto' | 'manual' | string
-  context_tokens?: number
+  context_tokens?: number | null
   threshold?: number
   handoff?: boolean
-  /** session_compacted: the context size the CLI reported before and after the compaction */
+  /** session_compacted: the context size before and after, and the engine (absent = Claude). */
   pre_tokens?: number | null
   post_tokens?: number | null
+  provider?: string
 }
 
 // ─── Project Secrets (Spec 007) ───────────────────────────────────────────────
@@ -626,6 +629,8 @@ export interface Chat {
   provider_status?: 'ok' | 'unavailable' | 'unknown'
   /** spec-092: compare-and-swap token; PATCHing the runtime must echo it back. */
   runtime_revision?: number
+  /** spec-102: "Compact early" of this chat; absent = off (never set). */
+  early_compact?: boolean | null
 }
 
 export interface ChatsResponse {
@@ -685,13 +690,8 @@ export type RichTool = RichToolBash | RichToolEdit | RichToolWrite | RichToolRea
 
 export type ChatEventTool = RichTool & { type: 'tool'; seq?: number }
 
-export interface ContextReading {
-  context_tokens?: number | null
-  context_window?: number | null
-  context_warn_at?: number | null
-  context_warn_red?: number | null
-  context_rotate_at?: number
-}
+// spec-102: the context reading and the compaction events are defined by the modules that read them.
+export type { ContextReading, CompactionInfo, CompactStartEvent, CompactEvent, CompactFailedEvent }
 
 export interface ChatEventResult extends ContextReading {
   type: 'result'
@@ -706,8 +706,8 @@ export interface ChatEventResult extends ContextReading {
   cache_hit_pct?: number | null
   duration_ms?: number | null
   utilization?: number | null
-  /** Early-warning flag: backend sets true on first upward crossing of CONTEXT_WARN_AT. */
-  context_warn?: boolean
+  /** Prompt-cache TTL of this turn's last request, seconds; null = keep the last known. */
+  cache_ttl_sec?: number | null
 }
 
 export interface ChatEventError {
@@ -762,6 +762,9 @@ export interface ChatEventModelInfo {
 
 export type ChatSSEEvent =
   | (ContextReading & { type: 'context'; seq?: number })
+  | CompactStartEvent
+  | CompactEvent
+  | CompactFailedEvent
   | ChatEventText
   | ChatEventTextDelta
   | ChatEventTool
@@ -790,6 +793,12 @@ export interface HistoryMessage {
   idx?: number
   /** The row holds nothing but progress notes (commentary between tool calls). */
   note?: boolean
+  /** `compact` rows (spec-102 §4.5); a value that is not known is null. */
+  trigger?: string | null
+  pre_tokens?: number | null
+  post_tokens?: number | null
+  post_approx?: boolean | null
+  duration_ms?: number | null
 }
 
 /** Response shape for GET /api/projects/{id}/session-history */
@@ -801,8 +810,10 @@ export interface SessionHistoryResponse extends ContextReading {
   grok_session_id?: string | null
   /** Unix milliseconds of the last assistant turn (from transcript timestamp or file mtime). null if no assistant turn. */
   last_turn_at?: number | null
-  /** Cache-hit % of the last assistant turn: round(cache_read / (cache_read + input_tokens) * 100). null if no usage. */
-  last_cache_hit_pct?: number | null
+  /** Prompt-cache TTL of the last request, seconds (Claude only). */
+  last_cache_ttl_sec?: number | null
+  /** Names the source the server read the feed from; opaque. */
+  feed_id?: string | null
   /** The session this one continued from after a context reset. Sent only when the page holds
    *  the session's first message (or the chat has no session yet); null = nothing above it. */
   prev_session?: PrevSession | null
@@ -872,6 +883,10 @@ export interface ChatMessage {
   sessionBreak?: { prev: PrevSession; next: string | null }
   /** Error message if the turn ended with an error */
   error?: string
+  /** role === 'compact': what is known about that compaction; `text` is the summary. */
+  compaction?: CompactionInfo | null
+  /** Output of a `/compact` turn: no user row, no metrics, not an anchor for "Forget from here". */
+  compactTurn?: boolean
   /** The turn was refused because this Claude account is signed out — render "Log in". */
   loginAccount?: string
   /** Unix timestamp (ms) when the message was created / result arrived */
@@ -972,6 +987,9 @@ export interface ActivityEventSubagent {
   /** Task kind from the CLI ("local_agent" / "local_workflow" / …). The CLI reports a
    *  sub-agent's own tool executions as tasks too, so the lane needs this to tell them apart. */
   task_type?: string | null
+  /** spec-102 §5.4: size and window of the sub-agent's own context (subtype "progress"). */
+  context_tokens?: number | null
+  context_window?: number | null
   /** spec-085 Phase 3: subtype "text" — a forwarded sub-agent text block (capped server-side). */
   text?: string
   // seq from live turn buffer (optional — may be absent on older TG-sourced events)
@@ -1001,15 +1019,6 @@ export interface LiveTurnSnapshot {
   /** The chat_id this live turn belongs to — consumers should compare with their
    *  own effectiveChatId to avoid adopting a foreign chat's in-flight turn. */
   chat_id?: string | null
-}
-
-// ─── Spec-039: native auto-compact notification ────────────────────────────────
-// Emitted by the PreCompact hook in bot.py when the CLI compacts in place.
-// The session is kept — only a toast is shown in the cockpit.
-export interface ActivityEventCompact {
-  kind: 'compact'
-  trigger: string
-  project: string
 }
 
 /** A peer delivery that landed while NO turn was running, so it arrives on the bus rather
@@ -1053,41 +1062,9 @@ export interface ActivityEventMonitor {
   monitor: Monitor
 }
 
-// Emitted by _maybe_auto_rotate when an opted-in Claude chat crosses CONTEXT_ROTATE_AT: a native
-// `/compact` was queued at the head of the chat queue — the SAME session goes on from the CLI's
-// own summary. (It used to rotate to a new session with a handoff — the auto_rotated event below,
-// kept for older servers and timeline rows.)
-export interface ActivityEventAutoCompact {
-  kind: 'auto_compact'
-  source: string
-  context_tokens: number
-  threshold: number
-  chat_id?: string
-}
-
-/** A live turn record: the CLI finished a native compaction (its own auto-compaction, possibly
- *  mid-turn, or a `/compact`). Sizes are the CLI's own, null when it did not report them. */
-export interface ChatEventCompact {
-  type: 'compact'
-  trigger: 'auto' | 'manual' | string
-  pre_tokens: number | null
-  post_tokens: number | null
-  seq?: number
-}
-
-// Emitted by _maybe_auto_rotate (before 2026-12-19) when a session crossed CONTEXT_ROTATE_AT and
-// was rotated WITH a handoff to cap re-bill cost.
-export interface ActivityEventAutoRotated {
-  kind: 'auto_rotated'
-  source: string
-  context_tokens: number
-  threshold: number
-  handoff: boolean
-}
-
-// Emitted by _rotate_session_core after the session is reset — for BOTH a manual /reset and an
-// auto-rotate (trigger distinguishes them). The chat uses it to recover the fresh-session view
-// when the in-component reset continuation was lost (remount/refresh during the haiku handoff).
+// Emitted by _rotate_session_core after the session is reset. The chat uses it to recover the
+// fresh-session view when the in-component reset continuation was lost (remount/refresh during
+// the haiku handoff).
 export interface ActivityEventSessionRotated {
   kind: 'session_rotated'
   source: string
@@ -1173,13 +1150,10 @@ export type ActivityEvent =
   | ActivityEventTool
   | ActivityEventRunEnd
   | ActivityEventSubagent
-  | ActivityEventCompact
   | ActivityEventPeerMessage
   | ActivityEventMonitor
   | ActivityEventRateLimitPrompt
   | ActivityEventBoard
-  | ActivityEventAutoRotated
-  | ActivityEventAutoCompact
   | ActivityEventSessionRotated
   | ActivityEventSessionDeleted
   | ActivityEventForgetResidue

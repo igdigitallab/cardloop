@@ -163,6 +163,21 @@ export function bannerText(
     : fill(t['context.banner_capacity'], { head, engine, at: formatTokens(at) })
 }
 
+/** Tokens a dismissed banner has to grow by before it comes back. */
+const BANNER_REGROW = 20_000
+
+/** Whether the ✕ still holds: until the context grows materially, or turns red for the first time
+ *  since it was dismissed (in yellow). `dismissedAt` = the size when it was pressed. */
+export function bannerDismissed(
+  reading: ContextReading | null | undefined, dismissedAt: number | null,
+): boolean {
+  const tokens = count(reading?.context_tokens)
+  if (dismissedAt == null || tokens == null) return false
+  if (tokens >= dismissedAt + BANNER_REGROW) return false
+  const redAt = positive(reading?.context_warn_red)
+  return !(redAt != null && tokens >= redAt && dismissedAt < redAt)
+}
+
 /** Why "Compact now" is disabled, or null when it can run. Shared by the panel, the dialog and the
  *  banner so they cannot disagree. No session = `tokens === 0`; an unmeasured size is allowed. */
 export function compactDisabledReason(

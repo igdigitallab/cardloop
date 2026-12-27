@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { Lightbox } from '../components/Lightbox'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -19,24 +19,30 @@ import {
   unusableAccounts, leadPlanWindow,
   type RuntimeRow,
 } from '../lib/runtimeStatus'
-import { LOCAL_WARN_AT, LOCAL_WARN_RED, localContextWindow } from '../lib/localContext'
+import { ContextBanner, ContextMeter } from '../components/ContextMeter'
+import { CompactRow } from '../components/CompactRow'
+import { SessionDialog } from '../components/SessionDialog'
+import {
+  EMPTY_CHAT_CONTEXT, chatContextReducer, earlyCompactKey, earlyCompactToMigrate, pickReading, sinceLastAnswer,
+} from '../lib/chatContext'
+import {
+  compactingLabel, compactionElapsedSec, inCompactTurn, isCompactCommand, isCompactionEvent, mergeCompactRows,
+  placeCompactRow, type ActiveCompaction,
+} from '../lib/compaction'
+import { bannerDismissed, bannerText, compactDisabledReason, formatTokens, meterView } from '../lib/contextMeter'
 import { decodeFileRef, FILE_REF_PREFIX, looksLikeFileRef, remarkFileRefs, stripLineSuffix } from '../lib/fileRefs'
 import { OpenFileContext } from '../lib/openFileContext'
 import {
   Chat,
   ChatMessage,
   ChatEventResult,
-  ContextReading,
   ChatToolCall,
-  HistoryMessage,
   Project,
   SessionHistoryResponse,
   PrevSession,
   RichTool,
   TurnMetrics,
   ActivityEventSubagent,
-  ActivityEventCompact,
-  ChatEventCompact,
   ActivityEventBoard,
   AgentProviderInfo,
   Provider,
@@ -47,7 +53,8 @@ import { MonitorsPanel } from '../components/MonitorsPanel'
 import { parseSseLine, readSseStream } from '../hooks/useChatStream'
 import { MODELS, modelLabel } from '../lib/models'
 import {
-  PROVIDERS, PROVIDER_IDS, canForgetTurn, continuityField, isAdapterProvider, providerLabel, providerUnavailableReason, selectableProviders,
+  PROVIDERS, PROVIDER_IDS, canForgetTurn, contextCapability, continuityField, isAdapterProvider, providerLabel,
+  providerUnavailableReason, selectableProviders,
 } from '../lib/providers'
 import {
   ForgetAnchor, chatForgottenAffectsMe, composerAfterForget, deletedChatSession, forgetAnchorFor, forgottenToast,
@@ -59,15 +66,15 @@ import { errorTextFromBody, refusalReason } from '../lib/refusal'
 import { playChime } from '../lib/chime'
 import { t } from '../i18n'
 import { setAppBusy } from '../lib/appBusy'
-import { isLocalCliCommand } from '../localCommands'
+import { isLocalCliCommand, offersUrgent } from '../localCommands'
 import {
-  OLDER_PAGE, OLDER_TRIGGER_PX, breakReason, breakRow, continuesAfterReset, historyId, nextOlder, olderAfterHydrate,
-  sinceFor,
+  OLDER_PAGE, OLDER_TRIGGER_PX, breakReason, breakRow, continuesAfterReset, feedSwitched, historyId, historyToMessages,
+  nextOlder, olderAfterHydrate, sinceFor, type FeedSource,
 } from '../lib/historyPaging'
 import { streamErrorText } from '../lib/streamErrors'
 import { openAccountLogin, loginRequiredAccount } from '../lib/accountLogin'
 import { Modal, ModalHead } from '../components/Modal'
-import { Paperclip, ClipboardList, Wrench, Clock, Square, Pencil, Trash2, File, Image, Flame, Snowflake, Plus } from 'lucide-react'
+import { Paperclip, ClipboardList, Wrench, Clock, Square, Pencil, Trash2, File, Image, Plus } from 'lucide-react'
 
 // ─── Spec-035: Sub-agent lane ─────────────────────────────────────────────────
 
@@ -82,6 +89,8 @@ interface SubagentEntry {
   transcript?: string[]
   /** Latest progress line ("Running sleep 20 …"). Kept OUT of `description` on purpose. */
   activity?: string
+  /** Size of the sub-agent's own context (spec-102 §5.4). */
+  context_tokens?: number | null
 }
 
 /** Task kinds the CLI uses for a real agent/workflow. Anything else it reports as a task
@@ -123,10 +132,12 @@ function applySubagentEvent(
         description: description ?? '',
         last_tool_name: last_tool_name ?? null,
         status: 'running',
+        context_tokens: evt.context_tokens,
       }]
     }
     return prev.map(e => e.task_id !== task_id ? e : {
       ...e,
+      context_tokens: evt.context_tokens ?? e.context_tokens,
       last_tool_name: last_tool_name ?? e.last_tool_name,
       // `description` is the agent's TASK and must survive: a progress event's description is
       // the current activity ("Running sleep 20 && echo slept-2"), and writing it over the
@@ -185,6 +196,8 @@ function toSubagentEvent(raw: Record<string, unknown>): ActivityEventSubagent | 
     summary: (raw['summary'] as string | null) ?? null,
     last_tool_name: (raw['last_tool_name'] as string | null) ?? null,
     text: raw['text'] as string | undefined,
+    context_tokens: raw['context_tokens'] as number | null | undefined,
+    context_window: raw['context_window'] as number | null | undefined,
     seq: raw['seq'] as number | undefined,
   }
 }
@@ -250,11 +263,6 @@ function ultracodeStorageKey(projectId: string, chatId?: string) {
   return chatId ? `cops.chat.ultracode.${projectId}:${chatId}` : `cops.chat.ultracode.${projectId}`
 }
 
-function autoRotateStorageKey(projectId: string, chatId?: string) {
-  // T3: per-chat auto-rotate toggle; mirrors ultracodeStorageKey pattern.
-  return chatId ? `cops.chat.autorotate.${projectId}:${chatId}` : `cops.chat.autorotate.${projectId}`
-}
-
 function planModeStorageKey(projectId: string, chatId?: string) {
   // spec-080: per-chat plan-mode toggle; mirrors ultracodeStorageKey pattern.
   return chatId ? `cops.chat.planmode.${projectId}:${chatId}` : `cops.chat.planmode.${projectId}`
@@ -301,37 +309,6 @@ function parseGoalCommand(raw: string): { kind: 'set'; text: string } | { kind: 
   return GOAL_CLEAR_WORDS.has(rest.toLowerCase()) ? { kind: 'clear' } : { kind: 'set', text: rest }
 }
 
-/** Rough token estimate: ~4 characters per token (common heuristic for English/Russian). */
-function estimateTokens(messages: ChatMessage[]): number {
-  let total = 0
-  for (const m of messages) {
-    total += m.text.length
-    for (const t of m.tools) {
-      total += JSON.stringify(t).length
-    }
-  }
-  return Math.round(total / 4)
-}
-
-function formatTokens(n: number): string {
-  if (n < 1000) return `${n}`
-  if (n < 10000) return `${(n / 1000).toFixed(1)}K`
-  return `${Math.round(n / 1000)}K`
-}
-
-/**
- * Formats a context-window maximum as a short denominator: 1_000_000 → "1M",
- * 2_000_000 → "2M", 200_000 → "200K". Used for the "used / max" context label
- * so the window reads "196K / 1M" rather than "196K / 1000K".
- */
-function formatMax(n: number): string {
-  if (n >= 1_000_000) {
-    const m = n / 1_000_000
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`
-  }
-  return formatTokens(n)
-}
-
 /** Formats duration: 0:05, 1:23, 12:45. */
 function formatDuration(sec: number): string {
   const s = Math.max(0, Math.floor(sec))
@@ -340,10 +317,7 @@ function formatDuration(sec: number): string {
   return `${m}:${r.toString().padStart(2, '0')}`
 }
 
-// ─── Spec-022 / Spec-033: Cost visibility constants ───────────────────────────
-// Anthropic default ephemeral prompt-cache TTL = 5 min (not 60; 1-hour TTL is
-// opt-in via cache_control.ttl:"1h" and this app does NOT set it).
-const CACHE_TTL_MS = 5 * 60 * 1000  // Anthropic default ephemeral prompt-cache TTL = 5 min
+// Spec-022: how a turn's measured cache-hit rate is marked in its footer.
 const CACHE_WARM_PCT = 70   // ≥70% cache-hit → warm (♨️)
 const CACHE_COLD_PCT = 30   // <30% cache-hit → cold (🧊)
 
@@ -430,14 +404,6 @@ function fmtTurnDuration(ms: number | null | undefined): string | null {
   const m = Math.floor(s / 60)
   const r = s % 60
   return r > 0 ? `${m}m ${r}s` : `${m}m`
-}
-
-/** Format MM:SS countdown from total seconds remaining. */
-function fmtCountdown(totalSec: number): string {
-  const s = Math.max(0, Math.floor(totalSec))
-  const m = Math.floor(s / 60)
-  const r = s % 60
-  return `${m.toString().padStart(2, '0')}:${r.toString().padStart(2, '0')}`
 }
 
 /** Format a gap (ms) as human-readable: "2m", "1h 5m", "3h". */
@@ -624,7 +590,7 @@ function finalizeStreamingWithMetrics(
   const last = messages[messages.length - 1]
   if (last && last.role === 'assistant' && last.streaming) {
     const metrics: TurnMetrics | undefined =
-      resultEvt.cache_hit_pct != null && resultEvt.prompt_tokens != null
+      !last.compactTurn && resultEvt.cache_hit_pct != null && resultEvt.prompt_tokens != null
         ? {
             cache_hit_pct: resultEvt.cache_hit_pct ?? 0,
             prompt_tokens: resultEvt.prompt_tokens ?? 0,
@@ -674,6 +640,14 @@ function makeUserMsg(text: string): ChatMessage {
 
 function makeAssistantMsg(): ChatMessage {
   return { id: nextId(), role: 'assistant', text: '', tools: [], streaming: true }
+}
+
+/** A new open answer below a compaction row, of the same run as the one it closes. */
+function reopenAnswer(from: ChatMessage): ChatMessage {
+  return {
+    ...makeAssistantMsg(), ...(from.bgRun ? { bgRun: true } : {}), ...(from.runId ? { runId: from.runId } : {}),
+    ...(from.compactTurn ? { compactTurn: true } : {}),
+  }
 }
 
 // spec-052 Phase 7: shared board-strip helpers (live handler + hydration use both).
@@ -806,32 +780,7 @@ const SessionBreakRow = memo(function SessionBreakRow({ prev }: { prev: PrevSess
   )
 })
 
-// A native compaction (the CLI's auto-compact or a /compact): the SAME session goes on from a
-// summary the model wrote. The transcript stores that summary as a user line, so without this row
-// it read as a 13K-character message from the operator. Shaped like a session break on purpose —
-// the summary is what the agent now remembers, so it stays one click away.
-const CompactRow = memo(function CompactRow({ summary, ts }: { summary: string; ts?: number }) {
-  const [open, setOpen] = useState(false)
-  const when = ts != null ? fmtStamp(ts) : null
-  return (
-    <div className="chat-session-break chat-compact-row">
-      <div className="chat-day-sep chat-session-break-line">
-        <span>Context compacted{when ? ` · ${when}` : ''}</span>
-      </div>
-      <div className="chat-session-break-body">
-        <span>same session · earlier messages replaced by the model's summary</span>
-        {summary && (
-          <button className="chat-board-event-btn" onClick={() => setOpen(o => !o)} aria-expanded={open}>
-            {open ? 'Hide summary' : 'Show summary'}
-          </button>
-        )}
-      </div>
-      {open && summary && (
-        <div className="chat-session-break-handoff"><ChatMarkdown text={summary} /></div>
-      )}
-    </div>
-  )
-})
+const renderSummary = (summary: string) => <ChatMarkdown text={summary} />
 
 // ─── Message-action icons (small, icon-only — Gemini/Perplexity style) ─────────
 const IconCopy = () => (
@@ -951,73 +900,6 @@ function SaveToBoardButton({ projectId, text }: { projectId: string; text: strin
     </button>
   )
 }
-
-// ─── CacheCountdownBadge ─────────────────────────────────────────────────────
-// Isolated ticker so the parent ChatTab does NOT re-render on each second tick.
-// Restored from commit 6e286cb (flicker-safe memo pattern).
-
-interface CacheCountdownBadgeProps {
-  lastTurnEndMs: number | null
-  lastCacheHitPct: number | null
-  /** Last assistant turn metrics (derived from messages in parent, passed down to avoid re-computing). */
-  lastAssistantMetrics: TurnMetrics | undefined
-  /** Whether a run is currently active. */
-  isRunning: boolean
-}
-
-const CacheCountdownBadge = memo(function CacheCountdownBadge({
-  lastTurnEndMs,
-  lastCacheHitPct,
-  lastAssistantMetrics,
-  isRunning,
-}: CacheCountdownBadgeProps) {
-  // Own tick state — only this small component re-renders every second.
-  const [, setCacheTick] = useState<number>(Date.now())
-
-  useEffect(() => {
-    if (lastTurnEndMs === null) return
-    const remaining = CACHE_TTL_MS - (Date.now() - lastTurnEndMs)
-    if (remaining <= 0) return
-    const id = setInterval(() => setCacheTick(Date.now()), 1000)
-    return () => clearInterval(id)
-  }, [lastTurnEndMs])
-
-  let isWarm = false
-  let remainingSec = 0
-  if (isRunning) {
-    isWarm = true
-  } else if (lastTurnEndMs !== null) {
-    remainingSec = Math.max(0, (CACHE_TTL_MS - (Date.now() - lastTurnEndMs)) / 1000)
-    isWarm = remainingSec > 0
-  }
-
-  const effectiveCacheHitPct = lastAssistantMetrics?.cache_hit_pct ?? lastCacheHitPct
-  if (!isRunning && effectiveCacheHitPct != null && effectiveCacheHitPct < CACHE_COLD_PCT) {
-    isWarm = false
-  }
-
-  const cacheLabel = isRunning
-    ? '♨️ running'
-    : isWarm
-      ? `♨️ ${fmtCountdown(remainingSec)}`
-      : '⚪ cold'
-  const cacheTip = isRunning
-    ? 'Cache warm — agent is actively running and re-warming the prefix.'
-    : isWarm
-      ? `Cache warm — estimated ${fmtCountdown(remainingSec)} remaining in the 5-min window since last turn end. Actual warm/cold is confirmed by the measured cache-hit % of the last turn.`
-      : 'Cache cold — next turn will re-read the full prompt at full price.'
-
-  return (
-    <span style={{
-      color: isWarm ? 'var(--green)' : 'var(--text2)',
-      cursor: 'default',
-      fontSize: 11,
-      whiteSpace: 'nowrap',
-    }} title={cacheTip}>
-      {cacheLabel}
-    </span>
-  )
-})
 
 // ─── ModelThinkButton ────────────────────────────────────────────────────────
 // Combined pill: "<Model> · <H|M|L>" that opens ONE popover to pick both the model
@@ -1299,6 +1181,8 @@ interface RunStatusBarProps {
   queueLen: number
   subagents: SubagentEntry[]
   monitorCount: number
+  /** A compaction is running (spec-102): the bar names it and never calls it silence. */
+  compaction: ActiveCompaction | null
 }
 
 // Compact single-line run indicator (~28px). Stop lives in the composer now; sub-agents
@@ -1309,6 +1193,7 @@ const RunStatusBar = memo(function RunStatusBar({
   queueLen,
   subagents,
   monitorCount,
+  compaction,
 }: RunStatusBarProps) {
   // Own tick state — only this small component re-renders every second.
   const [tick, setTick] = useState<number>(Date.now())
@@ -1322,15 +1207,17 @@ const RunStatusBar = memo(function RunStatusBar({
   }, [])
 
   const timerBase = serverStartedAt ?? run.startedAt
-  const elapsedSec = (tick - timerBase) / 1000
+  const elapsedSec = (compaction && compactionElapsedSec(compaction, tick)) ?? (tick - timerBase) / 1000
   const silenceSec = (tick - run.lastEventAt) / 1000
   // spec-088: a tool in flight is not silence — a healthy 3-minute Bash/WebFetch used to
   // escalate to "hung?" with no way back. Only "no tool, no events" escalates.
-  const tool = run.currentTool
-  const quiet = !tool
+  const tool = compaction ? null : run.currentTool
+  const quiet = !tool && !compaction
   const lvl = quiet && silenceSec > 120 ? 'silence-red' : quiet && silenceSec > 30 ? 'silence-yellow' : 'silence-ok'
   let label: string
-  if (tool) {
+  if (compaction) {
+    label = compactingLabel(compaction)
+  } else if (tool) {
     const hint = toolHint(tool)
     label = hint ? `${tool.name} · ${hint}` : tool.name
   } else if (silenceSec < 3 && elapsedSec > 1) {
@@ -1390,8 +1277,13 @@ const RunStatusBar = memo(function RunStatusBar({
                   aria-expanded={hasText ? open : undefined}
                 >
                   <span>{sa.status === 'completed' ? '✓' : sa.status === 'failed' ? '✗' : '⚙'}</span>
-                  <span className="chat-runbar-agent-desc" title={sa.activity ?? undefined}>
-                    {sa.description || sa.task_id}
+                  <span className="chat-runbar-agent-name">
+                    <span className="chat-runbar-agent-desc" title={sa.activity ?? undefined}>
+                      {sa.description || sa.task_id}
+                    </span>
+                    {!!sa.context_tokens && (
+                      <span className="chat-runbar-agent-size">· {formatTokens(sa.context_tokens)}</span>
+                    )}
                   </span>
                   {sa.last_tool_name && sa.status === 'running' && (
                     <span className="chat-runbar-agent-tool">↳ {sa.last_tool_name}</span>
@@ -1530,10 +1422,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     && !backendModels.some(m => m.value === activeModelRaw))
     ? backendModels[0].value
     : activeModelRaw
-  // spec-099 A2: a local model's window comes with its registry row, so the meter is right in a
-  // fresh chat and the moment a chat is switched over. undefined = cloud chat, null = unknown.
   const isLocalChat = activeProvider === 'claude' && !!effectiveBackend
-  const localWindow = localContextWindow(isLocalChat, backendModels, activeModel)
   const activeProviderModels = backendModels?.length
     ? backendModels.map(m => ({ value: m.value, label: m.label }))
     : isAdapterProvider(activeProvider)
@@ -1604,6 +1493,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     askModeSupportedRef.current = activeCapabilities ? !!activeCapabilities.ask_mode : true
   }, [activeCapabilities])
   const composerReady = chatsLoaded && hydratedChatId === effectiveChatId
+  const engineName = providerLabel(activeProvider)
+  const compactSupported = contextCapability(providerRegistry, activeProvider, 'compact')
+  const earlySupported = contextCapability(providerRegistry, activeProvider, 'early_compact')
+  const engineCommands = { adapter: isAdapterProvider(activeProvider), compact: compactSupported }
 
   // Track the active chat's session_id via a ref so hydrateFromServer can pass it
   // to sessionHistory without stale-closure issues (ref is always fresh at call time).
@@ -1639,6 +1532,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const historySessionRef = useRef<string | null>(null)
   const historyProviderRef = useRef<Provider>('claude')
   const windowStartRef = useRef<number | null>(null)
+  const feedSourceRef = useRef<FeedSource>({ sid: null, feed: null })
   // `prev_session` of every session whose first message the feed has reached ('' = the chat has
   // no session yet): where scrolling back crosses a context reset.
   const prevOfRef = useRef<Map<string, PrevSession | null>>(new Map())
@@ -1659,56 +1553,15 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   // Feed geometry captured right before a page is prepended, so the view stays on the same message.
   const olderAnchorRef = useRef<{ height: number; top: number } | null>(null)
   const [pendingHandoff, setPendingHandoff] = useState<string | null>(null)
-  const [contextTokens, setContextTokens] = useState<number | null>(null)
-  // The provider reports the size of the last request, including tools and hidden instructions.
-  // Visible message length cannot stand in for that number, especially after compaction.
-  const liveContext = PROVIDERS[activeProvider]?.liveContext
-  const [servedWindow, setContextWindow] = useState<number | null>(null)
-  const [servedWarnAt, setContextWarnAt] = useState<number | null>(null)
-  const [servedWarnRed, setContextWarnRed] = useState<number | null>(null)
-  const [contextRotateAt, setContextRotateAt] = useState<number>(750_000)
-  const contextWindow = localWindow !== undefined ? localWindow : servedWindow ?? (liveContext ? null : 1_000_000)
-  const contextMax = contextWindow ? formatMax(contextWindow) : '?'
-  const contextWarnAt = localWindow ? Math.round(localWindow * LOCAL_WARN_AT) : servedWarnAt ?? (liveContext ? Infinity : 500_000)
-  const contextWarnRed = localWindow ? Math.round(localWindow * LOCAL_WARN_RED) : servedWarnRed ?? (liveContext ? Infinity : 700_000)
-  const measured = contextTokens != null && (contextTokens > 0 || (liveContext && contextWindow != null))
-  const tokens = measured ? contextTokens : liveContext ? 0 : estimateTokens(messages)
-  const contextLabel = measured ? formatTokens(tokens) : liveContext ? '—' : `~${formatTokens(tokens)}`
-  const fillFrac = contextWindow ? Math.min(tokens / contextWindow, 1) : 0
-  const contextPercent = liveContext && measured && contextWindow ? `${Math.round(fillFrac * 100)}%` : ''
-  const freeTokens = measured && contextWindow ? Math.max(0, contextWindow - tokens).toLocaleString('en') : null
-  const contextTitle = liveContext
-    ? measured
-      ? `${providerLabel(activeProvider)} used ${tokens.toLocaleString('en')} tokens` +
-        (contextWindow ? ` of ${contextWindow.toLocaleString('en')} (${contextPercent}). ${freeTokens} tokens free.` : '.') +
-        ' Includes instructions, messages and tool results. Earlier context is compacted automatically.'
-      : 'Waiting for a context reading from ' + providerLabel(activeProvider)
-    : measured ? t['chat.session_bar_tip'].replace('{tokens}', tokens.toLocaleString('en')) : t['chat.token_count_rough']
-  const resetTip = liveContext ? 'Start a new thread with a handoff or a blank context' : t['chat.reset_session_tip']
-  const applyContext = useCallback((reading: ContextReading) => {
-    setContextTokens(reading.context_tokens ?? null)
-    setContextWindow(reading.context_window || null)
-    setContextWarnAt(reading.context_warn_at || null)
-    setContextWarnRed(reading.context_warn_red || null)
-    setContextRotateAt(reading.context_rotate_at || 750_000)
-  }, [])
-  // Direct and broadcast streams can deliver the same reading in either order. A meter update
-  // must never advance the message cursor and skip a slower text frame.
-  const contextSeq = useRef(-1)
-  const applyLiveContext = useCallback((reading: ContextReading & { seq?: number }) => {
-    if (reading.seq != null) {
-      if (reading.seq <= contextSeq.current) return
-      contextSeq.current = reading.seq
-    }
-    applyContext(reading)
-  }, [applyContext])
+  // spec-102: the reading, the compaction, the since-last baseline, the cache and the banner's
+  // dismissal live in one reducer — lib/chatContext says what feeds and what ends each.
+  const [chatContext, dispatchContext] = useReducer(chatContextReducer, EMPTY_CHAT_CONTEXT)
+  const compaction = chatContext.compaction.active
   // Narrow-viewport flag: on mobile the context/model/think cluster is rendered inside
   // the composer bar (.composer-meta); on desktop it stays in the top session bar.
   const [isMobile, setIsMobile] = useState<boolean>(
     () => typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 768px)').matches,
   )
-  // Context-state popover (the 🔥/❄ icon in the composer bar) open flag.
-  const [ctxOpen, setCtxOpen] = useState(false)
   // T1: "+" tools menu open flag (mobile composer).
   const [showToolsMenu, setShowToolsMenu] = useState(false)
   const [input, setInput] = useState('')
@@ -1739,14 +1592,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const [ultracode, setUltracode] = useState<boolean>(() => {
     try {
       return localStorage.getItem(ultracodeStorageKey(projectId, effectiveChatId || undefined)) === '1'
-    } catch { /* localStorage unavailable */ }
-    return false
-  })
-  // T3: Auto-rotate at 280K — per-chat/per-project toggle, default OFF (operator found always-on
-  // rotation disruptive, 2026-07-13); enable per project with '1'. Absent/'0' = off.
-  const [autoRotate, setAutoRotate] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(autoRotateStorageKey(projectId, effectiveChatId || undefined)) === '1'
     } catch { /* localStorage unavailable */ }
     return false
   })
@@ -1826,8 +1671,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   // Spec-052: dedup board events by "card_id:event:ts" — SSE reconnects replay persisted events.
   const seenBoardEventKeysRef = useRef<Set<string>>(new Set())
   // Spec-052 Phase 3: the card this chat is working on (banner above the feed).
-  // tick and cacheTick state removed — now owned by RunStatusBar and CacheCountdownBadge
-  // child components to prevent the message list from re-rendering every second.
+  // The run bar owns its own tick, so the message list does not re-render every second.
 
   const bottomRef = useRef<HTMLDivElement>(null)
   // feedRef: the scrollable .chat-feed container — used for stick-to-bottom logic.
@@ -1951,10 +1795,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const showForgetToast = useCallback((text: string) => pushForgetToast({ main: text }), [pushForgetToast])
   // spec-042: unified reset-confirm modal (replaces direct no-confirm handleRotate calls)
   const [resetModalOpen, setResetModalOpen] = useState(false)
-  // Spec-039: toast shown when native auto-compact fires (kind:"compact" bus event)
-  const [compactToast, setCompactToast] = useState(false)
-  // Toast shown when a session is auto-rotated to cap re-bill cost (kind:"auto_rotated" bus event)
-  const [autoRotatedToast, setAutoRotatedToast] = useState(false)
   // spec-051: pending rate-limit resume prompt (Yes/No + remember). Null = none.
   const [resumePrompt, setResumePrompt] = useState<{ deferredId: string; resetsAt: string } | null>(null)
   const [resumeRemember, setResumeRemember] = useState(false)
@@ -1971,29 +1811,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const [toolFeedback, setToolFeedback] = useState('')
   const [toolDenying, setToolDenying] = useState(false)
   const [toolBusy, setToolBusy] = useState(false)
-  // Live compaction-in-progress indicator: true from compact event until first assistant output or run end.
-  const [isCompacting, setIsCompacting] = useState(false)
-  // Ref mirror so SSE/bus event closures can read the current value without stale closure issues.
-  const isCompactingRef = useRef(false)
-  // Fallback safety timer ref — clears the indicator after 120s if no resume event arrives.
-  const compactFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Context early-warning banner state.
-  // contextWarnFromBackend: set true when the backend sends context_warn=true on a result event.
-  // warnDismissedAtTokens: the token count when the user dismissed the banner (null = not dismissed).
-  //   The banner re-appears if tokens climb into the escalation zone (≥175K) even after a dismiss.
-  const [contextWarnFromBackend, setContextWarnFromBackend] = useState(false)
-  const [warnDismissedAtTokens, setWarnDismissedAtTokens] = useState<number | null>(null)
-  // Context-token value at the END of the previous completed turn — source for the growth delta.
-  // null until a second turn arrives (no delta shown on the first turn).
-  const [prevContextTokens, setPrevContextTokens] = useState<number | null>(null)
-  // Spec-022/033: cache freshness countdown — unix ms when the last turn completed (null = never)
-  const [lastTurnEndMs, setLastTurnEndMs] = useState<number | null>(null)
-  // Spec-033: last known cache-hit % seeded from session history on reload (null = no data yet)
-  const [lastCacheHitPct, setLastCacheHitPct] = useState<number | null>(null)
-  // Spec-043 C: fresh (non-cached) tokens from the last completed turn — indicates "expensive" portion.
-  // null until first SSE result; 0 = fully warm; positive = portion billed at full price this turn.
-  const [lastFreshTokens, setLastFreshTokens] = useState<number | null>(null)
-
   // Spec-035 L2: seed the SSE reconnect cursor after /live hydration
   const seedCursor = useSeedCursor()
 
@@ -2025,15 +1842,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const handleUltracodeChange = useCallback((v: boolean) => {
     setUltracode(v)
     try { localStorage.setItem(ultracodeStorageKey(projectId, effectiveChatId || undefined), v ? '1' : '0') } catch { /* ignore */ }
-  }, [projectId, effectiveChatId])
-
-  // T3: re-load autoRotate from localStorage on project/chat switch (per-project/per-chat key)
-  useEffect(() => {
-    try {
-      setAutoRotate(localStorage.getItem(autoRotateStorageKey(projectId, effectiveChatId || undefined)) === '1')
-      return
-    } catch { /* localStorage unavailable */ }
-    setAutoRotate(false)
   }, [projectId, effectiveChatId])
 
   // spec-080: re-load planMode from localStorage on project/chat switch (per-chat key)
@@ -2092,12 +1900,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     try { localStorage.setItem(planModeStorageKey(projectId, effectiveChatId || undefined), v ? '1' : '0') } catch { /* ignore */ }
   }, [projectId, effectiveChatId])
 
-  // T3: persist autoRotate toggle to localStorage (per-chat key)
-  const handleAutoRotateChange = useCallback((v: boolean) => {
-    setAutoRotate(v)
-    try { localStorage.setItem(autoRotateStorageKey(projectId, effectiveChatId || undefined), v ? '1' : '0') } catch { /* ignore */ }
-  }, [projectId, effectiveChatId])
-
   // T2: auto-grow the composer textarea with content, capped at 6 rows (~150px).
   useEffect(() => {
     const ta = textareaRef.current
@@ -2134,19 +1936,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
 
   const errorRef = useRef('')
   useEffect(() => { errorRef.current = error }, [error])
-
-  // Keep the ref in sync with the state so SSE/bus closures can read the live value.
-  useEffect(() => { isCompactingRef.current = isCompacting }, [isCompacting])
-
-  // Cleanup fallback timer on unmount to avoid ghost state after tab switch / unmount.
-  useEffect(() => {
-    return () => {
-      if (compactFallbackTimerRef.current !== null) {
-        clearTimeout(compactFallbackTimerRef.current)
-        compactFallbackTimerRef.current = null
-      }
-    }
-  }, [])
 
   // Load pending deferred runs for this project (for the queued chip).
   // Filters client-side by session_key === project.session_key.
@@ -2277,9 +2066,13 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   useEffect(() => { refreshPlanPrompt() }, [refreshPlanPrompt])
 
   // Record a freshly hydrated history window: its session and first position, and drop the
-  // scroll-back pages that no longer sit directly above it.
+  // scroll-back pages that no longer sit directly above it. True when the server reads this
+  // session from another source now (`feed_id`), so positions asked with `since` were not its own.
   const adoptHistoryWindow = useCallback((res: SessionHistoryResponse) => {
     const sid = historyId(res)
+    const switched = feedSwitched(feedSourceRef.current, sid, res.feed_id)
+    feedSourceRef.current = { sid, feed: res.feed_id ?? null }
+    if (switched) setOlder([])
     historyProviderRef.current = res.provider ?? 'claude'
     setForgetFromMs(typeof res.forget_from_ms === 'number' ? res.forget_from_ms : null)
     // An empty window starts at the session's first message.
@@ -2295,6 +2088,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // The operator may have switched providers between the reset and the first turn.
       setOlder([...kept.slice(0, -1), breakRow(sid, res.prev_session)])
     } else if (kept !== olderRef.current) setOlder(kept)
+    return switched
   }, [setOlder])
 
   // Fetch what sits above everything shown and prepend it: the next page of the topmost session,
@@ -2325,10 +2119,16 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         // A hydrate may have switched the session or replaced the pages while this was in flight.
         if (historySessionRef.current !== windowSid || olderRef.current[0]?.id !== topBefore) return
         if (res && (historyId(res) !== sid || (res.provider ?? 'claude') !== provider)) return
+        if (res && feedSwitched(feedSourceRef.current, sid, res.feed_id)) {
+          // The pages on screen were cut from another source; the next hydrate reads them anew.
+          setOlder([])
+          windowStartRef.current = null
+          return
+        }
         if (res && (!res.messages.length || res.messages[0].idx === 0)) {
           prevOfRef.current.set(sid, res.prev_session ?? null)
         }
-        const page = res ? histToMessages(res.messages, sid !== windowSid ? sid : undefined)
+        const page = res ? historyToMessages(res.messages, sid !== windowSid ? sid : undefined)
           .map(row => ({ ...row, sid, sessionProvider: provider })) : []
         const rows = step.kind === 'prev'
           ? [...page, breakRow(step.from, res ? step.prev : { ...step.prev, available: false })] : page
@@ -2432,45 +2232,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     return () => mq.removeEventListener('change', onChange)
   }, [])
 
-  // Tick timers removed from ChatTab — now owned by RunStatusBar and CacheCountdownBadge
-  // child components. This prevents the message list from re-rendering every second.
-
-  function histToMessages(items: HistoryMessage[], otherSession?: string): ChatMessage[] {
-    const out: ChatMessage[] = []
-    const prefix = otherSession ? `hist-${otherSession.slice(0, 12)}-` : 'hist-'
-    items.forEach((m, i) => {
-      const msg: ChatMessage = {
-        // The feed position keeps an id stable across hydrates and unique across pages; rows of an
-        // earlier session (scrolled back past a reset) carry its id so positions cannot collide.
-        id: `${prefix}${m.idx ?? i}`, role: m.role, text: m.text, tools: m.tools, streaming: false,
-        ...(m.idx != null ? { idx: m.idx } : {}),
-        ...(m.uuid ? { uuid: m.uuid } : {}),
-        ...(m.ts != null ? { ts: m.ts } : {}),
-        ...(m.note ? { note: true } : {}),
-      }
-      // The transcript logs one line per raw model turn, so a no-narration tool chain
-      // (call → result → call, with no text in between) becomes several adjacent
-      // assistant lines here. Live streaming already folds those into one bubble
-      // (appendChunk keeps appending to the open bubble while its text is empty) —
-      // mirror that same rule here so a reload doesn't fragment the identical chain
-      // into several single-tool bubbles the tool-group spoiler can't collapse.
-      // Requiring the previous bubble to already carry a tool (not just text) keeps
-      // this from swallowing an unrelated tool call that follows a narrated remark.
-      const prev = out[out.length - 1]
-      if (prev && prev.role === 'assistant' && msg.role === 'assistant' &&
-          msg.text === '' && msg.tools.length > 0 && prev.tools.length > 0) {
-        prev.tools = [...prev.tools, ...msg.tools]
-        return
-      }
-      out.push(msg)
-    })
-    return out
-  }
-
   // Fetch /live + history and rebuild the in-flight turn (or restore the final answer).
   // Callers supply isCancelled() so each call site manages its own cancellation token.
   // This is intentionally a one-shot fetch — no persistent connection added.
-  const hydrateFromServer = useCallback((isCancelled: () => boolean) => {
+  const hydrateFromServer = useCallback((isCancelled: () => boolean): Promise<void> => {
     // Pass the active chat's session_id so we always read from the correct transcript,
     // even when ctx["sessions"] lags (e.g. right after a service restart). The ref is
     // always fresh at call time — no stale closure risk.
@@ -2490,15 +2255,15 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // message jumps ABOVE the previous answer. streamingRef is a live ref (not the closed-over
       // value), so this reflects the state at apply time, closing the race. (message-order bug)
       if (isCancelled() || streamingRef.current) return
-      adoptHistoryWindow(histRes)
+      // Another reader (feed_id): the window asked for with `since` is not a window of this one.
+      if (adoptHistoryWindow(histRes) && since != null) return hydrateFromServer(isCancelled)
       setQueueItems(queueRes.items)
       const liveIsOurs = !liveRes.chat_id || !effectiveChatId || liveRes.chat_id === effectiveChatId
-      const latest = liveIsOurs && liveRes.running ? liveRes.events.findLast(e => e.type === 'context') : undefined
-      if (latest) applyLiveContext(latest as ContextReading)
-      else if (!liveRes.running || !liveIsOurs || contextSeq.current <= liveRes.cursor) applyContext(histRes)
-      // Spec-033: seed cache freshness anchor from the persisted transcript data
-      if (histRes.last_turn_at != null) setLastTurnEndMs(histRes.last_turn_at)
-      if (histRes.last_cache_hit_pct != null) setLastCacheHitPct(histRes.last_cache_hit_pct)
+      // The meter, and the compaction state rebuilt from the live buffer.
+      dispatchContext({
+        type: 'history', response: histRes,
+        live: { ours: liveIsOurs, running: liveRes.running, cursor: liveRes.cursor, events: liveRes.events },
+      })
 
       setPendingHandoff(liveRes.pending_handoff ?? null)
 
@@ -2517,14 +2282,18 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // already ends with this exact prompt; still inject it otherwise (e.g. a queued
       // send the SDK hasn't flushed, or a missed run_start). Compared trimmed — history
       // strips SDK service blocks.
-      const histMsgs = histToMessages(histRes.messages)
+      const histMsgs = historyToMessages(histRes.messages)
       const livePrompt = (liveRes.prompt || '').trim()
-      const promptInHistory =
+      // A `/compact` is never drawn as a user row, and matching an old one in history would end
+      // the running turn — so none of the prompt matching below applies to it.
+      const compactPrompt = isCompactCommand(livePrompt)
+      const openAnswer = (): ChatMessage => ({ ...makeAssistantMsg(), ...(compactPrompt ? { compactTurn: true } : {}) })
+      const promptInHistory = compactPrompt || (
         livePrompt.length > 0 &&
         histMsgs.length > 0 &&
         histMsgs[histMsgs.length - 1].role === 'user' &&
-        histMsgs[histMsgs.length - 1].text.trim() === livePrompt
-      const matchingUserIndex = livePrompt
+        histMsgs[histMsgs.length - 1].text.trim() === livePrompt)
+      const matchingUserIndex = livePrompt && !compactPrompt
         ? histMsgs.findLastIndex(m => m.role === 'user' && m.text.trim() === livePrompt)
         : -1
       const liveAnswerInHistory = matchingUserIndex >= 0 &&
@@ -2535,7 +2304,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // absent (old server, card/TG run) fall through to normal logic (no regression).
       if (liveIsOurs && liveRes.running && liveAnswerInHistory) {
         hydratedCompletedTurnRef.current = true
-        setMessages([...histMsgs, ...boardRows])
+        setMessages([...mergeCompactRows(histMsgs, liveRes.events), ...boardRows])
         setRun(null)
         seedCursor(liveRes.cursor)
         lastAppliedSeqRef.current = Math.max(lastAppliedSeqRef.current, liveRes.cursor)
@@ -2546,7 +2315,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         // Open a streaming assistant message for the ongoing turn. Use the turn's
         // real prompt (queue-visibility fix) so a missed run_start doesn't leave a
         // '…' placeholder; fall back to '…' only when the server didn't carry it.
-        const liveAssistantMsg = makeAssistantMsg()
+        const liveAssistantMsg = openAnswer()
         let liveMsgs: ChatMessage[] = promptInHistory
           ? [...histMsgs, liveAssistantMsg]
           : [...histMsgs, makeUserMsg(liveRes.prompt || '…'), liveAssistantMsg]
@@ -2555,6 +2324,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         const histUserTexts = new Set(
           histMsgs.filter(m => m.role === 'user').map(m => m.text.trim()))
         const liveSubagents: SubagentEntry[] = []
+        let compactStart: Record<string, unknown> | null = null
         for (const ev of liveRes.events) {
           const etype = ev['type'] as string | undefined
           if (etype === 'text') {
@@ -2583,9 +2353,13 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             // disappeared on every hydrate (5 s poll, tab switch, reload) — the operator
             // saw their own message flash and vanish. Skip when history already carries it.
             const steerText = ((ev['text'] as string) ?? '').trim()
-            if (steerText && !histUserTexts.has(steerText)) {
+            if (steerText && !isCompactCommand(steerText) && !histUserTexts.has(steerText)) {
               liveMsgs = [...finalizeStreaming(liveMsgs), makeUserMsg(steerText)]
             }
+          } else if (etype === 'compact_start') {
+            compactStart = ev
+          } else if (etype === 'compact' || etype === 'compact_failed') {
+            liveMsgs = placeCompactRow(liveMsgs, ev, { reopen: reopenAnswer, start: compactStart })
           }
           // result/error/done would only appear if the turn already finished —
           // server sets running=true only for ongoing turns, so these are absent.
@@ -2610,7 +2384,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         // Open an assistant message so a draining queued message renders its output.
         // User bubble: from history if already flushed, else inject (see promptInHistory).
         setMessages(promptInHistory
-          ? [...histMsgs, makeAssistantMsg(), ...boardRows]
+          ? [...histMsgs, openAnswer(), ...boardRows]
           : liveRes.prompt
             ? [...histMsgs, makeUserMsg(liveRes.prompt), makeAssistantMsg(), ...boardRows]
             : [...histMsgs, ...boardRows])
@@ -2630,15 +2404,18 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           : undefined
         const failedTail: ChatMessage[] = failed
           ? [
-              ...(matchingUserIndex < 0 && livePrompt ? [makeUserMsg(liveRes.prompt ?? livePrompt)] : []),
+              ...(matchingUserIndex < 0 && livePrompt && !compactPrompt
+                ? [makeUserMsg(liveRes.prompt ?? livePrompt)] : []),
               {
-                ...makeAssistantMsg(), streaming: false,
+                ...openAnswer(), streaming: false,
                 error: String(failed['error'] || 'unknown error')
                   + (failed['terminal_reason'] ? ` (${String(failed['terminal_reason'])})` : ''),
               },
             ]
           : []
-        setMessages([...histMsgs, ...failedTail, ...boardRows])
+        // Failed and stopped compactions are in no history: they come back from the buffer.
+        const rows = liveIsOurs && histMsgs.length ? mergeCompactRows(histMsgs, liveRes.events) : histMsgs
+        setMessages([...rows, ...failedTail, ...boardRows])
         // Idle snapshot: future live events must still dedup against the replayed cursor.
         lastAppliedSeqRef.current = Math.max(lastAppliedSeqRef.current, liveRes.cursor || 0)
       }
@@ -2653,7 +2430,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // canvas before it hydrates, so keeping it is the same as the old reset there.
       if (!isCancelled()) setError('')
     })
-  }, [projectId, effectiveChatId, seedCursor, adoptHistoryWindow, applyContext, applyLiveContext])
+  }, [projectId, effectiveChatId, seedCursor, adoptHistoryWindow])
 
   // spec-098 P4: the chat's turns were cut from the transcript. Drop every row that came from
   // the old window (scroll-back pages, live rows of the forgotten range) and read the history
@@ -2662,6 +2439,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     setOlder([])
     historySessionRef.current = null
     windowStartRef.current = null
+    dispatchContext({ type: 'reset' })
     hydrateFromServer(() => false)
   }, [setOlder, hydrateFromServer])
 
@@ -2726,15 +2504,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     busActiveRef.current = false
     hydratedCompletedTurnRef.current = false
     lastAppliedSeqRef.current = -1
-    contextSeq.current = -1
-    applyContext({})
-    setPrevContextTokens(null)
+    dispatchContext({ type: 'reset' })
     setAttachments([])
-    setContextWarnFromBackend(false)
-    setWarnDismissedAtTokens(null)
-    setLastTurnEndMs(null)
-    setLastCacheHitPct(null)
-    setLastFreshTokens(null)
     // Re-pin on project/chat switch so initial load lands at the bottom.
     pinnedRef.current = true
     setShowNewMsgPill(false)
@@ -2872,6 +2643,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           // sendMessage sets that ref synchronously before it POSTs.
           setRun(null)
           setServerStartedAt(null)
+          dispatchContext({ type: 'idle', cursor: res.cursor })
           if (busActiveRef.current) {
             busActiveRef.current = false
             setSubagents([])
@@ -2901,6 +2673,19 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     return () => { cancelled = true; clearInterval(id) }
   }, [isActive, projectId, effectiveChatId]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // A `result` names the thread the next history read and the next turn continue: each engine
+  // under its own field (a queued run's `run_end` carries it as `session_id`).
+  const noteContinuity = useCallback((frame: object, chatId: string) => {
+    const rec = frame as Record<string, unknown>
+    const chat = chatsRef.current.find(c => c.id === chatId)
+    const provider = rec.provider ?? chat?.provider ?? 'claude'
+    const field = continuityField(provider)
+    const id = field ? rec[field] ?? (rec.kind === 'run_end' ? rec.session_id : null) : null
+    if (!field || typeof id !== 'string' || !id) return
+    setChats(prev => prev.map(c => c.id === chatId ? { ...c, [field]: id } : c))
+    if (!isAdapterProvider(provider) && effectiveChatIdRef.current === chatId) activeSessionIdRef.current = id
+  }, [])
+
   // Subscribe to project activity bus (card/TG runs)
   useProjectActivity(evt => {
     // Liveness stamp for the stream-death repair in the /live poll. Stamped before every
@@ -2920,6 +2705,17 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         setChatActivity(prev => ({ ...prev, [evtChatId]: 'ready' }))
       }
       return
+    }
+
+    // The meter and the compaction state keep their own cursors, so they are fed BEFORE the feed's
+    // seq gate: a meter update never advances the message cursor.
+    const kind = evt.kind as string | undefined
+    if ((evt as { type?: string }).type === 'context') {
+      dispatchContext({ type: 'context', event: evt })
+      return
+    }
+    if (isCompactionEvent(evt) || kind === 'run_start' || kind === 'run_end') {
+      dispatchContext({ type: 'event', event: evt })
     }
 
     // spec-063 Stage 2a: the activity stream is the SINGLE render source for every turn —
@@ -2950,10 +2746,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // have a `kind` and NO `type`, so they still reach the kind branches unchanged.
     const rec = evt as unknown as { type?: string; text?: string; error?: string; [k: string]: unknown }
     if (rec.type || !evt.kind) {
-      if (rec.type === 'context') {
-        applyLiveContext(rec as ContextReading)
-        return
-      }
+      // The bar counts from the compaction's own start; "silence" counts again from its end.
+      if (isCompactionEvent(evt)) setRun(r => r ? { ...r, lastEventAt: now, currentTool: null } : r)
       if (hydratedCompletedTurnRef.current && rec.type !== 'error') return
       if (rec.type === 'text_delta') {
         setRun(r => r ? { ...r, lastEventAt: now, currentTool: null } : r)
@@ -2974,6 +2768,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         // Metrics finalize the open bubble; kind:run_end handles the rest of the
         // lifecycle (run bar reset, queue drain, completion reconcile).
         setMessages(prev => finalizeStreamingWithMetrics(prev, rec as unknown as ChatEventResult, now))
+        // Only a frame that names this chat: a card run's result must not move its thread.
+        if (evtChatId && evtChatId === effectiveChatId) {
+          noteContinuity(rec, evtChatId)
+          dispatchContext({ type: 'answered', at: now, ttlSec: (rec as unknown as ChatEventResult).cache_ttl_sec })
+        }
       } else if (rec.type === 'error') {
         // The CLI's own verdict, when it has one, beats a bare stringified exception.
         const er = rec as unknown as { error?: string; terminal_reason?: string | null }
@@ -2986,25 +2785,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         const who = (rec.sender as string) || 'another session'
         const body = (rec.text as string) || ''
         if (body) setMessages(prev => [...finalizeStreaming(prev), makeUserMsg(`↔ ${who} · ${body}`)])
-      } else if (rec.type === 'compact') {
-        // The CLI finished a native compaction — its own auto-compaction (possibly mid-turn) or a
-        // `/compact`: the SAME session goes on from the model's summary. Draw the divider now (the
-        // summary itself arrives with the next history read) and drop the meter to the size after.
-        const c = rec as unknown as ChatEventCompact
-        setMessages(prev => [...finalizeStreaming(prev),
-          { id: nextId(), role: 'compact', text: '', tools: [], streaming: false, ts: now }])
-        if (typeof c.post_tokens === 'number') {
-          const after = c.post_tokens
-          setContextTokens(prev => { setPrevContextTokens(prev); return after })
-        }
-        setContextWarnFromBackend(false)
-        setWarnDismissedAtTokens(null)
-        if (isCompactingRef.current) {
-          if (compactFallbackTimerRef.current !== null) { clearTimeout(compactFallbackTimerRef.current); compactFallbackTimerRef.current = null }
-          isCompactingRef.current = false
-          setIsCompacting(false)
-          setTimeout(() => setCompactToast(false), 4000)
-        }
+      } else if (rec.type === 'compact' || rec.type === 'compact_failed') {
+        // The divider only: the meter moves on the `context` event that follows.
+        setMessages(prev => placeCompactRow(prev, rec, { reopen: reopenAnswer, now }))
       } else if (rec.type === 'model_info') {
         const mi = rec as unknown as {
           requested: string; served: string; fallback?: boolean
@@ -3023,13 +2806,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         }
       }
       // rate_limit / preset — no canvas effect.
-      // First assistant output clears the live compaction indicator.
-      if (isCompactingRef.current && (rec.type === 'text_delta' || rec.type === 'text' || rec.type === 'tool')) {
-        if (compactFallbackTimerRef.current !== null) { clearTimeout(compactFallbackTimerRef.current); compactFallbackTimerRef.current = null }
-        isCompactingRef.current = false
-        setIsCompacting(false)
-        setTimeout(() => setCompactToast(false), 4000)
-      }
       return
     }
 
@@ -3042,8 +2818,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // lane, not the dedicated 'bg' source). `evt.prompt` is now "": render this like a 'bg'
       // turn (no user bubble) instead of an empty one, so a harness-internal wake never shows
       // up as a blank or (pre-fix) raw-XML chat bubble.
-      const hideUserBubble = isBg || evt.prompt_service_only === true
+      // A compaction (typed, pressed, or queued by the cockpit itself) is never a user bubble.
+      const compactRun = isCompactCommand(evt.prompt)
+      const hideUserBubble = isBg || evt.prompt_service_only === true || compactRun
       busActiveRef.current = true
+      dispatchContext({ type: 'run_started' })
       setMessages(prev => {
         // spec-063 Stage 2a: own send — sendMessage already appended the optimistic
         // user+assistant pair; the run_start mirrored back over the bus must not duplicate it.
@@ -3054,6 +2833,12 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         // spec-098 P4: the rows learn their run (a live row has no transcript uuid to anchor
         // "Forget from here" on until the next history read).
         const rid = typeof evt.run_id === 'string' && evt.run_id ? evt.run_id : undefined
+        // Our own compaction: only the answer placeholder was added for it.
+        const mine = prev[prev.length - 1]
+        if (compactRun && !isBg && mine && mine.id === ownPlaceholderIdRef.current) {
+          ownPlaceholderIdRef.current = null
+          return rid ? [...prev.slice(0, -1), { ...mine, runId: rid }] : prev
+        }
         if (isOptimisticOwn) {
           ownPlaceholderIdRef.current = null
           if (!rid) return prev
@@ -3074,6 +2859,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         const fin = finalizeStreaming(prev)
         const assistantMsg: ChatMessage = {
           ...makeAssistantMsg(), ...(isBg ? { bgRun: true } : {}), ...(rid ? { runId: rid } : {}),
+          ...(compactRun ? { compactTurn: true } : {}),
         }
         if (hideUserBubble) return [...fin, assistantMsg]  // 🌙 no user-visible prompt to show
         const prefix = evt.source === 'card' ? '🗂 card: ' : evt.source === 'tg' ? '📱 TG: ' : ''
@@ -3109,13 +2895,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
 
     } else if (evt.kind === 'text') {
       if (!busActiveRef.current) return
-      // Compaction ended — first text output means the turn resumed.
-      if (isCompactingRef.current) {
-        if (compactFallbackTimerRef.current !== null) { clearTimeout(compactFallbackTimerRef.current); compactFallbackTimerRef.current = null }
-        isCompactingRef.current = false
-        setIsCompacting(false)
-        setTimeout(() => setCompactToast(false), 4000)
-      }
       setRun(r => r ? { ...r, lastEventAt: now, currentTool: null } : r)
       setMessages(prev => (evt as { note?: boolean }).note
         ? appendNote(prev, evt.text)
@@ -3123,13 +2902,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
 
     } else if (evt.kind === 'tool') {
       if (!busActiveRef.current) return
-      // Compaction ended — first tool call means the turn resumed.
-      if (isCompactingRef.current) {
-        if (compactFallbackTimerRef.current !== null) { clearTimeout(compactFallbackTimerRef.current); compactFallbackTimerRef.current = null }
-        isCompactingRef.current = false
-        setIsCompacting(false)
-        setTimeout(() => setCompactToast(false), 4000)
-      }
       const tool: ChatToolCall = evt.tool
       setRun(r => r ? { ...r, lastEventAt: now, currentTool: tool } : r)
       setMessages(prev => appendChunk(prev, { kind: 'tool', tool }))
@@ -3139,10 +2911,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       if (!busActiveRef.current) return
       const sEvt = evt as ActivityEventSubagent
       // Dedupe: skip if this (task_id, subtype) combination was already processed via POST stream.
-      // spec-085 Phase 3: subtype "text" is a repeating stream, not a lifecycle edge — the
-      // (task_id, subtype) key would drop every block after the first, so it is exempt
+      // spec-085 Phase 3: "text" and "progress" are repeating streams, not lifecycle edges — the
+      // (task_id, subtype) key would drop every one after the first, so they are exempt
       // (seq-gating at the top of this handler already prevents replay duplicates).
-      if (sEvt.subtype !== 'text') {
+      if (sEvt.subtype !== 'text' && sEvt.subtype !== 'progress') {
         const dedupeKey = `${sEvt.task_id}:${sEvt.subtype}`
         if (seenSubagentKeysRef.current.has(dedupeKey)) return
         seenSubagentKeysRef.current.add(dedupeKey)
@@ -3164,6 +2936,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       setServerStartedAt(null)
       setSubagents([])
       seenSubagentKeysRef.current = new Set()
+      if (evtChatId && evtChatId === effectiveChatId) noteContinuity(evt, evtChatId)
       if (wasActive) {
         // We rendered this turn live via the bus — finalize the open bubble. No SYNCHRONOUS
         // hydrate (it races the NEXT turn's live events and flickers); the debounced reconcile
@@ -3178,42 +2951,19 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       }
       // Spec-041 A2: drain queued message on bus-originated turn completion.
       drainQueue()
-      // Compaction resolves when run ends (covers edge-case where no text/tool arrived).
-      if (isCompactingRef.current) {
-        if (compactFallbackTimerRef.current !== null) { clearTimeout(compactFallbackTimerRef.current); compactFallbackTimerRef.current = null }
-        isCompactingRef.current = false
-        setIsCompacting(false)
-        setTimeout(() => setCompactToast(false), 4000)
-      }
-
-    } else if (evt.kind === 'auto_compact') {
-      // An opted-in chat crossed the threshold: a `/compact` now sits at the head of the queue
-      // and runs as its own turn in the SAME session (the queue strip shows it).
-      setRotateToast(t['chat.auto_compact_toast'])
-      setTimeout(() => setRotateToast(null), 6000)
-
-    } else if (evt.kind === 'auto_rotated') {
-      // Session crossed the cost cap and was auto-rotated WITH a handoff. The session_id is
-      // already cleared server-side; reflect it: drop the stale (large) context display and clear
-      // any warn banner so the fresh session starts clean. Next turn injects the handoff summary.
-      setAutoRotatedToast(true)
-      setTimeout(() => setAutoRotatedToast(false), 6000)
-      setContextTokens(null)
-      setPrevContextTokens(null)
-      setContextWarnFromBackend(false)
-      setWarnDismissedAtTokens(null)
 
     } else if (evt.kind === 'session_rotated') {
       // Reset completed server-side (emitted for BOTH manual /reset and auto-rotate).
       // Always refresh the session selector so its button stops showing the now-closed session.
       setSessionReloadKey(k => k + 1)
+      dispatchContext({ type: 'reset' })
       // For a MANUAL reset, also re-sync the chat view to the fresh (empty) session. The
       // in-component handleRotate continuation that normally does this is LOST if the chat
       // remounted or the page reloaded during the up-to-a-minute haiku handoff (mobile screen
       // lock, orientation flip, refresh) — this bus event is then the only recovery path, and
       // without it the old transcript stays on screen and the chat never switches to the new
-      // session. (Auto-rotate is post-turn: the auto_rotated branch above resets the counter and
-      // the completed transcript intentionally stays.) Null the stale session id first so the
+      // session. (An automatic one is post-turn and the completed transcript intentionally
+      // stays.) Null the stale session id first so the
       // hydrate reads the new session, not the old transcript; hydrate fills the handoff card
       // from /live and correctly reconstructs a queued message that drained into the new session.
       // Idempotent with handleRotate on the normal (non-remount) path.
@@ -3221,12 +2971,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         activeSessionIdRef.current = null
         if (effectiveChatId) setChats(prev => prev.map(c => c.id === effectiveChatId
           ? { ...c, [PROVIDERS[activeProvider].continuityField]: null } : c))
-        applyContext({})
-        setPrevContextTokens(null)
-        setContextWarnFromBackend(false)
-        setWarnDismissedAtTokens(null)
-        setLastCacheHitPct(null)
-        setLastFreshTokens(null)
         let cancelled = false
         hydrateFromServer(() => cancelled)
       }
@@ -3245,12 +2989,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           const cleared = Object.fromEntries(fields.map(f => [f, null]))
           setChats(prev => prev.map(c => c.id === effectiveChatId ? { ...c, ...cleared } : c))
         }
-        setContextTokens(null)
-        setPrevContextTokens(null)
-        setContextWarnFromBackend(false)
-        setWarnDismissedAtTokens(null)
-        setLastCacheHitPct(null)
-        setLastFreshTokens(null)
+        dispatchContext({ type: 'reset' })
         let cancelled = false
         hydrateFromServer(() => cancelled)
       }
@@ -3329,23 +3068,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         if (body) setMessages(prev => [...finalizeStreaming(prev), makeUserMsg(`↔ ${who} · ${body}`)])
       }
 
-    } else if (evt.kind === 'compact') {
-      // Spec-039: native CLI auto-compact fired — session is kept, context is smaller.
-      // Show a persistent live indicator for the duration of compaction (can be 30–60s),
-      // plus the bottom-right toast. The indicator clears when assistant output resumes.
-      void (evt as ActivityEventCompact) // type assertion for exhaustiveness
-      setCompactToast(true)
-      setIsCompacting(true)
-      isCompactingRef.current = true
-      // Fallback safety: force-clear after 120s to prevent a stuck ghost indicator.
-      if (compactFallbackTimerRef.current !== null) clearTimeout(compactFallbackTimerRef.current)
-      compactFallbackTimerRef.current = setTimeout(() => {
-        compactFallbackTimerRef.current = null
-        setIsCompacting(false)
-        isCompactingRef.current = false
-        setCompactToast(false)
-      }, 120_000)
-
     } else if (evt.kind === 'board_event') {
       // Spec-052: board event — insert a slim pseudo-row in the chat stream.
       // Board strips are live-only (not replayed into chat on reload); the dedup
@@ -3367,23 +3089,18 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     setQueueItems([])
     setQueueEditId(null)
     busActiveRef.current = false
-    applyContext({})
-    setPrevContextTokens(null)
+    dispatchContext({ type: 'reset' })
     setAttachments([])
-    setContextWarnFromBackend(false)
-    setWarnDismissedAtTokens(null)
-    setLastCacheHitPct(null)
-    setLastFreshTokens(null)
     // Session change means the backend already updated ctx["sessions"]; omit the
     // session_id param so we always read the freshly-activated session from the server.
     api.sessionHistory(projectId)
       .then(res => {
         adoptHistoryWindow(res)
-        setMessages(histToMessages(res.messages))
-        applyContext(res)
+        setMessages(historyToMessages(res.messages))
+        dispatchContext({ type: 'history', response: res })
       })
       .catch(() => setMessages([]))
-  }, [projectId, adoptHistoryWindow, clearFeed, applyContext])
+  }, [projectId, adoptHistoryWindow, clearFeed])
 
   async function uploadFile(file: File): Promise<{ path: string; url?: string }> {
     const form = new FormData()
@@ -3421,7 +3138,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       .catch(() => {/* non-critical — stale display is acceptable */})
   }, [])
 
-  // `bare`: a cockpit-issued command (the reset modal's /compact) — sent without the composer's
+  // `bare`: a cockpit-issued prompt (Compact now, Recap) — sent without the composer's
   // per-turn modes, which belong to the operator's next real message (plan/ask mode would gate or
   // hold the command; ultracode would arm a complement for a turn that has no model reply).
   const sendMessage = useCallback(async (overrideText?: string, opts?: { bare?: boolean }) => {
@@ -3444,9 +3161,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // here rather than let it fall into either; the "needs idle CLI" banner rendered near the
     // composer offers the urgent interrupt-and-send action (sendUrgent) instead. The composer
     // text is left untouched — the operator can still edit, dismiss, or wait it out.
-    if ((streaming || run != null) && overrideText === undefined && isLocalCliCommand(text)) {
+    if ((streaming || run != null) && overrideText === undefined && offersUrgent(text, engineCommands)) {
       return
     }
+    // A compaction command is never drawn as something the operator said.
+    const compactSend = isCompactCommand(effectiveText)
 
     // spec-089 §5: 🎯 goal chip. Applied only once the send actually proceeds (past the
     // urgent-send gate above) — sendUrgent applies the same side effect for its own lane.
@@ -3462,11 +3181,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // Card 38159b: also enqueue while a session restart/handoff is in progress — the
     // backend holds the run-lock for the whole haiku summary, so the operator can keep
     // typing and the message auto-delivers to the fresh session once rotation completes.
-    if ((streaming || rotating) && overrideText === undefined) {
+    if ((streaming || rotating) && (overrideText === undefined || opts?.bare)) {
       const filePaths = readyFiles.map(a => `attached file: ${a.path}`)
       const fullText = filePaths.length > 0 ? `${effectiveText}\n\n${filePaths.join('\n')}` : effectiveText
-      setInput('')
-      setAttachments([])
+      // A button's own prompt leaves the operator's draft alone.
+      if (overrideText === undefined) { setInput(''); setAttachments([]) }
       // spec-086: try steering — the server injects the message into the RUNNING turn
       // (terminal Claude Code behaviour) and the bus 'steer' event renders the user
       // bubble at its true in-turn position. Non-steerable turn (plan/ask gate, codex,
@@ -3485,6 +3204,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             // Not steerable → the server queued it. Render the bubble anyway (marked pending),
             // for the same reason as the ack path above: the queue panel alone is not a trace.
             setQueueItems(prev => [...prev, res.item!])
+            if (compactSend) return
             setMessages(prev => {
               const fin = finalizeStreaming(prev)
               const last = fin[fin.length - 1]
@@ -3499,6 +3219,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           // lagging (the whole premise of DIRECT_STREAM_FALLBACK_MS) left the operator's
           // follow-up with NO on-screen trace at all, which reads as "it wasn't sent".
           // The bus 'steer' handler dedups against this exact bubble by text.
+          if (compactSend) return
           setMessages(prev => {
             const fin = finalizeStreaming(prev)
             const last = fin[fin.length - 1]
@@ -3531,16 +3252,17 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     const startTs = Date.now()
     setRun({ startedAt: startTs, lastEventAt: startTs, currentTool: null, source: 'chat' })
 
-    const userMsg = makeUserMsg(fullPrompt)
-    const assistantMsg = makeAssistantMsg()
+    const userMsg = compactSend ? null : makeUserMsg(fullPrompt)
+    const assistantMsg: ChatMessage = { ...makeAssistantMsg(), ...(compactSend ? { compactTurn: true } : {}) }
     ownPlaceholderIdRef.current = assistantMsg.id
+    dispatchContext({ type: 'run_started' })
     // Sending a message is an intentional action — re-pin to bottom regardless of scroll position.
     pinnedRef.current = true
     setShowNewMsgPill(false)
     // Finalize any stale open streaming bubble (a missed run_end can leave a '…' bubble)
     // so the new turn appends cleanly at the bottom, not around the leftover. No-op when
     // the last message isn't an open assistant bubble.
-    setMessages(prev => [...finalizeStreaming(prev), userMsg, assistantMsg])
+    setMessages(prev => [...finalizeStreaming(prev), ...(userMsg ? [userMsg] : []), assistantMsg])
 
     const ac = new AbortController()
     abortRef.current = ac
@@ -3571,7 +3293,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         // Spec-037: pass active chat_id so the backend writes session_id to the right chat entry
-        body: JSON.stringify({ prompt: fullPrompt, msg_id: msgId, think_mode: thinkMode, ...(ultracode && !opts?.bare ? { ultracode: true } : {}), ...(planMode && !opts?.bare ? { plan_mode: true } : {}), ...(askMode && !planMode && !opts?.bare && askModeSupportedRef.current ? { ask_mode: true } : {}), auto_rotate: activeProvider === 'claude' ? autoRotate : false, ...(effectiveChatId ? { chat_id: effectiveChatId } : {}) }),
+        body: JSON.stringify({ prompt: fullPrompt, msg_id: msgId, think_mode: thinkMode, ...(ultracode && !opts?.bare ? { ultracode: true } : {}), ...(planMode && !opts?.bare ? { plan_mode: true } : {}), ...(askMode && !planMode && !opts?.bare && askModeSupportedRef.current ? { ask_mode: true } : {}), ...(effectiveChatId ? { chat_id: effectiveChatId } : {}) }),
         signal: ac.signal,
       })
 
@@ -3607,9 +3329,14 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           const evt = parseSseLine(line)
           if (!evt) return
           const frameSeq = (evt as unknown as { seq?: number }).seq
+          const onScreen = effectiveChatIdRef.current === sendChatId
           if (evt.type === 'context') {
-            if (effectiveChatIdRef.current === sendChatId) applyLiveContext(evt)
+            if (onScreen) dispatchContext({ type: 'context', event: evt })
             return
+          }
+          if (onScreen && isCompactionEvent(evt)) {
+            dispatchContext({ type: 'event', event: evt })
+            setRun(r => r ? { ...r, lastEventAt: Date.now(), currentTool: null } : r)
           }
           if (evt.type === 'tool' && typeof frameSeq === 'number') lastPostToolSeq = frameSeq
           const toolSeqBefore = lastPostToolSeq
@@ -3626,37 +3353,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           if (evt.type === 'error') gotError = true
           if (evt.type === 'result') {
             gotResult = true
-            const evtAny = evt as unknown as Record<string, unknown>
-            // A live reading already includes the final request. Its delta would describe just
-            // the last tool call, not growth since the previous turn.
-            if (!liveContext) setPrevContextTokens(contextTokens)
-            applyContext(evt)
-            // Thread context_warn from backend → drive the banner's active flag. Do NOT wipe a
-            // user dismissal here: the backend re-sends context_warn=true every turn while above
-            // the threshold, which used to re-show the banner each turn (the ✕ felt broken). The
-            // token-growth / escalation re-arm in the banner's own dismiss gate decides when a
-            // dismissed banner should come back.
-            setContextWarnFromBackend((evtAny as Record<string, unknown>).context_warn === true)
-            // Spec-022: reset cache freshness countdown on every completed turn
-            setLastTurnEndMs(now)
-            // Spec-043 C: update cache-hit % and fresh tokens from the SSE result so the
-            // tooltip cost signal reflects the most recent completed turn without a page reload.
-            if (typeof evtAny.cache_hit_pct === 'number') {
-              setLastCacheHitPct(evtAny.cache_hit_pct as number)
-            }
-            if (typeof evtAny.fresh_tokens === 'number') {
-              setLastFreshTokens(evtAny.fresh_tokens as number)
-            }
-            // Spec-037: persist the SDK-assigned session_id into the chats state so that
-            // subsequent hydrateFromServer calls can pass it directly to sessionHistory.
-            // Without this, a fresh tab (session_id: null in chats state) would keep
-            // passing null even after the first run assigned a real session_id — forcing
-            // the server to fall back to ctx["sessions"] on every page reload.
-            const newSid = typeof evtAny.session_id === 'string' ? evtAny.session_id : null
-            if (newSid && effectiveChatId) {
-              setChats(prev => prev.map(c => c.id === effectiveChatId ? { ...c, session_id: newSid } : c))
-              activeSessionIdRef.current = newSid
-            }
+            if (sendChatId) noteContinuity(evt, sendChatId)
+            // The meter is not read from here: `context` events and history are its only sources.
+            if (onScreen) dispatchContext({ type: 'answered', at: now, ttlSec: evt.cache_ttl_sec })
           }
           // Spec-039: "rotation" SSE event is no longer emitted by the backend (auto-rotation
           // was removed). This block is a graceful no-op kept for backwards compatibility in
@@ -3714,7 +3413,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
               const withoutPlaceholder = last && last.role === 'assistant' && last.streaming
                 ? prev.slice(0, -1) : prev
               const tail = withoutPlaceholder[withoutPlaceholder.length - 1]
-              if (tail && tail.role === 'user') {
+              // A queued compaction has no bubble: the tail is an earlier turn's, not this one.
+              if (!compactSend && tail && tail.role === 'user') {
                 return [...withoutPlaceholder.slice(0, -1), { ...tail, queued: true }]
               }
               return withoutPlaceholder
@@ -3725,14 +3425,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
               .then(res => { if (projectIdRef.current === currentProjectId) setQueueItems(res.items) })
               .catch(() => {/* non-critical */})
             return
-          }
-
-          // First assistant output (any kind) clears the live compaction indicator.
-          if (isCompactingRef.current && (evt.type === 'text_delta' || evt.type === 'text' || evt.type === 'tool')) {
-            if (compactFallbackTimerRef.current !== null) { clearTimeout(compactFallbackTimerRef.current); compactFallbackTimerRef.current = null }
-            isCompactingRef.current = false
-            setIsCompacting(false)
-            setTimeout(() => setCompactToast(false), 4000)
           }
 
           setMessages(prev => {
@@ -3794,6 +3486,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                 // seq was a no-op — the turn stayed unstamped until a full reload.
                 return busDeadNow && applySeq()
                   ? finalizeStreamingWithMetrics(prev, evt as unknown as ChatEventResult, Date.now())
+                  : prev
+              case 'compact':
+              case 'compact_failed':
+                return busDeadNow && applySeq()
+                  ? placeCompactRow(prev, evt, { reopen: reopenAnswer, now: Date.now() })
                   : prev
               case 'error':
                 // Terminal + needs immediate feedback; bus 'error' re-finalize is a no-op.
@@ -3867,16 +3564,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         if (!gotResult && !gotError && (watchdogTripped || !ac.signal.aborted)) hydrateFromServer(() => false)
         // Spec-041 A2: drain via shared helper (also called from bus/poll paths).
         drainQueue()
-        // Ensure compaction indicator is cleared when the turn ends (covers error/abort paths).
-        if (isCompactingRef.current) {
-          if (compactFallbackTimerRef.current !== null) { clearTimeout(compactFallbackTimerRef.current); compactFallbackTimerRef.current = null }
-          isCompactingRef.current = false
-          setIsCompacting(false)
-          setTimeout(() => setCompactToast(false), 4000)
-        }
       }
     }
-  }, [input, projectId, streaming, rotating, run, onProjectsReload, attachments, thinkMode, ultracode, planMode, askMode, autoRotate, effectiveChatId, activeProvider, composerReady, applyGoalCommand]) // eslint-disable-line react-hooks/exhaustive-deps -- queue/hydration callbacks use live refs
+  }, [input, projectId, streaming, rotating, run, onProjectsReload, attachments, thinkMode, ultracode, planMode, askMode, effectiveChatId, activeProvider, compactSupported, composerReady, applyGoalCommand]) // eslint-disable-line react-hooks/exhaustive-deps -- queue/hydration callbacks use live refs
 
   // ── Inline "/" skill palette (derived state; the skill list is tiny, so recompute per render) ──
   // Open only while the whole input is a single leading-slash token ("/", "/lo", "/loop") — a space
@@ -3994,6 +3684,13 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         expected_revision: current?.runtime_revision ?? 0,
       })
       setChats(prev => prev.map(c => (c.id === chatId ? res.chat : c)))
+      // Another engine or model: its numbers are not these. Re-read history for the new reading,
+      // and only the reading — the feed stays as it is.
+      dispatchContext({ type: 'reset' })
+      const sid = isAdapterProvider(res.chat.provider) ? undefined : res.chat.session_id ?? undefined
+      api.sessionHistory(projectId, sid).then(h => {
+        if (effectiveChatIdRef.current === chatId) dispatchContext({ type: 'history', response: pickReading(h) })
+      }).catch(() => { /* the next turn's `context` event fills the meter */ })
       // A provider crossing starts a NEW thread on the other engine — its history store is
       // a different one (each provider keeps its own resume id) and no handoff summary is built yet
       // (spec-092 P2). Say so in the feed: an engine answering as if the chat began now,
@@ -4130,13 +3827,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     if (targetCaps && !targetCaps.ask_mode && askModeRef.current) handleAskModeChange(false)
     const ok = await applyRuntimePatch(patch)
     if (!ok) return
-    applyContext({})
-    setPrevContextTokens(null)
-    setContextWarnFromBackend(false)
-    setWarnDismissedAtTokens(null)
-    setLastTurnEndMs(null)
-    setLastCacheHitPct(null)
-    setLastFreshTokens(null)
     setSessionReloadKey(k => k + 1)
     let carried = false
     if (carry && draft.text.trim()) {
@@ -4159,7 +3849,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           : prev.filter(m => m.role === 'user' || m.role === 'assistant').length,
       },
     }])
-  }, [handoffDraft, applyRuntimePatch, applyContext, projectId]) // eslint-disable-line react-hooks/exhaustive-deps -- reads live refs
+  }, [handoffDraft, applyRuntimePatch, projectId]) // eslint-disable-line react-hooks/exhaustive-deps -- reads live refs
 
   // ─── spec-093: follow-default + publishing this chat to the shared pill ─────
   const runtimeChoicesRef = useRef<RuntimeChoice[]>([])
@@ -4268,6 +3958,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     setSubagents([])
     seenSubagentKeysRef.current = new Set()
     busActiveRef.current = false
+    dispatchContext({ type: 'idle' })
     setMessages(prev => finalizeStreaming(prev))
     // spec-080 C6: /stop cancels a parked plan approval server-side (CancelledError →
     // resolve cancelled), but that lands as an async bus event — clear the card
@@ -4316,6 +4007,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       const res = await api.chatSteer(projectId, fullText, effectiveChatId || undefined, msgId, true)
       const item = res.item
       if (item) setQueueItems(prev => [...prev, item])
+      if (isCompactCommand(fullText)) return
       // Mirror the ordinary steer-fallback bubble (see sendMessage's `!res.steered && res.item`
       // branch): render it as queued, not as a normal sent message — it is genuinely sitting
       // at the head of the queue, not running yet.
@@ -4330,14 +4022,43 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     }
   }
 
-  // A Claude chat compacts IN PLACE: the CLI's own `/compact` keeps the session and writes the
-  // summary with the working model over the whole context. Measured 2026-12-19 on five real
-  // compaction points, it kept 92% of the facts the next turns needed against 69% for a new
-  // session seeded with our handoff digest — the digest stays for switching engines.
-  function handleCompactNow() {
-    setResetModalOpen(false)
+  // Every engine compacts IN PLACE: `/compact` keeps the session and summarizes the earlier
+  // messages. Measured 2026-12-19 on five real Claude compaction points, it kept 92% of the facts
+  // the next turns needed against 69% for a new session seeded with our handoff digest.
+  function compactNow() {
     void sendMessage('/compact', { bare: true })
   }
+
+  const setChatEarlyCompact = useCallback((chatId: string, on: boolean) => {
+    setChats(prev => prev.map(c => c.id === chatId ? { ...c, early_compact: on } : c))
+  }, [])
+
+  const handleEarlyCompactChange = useCallback((on: boolean) => {
+    const chatId = effectiveChatIdRef.current
+    if (!chatId) return
+    setChatEarlyCompact(chatId, on)
+    api.patchChat(projectId, chatId, { early_compact: on }).catch(e => {
+      setChatEarlyCompact(chatId, !on)
+      setError(t['context.early_failed'].replace('{reason}', apiErrorMessage(e)))
+    })
+  }, [projectId, setChatEarlyCompact])
+
+  // The switch used to be a flag in this browser: hand a chat's "on" to its record, once.
+  const migratingRef = useRef(new Set<string>())
+  useEffect(() => {
+    let ids: string[] = []
+    try { ids = earlyCompactToMigrate(projectId, chats, localStorage) } catch { return }
+    for (const id of ids) {
+      const key = earlyCompactKey(projectId, id)
+      if (migratingRef.current.has(key)) continue
+      migratingRef.current.add(key)
+      api.patchChat(projectId, id, { early_compact: true }).then(res => {
+        if (res.chat.early_compact !== true) return  // not stored: keep the flag for a later load
+        localStorage.removeItem(key)
+        setChatEarlyCompact(id, true)
+      }).catch(() => { /* the flag stays; the next load tries again */ })
+    }
+  }, [projectId, chats, setChatEarlyCompact])
 
   // Shared reset handler — called after the unified confirm modal resolves.
   // spec-042: accepts handoff flag forwarded to POST /api/projects/{id}/rotate {handoff}.
@@ -4349,17 +4070,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     setRotatingKind(handoff ? 'handoff' : 'blank')
     // Immediately clear the stale session view so the UI is visibly responsive.
     clearFeed()
-    applyContext({ context_tokens: 0 })
-    setPrevContextTokens(null)
     try {
       const data = await api.rotate(projectId, handoff)
       if (data.reset) {
         // Backend confirmed a real eviction and fresh session start.
-        setPrevContextTokens(null)
-        setContextWarnFromBackend(false)
-        setWarnDismissedAtTokens(null)
-        setLastCacheHitPct(null)
-        setLastFreshTokens(null)
+        dispatchContext({ type: 'reset' })
         const toastMsg = data.handoff
           ? 'New session — prior context will be handed off'
           : t['chat.reset_done']
@@ -4388,8 +4103,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         void hydrateFromServer(() => false)
       }
     } catch (e: unknown) {
-      const reason = e instanceof Error ? e.message : String(e)
-      setRotateToast(t['chat.reset_failed'].replace('{reason}', reason))
+      // A handoff that cannot be prepared is refused (409) with nothing changed: say why.
+      setRotateToast(t['chat.reset_failed'].replace('{reason}', apiErrorMessage(e)))
       // Restore history so the user can see the pre-reset messages again.
       let cancelled = false
       hydrateFromServer(() => cancelled)
@@ -4563,14 +4278,14 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           //   - "prompt_too_long" — official API error code
           //   - "prompt is too long" — human-readable message variant
           //   - "context_length_exceeded" — alternative code seen on some models
-          // Secondary heuristic: context ≥ 195K at the time of error (catches cases
-          // where the exact string is different but the wall is clearly the cause).
+          // Secondary heuristic: a measured context at 95% of the window at the time of error
+          // (catches cases where the string differs but the wall is clearly the cause).
           const errLow = msg.error.toLowerCase()
           const isWallError = (
             errLow.includes('prompt_too_long') ||
             errLow.includes('prompt is too long') ||
             errLow.includes('context_length_exceeded') ||
-            (contextWindow != null && contextTokens != null && contextTokens >= contextWindow * 0.95)
+            (meterView(chatContext.reading).percent ?? 0) >= 95
           )
           if (isWallError) {
             return (
@@ -4651,12 +4366,38 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     )
   }
 
+  const turnRunning = streaming || run != null || compaction != null
+  const meterLevel = meterView(chatContext.reading).level
+  const cacheTtlMs = chatContext.cacheTtlSec ? chatContext.cacheTtlSec * 1000 : null
+  const banner = bannerDismissed(chatContext.reading, chatContext.dismissedAt)
+    ? null : bannerText(chatContext.reading, engineName, { local: isLocalChat })
+  // One meter: in the session bar on a desktop, in the composer on a phone.
+  const meter = (
+    <ContextMeter
+      phone={isMobile}
+      hasMessages={messages.length > 0}
+      reading={chatContext.reading}
+      engine={engineName}
+      sinceLastAnswer={sinceLastAnswer(chatContext)}
+      lastAnswerAt={chatContext.lastAnswerAt}
+      cacheTtlSec={chatContext.cacheTtlSec}
+      running={turnRunning}
+      compactSupported={compactSupported}
+      earlySupported={earlySupported}
+      earlyCompact={!!activeChat?.early_compact}
+      onCompactNow={compactNow}
+      onEarlyCompactChange={handleEarlyCompactChange}
+      onRecap={() => sendMessage(t['context.recap_prompt'], { bare: true })}
+      onNewSession={() => setResetModalOpen(true)}
+    />
+  )
+
   return (
     <div className="chat-wrap" onPointerDownCapture={claimPill} onFocusCapture={claimPill}>
       {/* Spec-045: merged toolbar — chat tabs (left) + session controls + right cluster in ONE row.
-          Layout: [tab…] [+]  [↺] [◉ session ▾]  ·(auto)·  [▬ ctx] [♨️ cache] [◆ model ▾] [🧠 think] [⟩]
+          Layout: [tab…] [+]  [↺] [◉ session ▾]  ·(auto)·  [▬ context] [◆ model · think ▾] [⟩]
           The ⟩ collapse button renders only when onToggleCollapse is provided (desktop-split). */}
-      <div className={`chat-session-bar${isMobile && chromeCollapsed ? ' collapsed' : ''}${liveContext && !isMobile ? ' with-live-context' : ''}`}>
+      <div className={`chat-session-bar${isMobile && chromeCollapsed ? ' collapsed' : ''}`}>
         <div className="chat-session-nav">
         {/* Left: chat tabs inline — shown while SHOW_MULTICHAT_UI is true (see its declaration). */}
         {SHOW_MULTICHAT_UI && (<>
@@ -4752,8 +4493,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         {/* Left group: single reset + session selector, grouped together. */}
         <div className="chat-session-left">
           {(() => {
-            const isProminent = tokens >= contextWarnAt
-            const isRed = tokens >= contextWarnRed
+            const isProminent = meterLevel !== 'ok'
+            const isRed = meterLevel === 'red'
             const wrapBtnStyle: React.CSSProperties = isProminent
               ? {
                   fontSize: 13, lineHeight: 1, padding: '7px 14px', cursor: rotating ? 'wait' : 'pointer',
@@ -4773,7 +4514,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                 className="btn btn-sm chat-session-reset"
                 style={wrapBtnStyle}
                 disabled={rotating || streaming}
-                title={resetTip}
+                title={t['chat.reset_session_tip']}
                 onClick={() => setResetModalOpen(true)}
                 aria-label={t['chat.reset_session_btn']}
               >
@@ -4790,120 +4531,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           />
         </div>
         </div>
-        {/* Right group: context health + cache badge + model + think + collapse.
+        {/* Right group: context meter + model + think + collapse.
             margin-left:auto (on .chat-session-right) pushes it to the right edge. */}
         <div className="chat-session-right">
-          {/* Session health — context "used / max" + progress bar + cache badge.
-              Desktop only: on mobile this lives in the composer bar (.composer-meta). */}
-          {!isMobile && messages.length > 0 && (() => {
-            const tokenColor =
-              tokens >= contextWarnRed ? 'var(--red)' :
-              tokens >= contextWarnAt  ? 'var(--yellow)' :
-              'var(--text2)'
-            const barColor = liveContext && tokens >= contextWarnAt ? tokenColor :
-              fillFrac >= 0.95 ? 'var(--red)' :
-              fillFrac >= 0.75 ? 'var(--yellow)' :
-              'var(--green)'
-
-            const lastAssistantMetrics = [...messages].reverse().find(
-              m => m.role === 'assistant' && m.metrics != null
-            )?.metrics
-
-            const utilization = lastAssistantMetrics?.utilization ?? null
-            const deltaTokens = !liveContext && measured && prevContextTokens != null ? tokens - prevContextTokens : null
-            const deltaLabel = deltaTokens != null && deltaTokens !== 0
-              ? `${deltaTokens > 0 ? '+' : '−'}${formatTokens(Math.abs(deltaTokens))}`
-              : null
-
-            const isCacheRunning = run != null
-            let cacheIsWarm = false
-            let cacheRemainingSec = 0
-            if (isCacheRunning) {
-              cacheIsWarm = true
-            } else if (lastTurnEndMs !== null) {
-              cacheRemainingSec = Math.max(0, (CACHE_TTL_MS - (Date.now() - lastTurnEndMs)) / 1000)
-              cacheIsWarm = cacheRemainingSec > 0
-            }
-            const effectiveCacheHitPct = lastAssistantMetrics?.cache_hit_pct ?? lastCacheHitPct
-            if (!isCacheRunning && effectiveCacheHitPct != null && effectiveCacheHitPct < CACHE_COLD_PCT) {
-              cacheIsWarm = false
-            }
-            const hasCacheInfo = lastTurnEndMs !== null || lastCacheHitPct != null || lastAssistantMetrics != null
-            const cacheLine = liveContext || !hasCacheInfo
-              ? null
-              : isCacheRunning
-                ? t['chat.session_bar_cache_running']
-                : cacheIsWarm
-                  ? t['chat.session_bar_cache_warm']
-                      .replace('{remaining}', fmtCountdown(cacheRemainingSec))
-                      .replace('{pct}', effectiveCacheHitPct != null ? `${Math.round(effectiveCacheHitPct)}%` : '—')
-                  : t['chat.session_bar_cache_cold']
-
-            const tokenTipLines: string[] = [
-              contextTitle,
-              t['chat.session_bar_messages'].replace('{n}', messages.length.toLocaleString('en')),
-            ]
-            if (deltaLabel != null) {
-              tokenTipLines.push(t['chat.session_bar_delta'].replace('{delta}', deltaLabel))
-            }
-            if (cacheLine != null) {
-              tokenTipLines.push(cacheLine)
-            }
-            const effectiveFreshTokens = lastAssistantMetrics?.fresh_tokens ?? lastFreshTokens
-            if (effectiveFreshTokens != null && effectiveCacheHitPct != null && effectiveCacheHitPct > 0) {
-              const freshK = formatTokens(effectiveFreshTokens)
-              const hitPct = Math.round(effectiveCacheHitPct)
-              tokenTipLines.push(
-                `⚙ Cost: ~${freshK} fresh (×1.0) · ${hitPct}% cached (×0.10) — warm sessions are cheap`
-              )
-            } else if (effectiveFreshTokens != null && effectiveCacheHitPct === 0) {
-              const freshK = formatTokens(effectiveFreshTokens)
-              tokenTipLines.push(
-                `⚙ Cost: ${freshK} fresh tokens — cache cold, this turn billed at full price`
-              )
-            }
-            if (utilization != null) {
-              tokenTipLines.push(t['chat.session_bar_util'].replace('{pct}', String(utilization)))
-            }
-            const tokenTip = tokenTipLines.join('\n')
-
-            return (
-              <span className="chat-session-health" style={{
-                display: 'inline-flex', alignItems: 'center', gap: 6,
-                fontSize: 12, whiteSpace: 'nowrap', flexShrink: 0,
-              }}>
-                <span
-                  title={tokenTip}
-                  style={{
-                    display: 'inline-block', width: 40, height: 5,
-                    background: 'var(--border, #374151)', borderRadius: 3,
-                    overflow: 'hidden', cursor: 'default', flexShrink: 0,
-                  }}
-                >
-                  <span style={{
-                    display: 'block', height: '100%',
-                    width: `${Math.round(fillFrac * 100)}%`,
-                    background: barColor,
-                    borderRadius: 3,
-                    transition: 'width 0.3s, background 0.3s',
-                  }} />
-                </span>
-                <span style={{ color: tokenColor, cursor: 'default' }} title={tokenTip}>
-                  {contextLabel}
-                  <span style={{ color: 'var(--text2)' }}> / {contextMax}</span>
-                  {contextPercent && ` · ${contextPercent}`}
-                </span>
-                {!liveContext && hasCacheInfo && (
-                  <CacheCountdownBadge
-                    lastTurnEndMs={lastTurnEndMs}
-                    lastCacheHitPct={lastCacheHitPct}
-                    lastAssistantMetrics={lastAssistantMetrics}
-                    isRunning={run != null}
-                  />
-                )}
-              </span>
-            )
-          })()}
+          {!isMobile && meter}
           {/* Combined model + thinking pill — desktop top bar (mobile renders the same
               control in the composer bar). One popover to pick both; menu opens downward. */}
           {!isMobile && (
@@ -4987,7 +4618,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             return <SessionBreakRow key={msg.id} prev={msg.sessionBreak.prev} />
           }
           if (msg.role === 'compact') {
-            return <CompactRow key={msg.id} summary={msg.text} ts={msg.ts} />
+            return (
+              <CompactRow key={msg.id} info={msg.compaction} summary={msg.text}
+                          when={msg.ts != null ? fmtStamp(msg.ts) : null} renderSummary={renderSummary} />
+            )
           }
           // Model fallback strip — slim system row shown when backend silently degrades the model.
           // Live-only (not replayed from history); disappears on reload.
@@ -5170,7 +4804,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             // spec-098 P4: "Forget from here" - only on a settled reply of the CURRENT session whose
             // turn the server has a mark for (see lib/forget.forgetAnchorFor).
             const forgetAnchor = canForgetTurn(providerRegistry, activeProvider) && effectiveChatId
-              ? forgetAnchorFor(feedMessages, idx, forgetFromMs) : null
+              && !inCompactTurn(feedMessages, idx) ? forgetAnchorFor(feedMessages, idx, forgetFromMs) : null
             return (
               <React.Fragment key={msg.id}>
               {groupDayLabel && (
@@ -5220,13 +4854,14 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
 
           // From here on only role === 'user' remains (assistant/board/model_fallback
           // all returned above).
-          // Spec-022/033: cold-start divider — gap between prev assistant turn end and this user msg
+          // Spec-022/033: cold-start divider — a pause longer than the cache TTL the engine reported
           const prevMsg = idx > 0 ? feedMessages[idx - 1] : null
           const showColdDivider = (
+            cacheTtlMs != null &&
             msg.ts != null &&
             prevMsg?.ts != null &&
             prevMsg.role !== 'session_break' &&  // a new session starts cold anyway; the marker says so
-            (msg.ts - prevMsg.ts) > CACHE_TTL_MS
+            (msg.ts - prevMsg.ts) > cacheTtlMs
           )
           // spec-088: full date above the first message of a new calendar day.
           const userDayLabel = daySepLabel(feedMessages, idx, msg.ts)
@@ -5365,22 +5000,15 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         )}
         {/* Compact run status bar (owns its own tick so the message list doesn't re-render
             every second). Sub-agents fold into its expandable disclosure; Stop is in the composer. */}
-        {run && (
+        {(run || compaction) && (
           <RunStatusBar
-            run={run}
+            run={run ?? { startedAt: compaction?.startedAt ?? Date.now(), lastEventAt: Date.now(), currentTool: null, source: 'bg' }}
+            compaction={compaction}
             serverStartedAt={serverStartedAt}
             queueLen={queueItems.length}
             subagents={subagents}
             monitorCount={monitors.filter(m => m.status === 'running').length}
           />
-        )}
-        {/* Live compaction indicator — shown while native auto-compact is running (can be 30–60s).
-            Non-blocking inline row using existing .chat-status-bar + .att-spinner classes. */}
-        {isCompacting && !run && (
-          <div className="chat-status-bar" style={{ margin: '0 0 4px 0' }}>
-            <span className="att-spinner" />
-            <span>{t['chat.compacting_inprogress']}</span>
-          </div>
         )}
         {/* Card b6f5cc: background-task monitors (shells / Monitor / Workflow tasks). */}
         <MonitorsPanel monitors={monitors} onDismiss={dismissMonitor} projectId={projectId} />
@@ -5397,77 +5025,18 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             onClose={() => setShowSkills(false)}
           />
         )}
-        {/* Claude warns about cost, Codex about capacity. A local chat uses colour only. */}
-        {(() => {
-          if (isLocalChat) return null
-          const warnTokens = tokens
-          const YELLOW_THRESHOLD = contextWarnAt
-          const RED_THRESHOLD = contextWarnRed
-          const isRed    = warnTokens >= RED_THRESHOLD
-          const isYellow = warnTokens >= YELLOW_THRESHOLD && !isRed
-          // Trigger: backend one-shot flag (first crossing) OR persistent token-count check.
-          const shouldWarn = (!liveContext && contextWarnFromBackend) || isYellow || isRed
-          if (!shouldWarn) return null
-          // Dismiss gate: the ✕ works in BOTH tiers. Re-arm when tokens climb materially or
-          // first cross from yellow into the red tier after being dismissed in yellow.
-          if (warnDismissedAtTokens !== null) {
-            const grewMaterially = warnTokens >= warnDismissedAtTokens + 20_000
-            const newlyRed = isRed && warnDismissedAtTokens < RED_THRESHOLD
-            if (!grewMaterially && !newlyRed) return null
-          }
-          const nK = Math.round(warnTokens / 1000)
-          const bannerColor = isRed
-            ? 'var(--red)'
-            : 'var(--yellow)'
-          const bannerBg = isRed
-            ? 'rgba(239,68,68,0.08)'
-            : 'rgba(234,179,8,0.08)'
-          const bannerText = liveContext
-            ? `${contextPercent} of context used. ${providerLabel(activeProvider)} will compact earlier messages automatically and keep this thread.`
-            : isRed
-            ? t['chat.ctx_warn_critical'].replace('{nK}', String(nK))
-            : t['chat.ctx_warn_approaching'].replace('{nK}', String(nK))
-          return (
-            <div style={{
-              display: 'flex', alignItems: 'center', gap: 8,
-              padding: '6px 10px',
-              background: bannerBg,
-              border: `1px solid ${bannerColor}`,
-              borderRadius: 6,
-              fontSize: 12,
-              color: bannerColor,
-              margin: '4px 0',
-              flexShrink: 0,
-            }}>
-              <span style={{ flex: 1, lineHeight: 1.4 }}>{bannerText}</span>
-              <button
-                style={{
-                  fontSize: 11, padding: '2px 7px', cursor: rotating ? 'wait' : 'pointer',
-                  background: 'transparent', border: `1px solid ${bannerColor}`,
-                  borderRadius: 4, color: bannerColor, fontWeight: 600, whiteSpace: 'nowrap',
-                  flexShrink: 0,
-                }}
-                disabled={rotating || streaming}
-                title={resetTip}
-                onClick={() => setResetModalOpen(true)}
-              >
-                {rotating ? '…' : t['chat.reset_session_btn']}
-              </button>
-              <button
-                style={{
-                  fontSize: 13, padding: '0 4px', cursor: 'pointer',
-                  background: 'transparent', border: 'none',
-                  color: bannerColor, lineHeight: 1, flexShrink: 0,
-                }}
-                title="Dismiss warning"
-                aria-label="Dismiss context warning"
-                onClick={() => setWarnDismissedAtTokens(warnTokens)}
-              >
-                ✕
-              </button>
-            </div>
-          )
-        })()}
+        {/* One warning: cost or capacity, as the reading says. A local chat uses colour only. */}
+        {banner && (
+          <ContextBanner
+            text={banner}
+            level={meterLevel}
+            disabledReason={compactDisabledReason({
+              running: turnRunning || rotating, tokens: chatContext.reading.context_tokens, supported: compactSupported,
+            })}
+            onCompact={compactNow}
+            onDismiss={() => dispatchContext({ type: 'dismiss' })}
+          />
+        )}
         {/* Server-backed message queue panel — visible when messages are queued while agent runs.
             Survives page reload via GET /api/projects/{id}/chat/queue hydration on mount.
             Card 87e7cd: deferred (after-reset / scheduled) runs are surfaced in the SAME strip
@@ -5756,7 +5325,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             Same visual family as the context-warning banner above (inline styles, yellow
             accent, dismiss ✕). Self-resetting: any edit to the composer, or the turn going
             idle, makes the banner reappear/disappear on its own. */}
-        {(streaming || run != null) && isLocalCliCommand(input) && input.trim() !== urgentDismissedText && (() => {
+        {(streaming || run != null) && offersUrgent(input, engineCommands) && input.trim() !== urgentDismissedText && (() => {
           const trimmed = input.trim()
           const preview = trimmed.length > 40 ? `${trimmed.slice(0, 40)}…` : trimmed
           return (
@@ -5850,17 +5419,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                       disabled={!input.trim() || deferAfterResetBusy}
                       onClick={() => { handleDeferAfterReset() }}
                     ><Clock size={14} />{t['chat.tools_menu_defer']}</button>
-                    {/* Auto-rotate toggle (T3) */}
-                    <div className="composer-tools-menu-sep" />
-                    <button
-                      className={`composer-tools-menu-item composer-tools-menu-toggle${autoRotate ? ' active' : ''}`}
-                      onClick={() => { handleAutoRotateChange(!autoRotate) }}
-                      title={t['chat.autorotate_hint']}
-                    >
-                      <span style={{ flex: '1 1 auto', textAlign: 'left' }}>{t['chat.autorotate_toggle'].replace('{at}', formatTokens(contextRotateAt))}</span>
-                      <span className="composer-tools-toggle-state">{autoRotate ? 'ON' : 'OFF'}</span>
-                    </button>
-                    <div className="composer-tools-menu-hint">{t['chat.autorotate_hint']}</div>
                   </div>
                 )}
               </div>
@@ -5895,36 +5453,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             )}
             {/* Card 87e7cd: pending deferred runs now surface in the queue strip above the
                 composer (unified with queued messages), not behind a small clock+count chip. */}
-            {/* Mobile session-state cluster: context icon + rate-limit + model + think.
+            {/* Mobile session-state cluster: context meter + rate-limit + model + think.
                 On desktop these live in the top session bar (see !isMobile gates). */}
             {isMobile && (
               <div className="composer-meta">
-                {(() => {
-                  const color = tokens >= contextWarnRed ? 'var(--red)' : tokens >= contextWarnAt ? 'var(--yellow)' : 'var(--green)'
-                  const warm = run != null || (lastTurnEndMs != null && (Date.now() - lastTurnEndMs) < CACHE_TTL_MS)
-                  return (
-                    <span className="composer-meta-ctx-wrap">
-                      <button
-                        type="button"
-                        className="composer-meta-ctx"
-                        style={{ color }}
-                        title={liveContext ? contextTitle : `Context ${contextLabel} / ${contextMax} · cache ${warm ? 'warm' : 'cold'}`}
-                        onClick={() => setCtxOpen(o => !o)}
-                      >
-                        {!liveContext && (warm ? <Flame size={15} /> : <Snowflake size={15} />)}
-                        <span className="composer-meta-ctx-num">{contextPercent || contextLabel}</span>
-                      </button>
-                      {ctxOpen && (
-                        <div className={`composer-meta-popover${liveContext ? ' live-context' : ''}`} onClick={() => setCtxOpen(false)}>
-                          <div>Context: {contextLabel} / {contextMax}</div>
-                          <div style={{ color: 'var(--text2)' }}>{liveContext
-                            ? freeTokens ? `${tokens.toLocaleString('en')} tokens used · ${freeTokens} free` : contextTitle
-                            : `Cache: ${warm ? 'warm' : 'cold'}`}</div>
-                        </div>
-                      )}
-                    </span>
-                  )
-                })()}
+                {meter}
                 <LoadMeter compact />
                 <UsageBadge compact />
                 <ModelThinkButton
@@ -6239,63 +5772,21 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         </div>
       )}
 
-      {/* spec-042: Unified reset-confirm modal — two choices + cancel.
-          Opened by every ↺ entry point (toolbar, wall-error button, context banner). */}
+      {/* spec-042/102: compact or start over — the same three choices on every engine.
+          Opened by every ↺ entry point (toolbar, wall-error button, the meter's panel). */}
       {resetModalOpen && (
-        <Modal onClose={() => setResetModalOpen(false)}>
-          <ModalHead title={activeProvider === 'claude' ? t['chat.reset_modal_title_claude'] : 'New session'} onClose={() => setResetModalOpen(false)} />
-          <div className="run-modal-body">
-            <p style={{ margin: '0 0 16px', fontSize: 13, color: 'var(--text2)', lineHeight: 1.5 }}>
-              {activeProvider === 'claude' ? t['chat.reset_modal_lead_claude'] : liveContext
-                ? 'Codex automatically compacts long conversations in the same thread. Both options below start a new thread. You can still scroll back to this one.'
-                : 'Choose how to start the next session:'}
-            </p>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 20 }}>
-              {activeProvider === 'claude' ? (
-                <button
-                  className="btn btn-primary"
-                  style={{ justifyContent: 'flex-start', textAlign: 'left', padding: '10px 14px' }}
-                  onClick={handleCompactNow}
-                  // Nothing to compact in a chat with no session yet — and its first prompt gets the
-                  // context pack / a handoff prepended, which would turn /compact into plain text.
-                  disabled={rotating || streaming || run != null || !activeChat?.session_id}
-                  data-testid="reset-modal-compact"
-                >
-                  <strong>{t['chat.compact_now']}</strong>
-                  <span style={{ display: 'block', fontWeight: 400, fontSize: 11, marginTop: 2, opacity: 0.8 }}>
-                    {t['chat.compact_now_hint']}
-                  </span>
-                </button>
-              ) : (
-                <button
-                  className="btn btn-primary"
-                  style={{ justifyContent: 'flex-start', textAlign: 'left', padding: '10px 14px' }}
-                  onClick={() => handleRotate(true)}
-                  disabled={rotating}
-                >
-                  <strong>New session + handoff</strong>
-                  <span style={{ display: 'block', fontWeight: 400, fontSize: 11, marginTop: 2, opacity: 0.8 }}>
-                    Cardloop adds a short digest of recent messages to your next prompt.
-                  </span>
-                </button>
-              )}
-              <button
-                className="btn btn-secondary"
-                style={{ justifyContent: 'flex-start', textAlign: 'left', padding: '10px 14px' }}
-                onClick={() => handleRotate(false)}
-                disabled={rotating}
-              >
-                <strong>New session (blank)</strong>
-                <span style={{ display: 'block', fontWeight: 400, fontSize: 11, marginTop: 2, opacity: 0.8 }}>
-                  Fresh start with no prior context carried over.
-                </span>
-              </button>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button className="btn btn-secondary" onClick={() => setResetModalOpen(false)}>Cancel</button>
-            </div>
-          </div>
-        </Modal>
+        <SessionDialog
+          engine={engineName}
+          tokens={chatContext.reading.context_tokens ?? null}
+          running={turnRunning}
+          busy={rotating}
+          local={isLocalChat}
+          compactSupported={compactSupported}
+          onCompact={() => { setResetModalOpen(false); compactNow() }}
+          onHandoff={() => handleRotate(true)}
+          onBlank={() => handleRotate(false)}
+          onClose={() => setResetModalOpen(false)}
+        />
       )}
 
       {/* Spec-021/039: Manual reset toast */}
@@ -6353,43 +5844,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         </div>
       )}
 
-      {/* Spec-039: Auto-compact toast — one slot, two states:
-          - isCompacting=true  → in-progress: spinner + compacting text, neutral border
-          - isCompacting=false → done: ✦ + done text, green border (auto-dismisses after 4s) */}
-      {compactToast && (
-        <div style={{
-          position: 'fixed',
-          bottom: deferToast ? 120 : rotateToast ? 72 : 24,
-          right: 24,
-          padding: '10px 18px', background: 'var(--bg-card)',
-          border: isCompacting ? '1px solid var(--border2)' : '1px solid var(--green)',
-          borderRadius: 8,
-          fontSize: 13, zIndex: 9999,
-          color: isCompacting ? 'var(--text2)' : 'var(--green)',
-          display: 'flex', alignItems: 'center', gap: 8,
-        }}>
-          {isCompacting
-            ? <><span className="att-spinner" />{t['chat.compacting_inprogress']}</>
-            : <>✦ {t['chat.compact_toast']}</>
-          }
-        </div>
-      )}
-      {/* Auto-rotation toast — session crossed the cost cap and was reset with a handoff. */}
-      {autoRotatedToast && (
-        <div style={{
-          position: 'fixed',
-          bottom: deferToast ? 168 : compactToast ? 120 : rotateToast ? 72 : 24,
-          right: 24,
-          padding: '10px 18px', background: 'var(--bg-card)',
-          border: '1px solid var(--blue, var(--border2))',
-          borderRadius: 8,
-          fontSize: 13, zIndex: 9999,
-          color: 'var(--text)',
-          display: 'flex', alignItems: 'center', gap: 8,
-        }}>
-          ↻ {t['chat.auto_rotate_toast']}
-        </div>
-      )}
     </div>
   )
 }

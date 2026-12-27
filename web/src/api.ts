@@ -512,6 +512,8 @@ export const api = {
       account?: string | null
       codex_account?: string | null
       expected_revision?: number
+      /** spec-102: compact after an answer, once the context passes the early point. */
+      early_compact?: boolean
     },
   ) =>
     apiFetch<{ active: string; chat: import('./types').Chat }>(

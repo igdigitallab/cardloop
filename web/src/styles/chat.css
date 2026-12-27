@@ -139,7 +139,7 @@
 }
 
 /* ── C2: Session selector bar (spec-045: merged with chat-tabs-strip) ── */
-/* This single row contains: [tabs] [+] [sep] [↺] [session▾] ···(auto)··· [ctx][cache][model][think][⟩] */
+/* This row contains: [tabs] [+] [sep] [↺] [session▾] ···(auto)··· [meter][model·think][⟩] */
 .chat-session-bar {
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
@@ -161,35 +161,30 @@
 }
 .chat-session-bar::-webkit-scrollbar { display: none; }
 
-/* On a narrow desktop split, keep the meter in view below the scrollable chat tabs. */
+/* On a narrow desktop split, keep the meter in view below the scrollable chat tabs. The phone
+   bar stays one row: its meter lives in the composer. */
 .chat-session-nav { display: contents; }
-.chat-session-bar.with-live-context { flex-wrap: wrap; }
-.with-live-context .chat-session-nav {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.with-live-context .chat-session-right {
-  max-width: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
+@media (min-width: 769px) {
+  .chat-session-bar { flex-wrap: wrap; }
+  .chat-session-nav {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .chat-session-right {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
 }
 
 /* Prevent any direct child of the session bar from shrinking to nothing —
    each control must stay at its natural width; the bar scrolls instead. */
 .chat-session-bar > * {
   flex-shrink: 0;
-}
-
-/* Session health inline group: may shrink slightly to give room to other items,
-   but never below its minimum readable width. */
-.chat-session-health {
-  flex-shrink: 1;
-  min-width: 0;
-  white-space: nowrap;
 }
 
 /* Reset / action buttons inside the session bar must not wrap their label. */
@@ -216,7 +211,7 @@
 }
 
 /* Compact session-state cluster inside the composer bar — rendered by ChatTab only
-   on a narrow viewport. Holds the glanceable state: context icon + rate-limit + model
+   on a narrow viewport. Holds the glanceable state: context meter + rate-limit + model
    (+ think). On desktop these live in the top session bar instead. */
 .composer-meta {
   display: flex;
@@ -224,22 +219,6 @@
   gap: 6px;
   /* No margin-left:auto — the cluster sits just after the tool icons (left); the Send
      button (its own margin-left:auto) stays at the far right. Avoids the right-jam. */
-}
-.composer-meta-ctx-wrap { position: relative; display: inline-flex; }
-.composer-meta-ctx {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  background: transparent;
-  border: none;
-  padding: 2px;
-  cursor: pointer;
-  line-height: 1;
-}
-.composer-meta-ctx-num {
-  font-size: 11px;
-  font-family: var(--mono);
-  font-weight: 500;
 }
 .composer-meta .usage-badge-wrap { border-left: none; padding: 0; }
 /* Compact (mobile) rate-limit breakdown opens UPWARD — the chip sits at screen bottom.
@@ -308,26 +287,6 @@
   letter-spacing: 0.04em;
   color: var(--text3);
   padding: 6px 8px 2px;
-}
-
-.composer-meta-popover {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  right: 0;
-  background: var(--bg2);
-  border: 1px solid var(--border2);
-  border-radius: var(--radius-md);
-  padding: 8px 10px;
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: nowrap;
-  z-index: 50;
-}
-.composer-meta-popover.live-context {
-  left: -2rem;
-  right: auto;
-  width: min(222px, 60vw);
-  white-space: normal;
 }
 
 /* Model selector in the chat header */
@@ -1278,8 +1237,10 @@
   font-size: 11px; color: var(--text2);
 }
 .chat-runbar-agent-row { display: flex; align-items: center; gap: 6px; }
-.chat-runbar-agent-desc { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-runbar-agent-name { display: flex; flex: 1 1 auto; min-width: 0; gap: 4px; }
+.chat-runbar-agent-desc { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-runbar-agent-tool { color: var(--text3); font-style: italic; flex-shrink: 0; }
+.chat-runbar-agent-size { flex-shrink: 0; color: var(--text3); font-variant-numeric: tabular-nums; }
 /* spec-085 Phase 3: sub-agent live transcript peek (forwarded text blocks) */
 .chat-runbar-agent-row.has-transcript { cursor: pointer; }
 .chat-runbar-agent-row.has-transcript:hover .chat-runbar-agent-desc { color: var(--text1); }
@@ -1442,27 +1403,6 @@
 .composer-tools-menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
 .composer-tools-menu-item.active { background: var(--bg3); }
 .composer-tools-menu-item svg { flex: 0 0 auto; color: var(--text3); }
-.composer-tools-menu-sep { height: 1px; background: var(--border); margin: 4px 0; }
-.composer-tools-menu-toggle { justify-content: space-between; }
-.composer-tools-toggle-state {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text3);
-  padding: 1px 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-}
-.composer-tools-menu-toggle.active .composer-tools-toggle-state {
-  color: var(--green);
-  border-color: var(--green);
-}
-.composer-tools-menu-hint {
-  font-size: 11px;
-  color: var(--text3);
-  padding: 4px 10px 6px;
-  line-height: 1.4;
-}
-
 /* Unified focus-visible ring */
 .chat-tool-btn:focus-visible,
 .chat-stop-btn:focus-visible,

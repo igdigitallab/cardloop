@@ -10,6 +10,8 @@ import { api } from '../api'
 import { TimelineEvent, RichTool } from '../types'
 import { Spinner } from '../components/Spinner'
 import { useProjectActivity } from '../hooks/useProjectActivity'
+import { timelineCompactionText } from '../lib/compaction'
+import { providerLabel } from '../lib/providers'
 import { t } from '../i18n'
 
 interface Props {
@@ -34,7 +36,7 @@ function kindIcon(evt: TimelineEvent): string {
 
 // ── Session-rotation row: human-readable "when & why" ─────────────────────────
 function rotationDescription(evt: TimelineEvent): string {
-  const fmtK = (n?: number) => (n ? `${Math.round(n / 1000)}K` : '—')
+  const fmtK = (n?: number | null) => (n ? `${Math.round(n / 1000)}K` : '—')
   // Historical 'auto_rotated' records predate the `trigger` field — treat them as auto.
   const isAuto = evt.kind === 'auto_rotated' || evt.trigger === 'auto'
   const base = isAuto
@@ -78,11 +80,8 @@ function eventDescription(evt: TimelineEvent): string {
     case 'session_rotated':
     case 'auto_rotated':
       return rotationDescription(evt)
-    case 'session_compacted': {
-      const fmtK = (n?: number | null) => (n ? `${Math.round(n / 1000)}K` : '—')
-      return (evt.trigger === 'manual' ? t['timeline.event_compacted_manual'] : t['timeline.event_compacted_auto'])
-        .replace('{pre}', fmtK(evt.pre_tokens)).replace('{post}', fmtK(evt.post_tokens))
-    }
+    case 'session_compacted':
+      return timelineCompactionText(evt, providerLabel(evt.provider))
     default:
       return evt.kind
   }
