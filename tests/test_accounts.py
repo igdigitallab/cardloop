@@ -259,6 +259,25 @@ def test_the_first_slot_of_a_shared_login_keeps_its_own_row(acct):
     assert _twins(acct) == {"main": "", "a-team": "", "b-team": "a-team"}
 
 
+def test_a_shell_inside_a_work_chat_does_not_take_work_for_main(acct, monkeypatch):
+    """The cockpit hands a chat on `work` CLAUDE_CONFIG_DIR=<work dir>. `doctor` run by that chat's agent
+    read the variable as "main lives here", compared the slot with itself and reported two slots on
+    one login (2026-12-27)."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    main_dir = acct.main_config_dir()
+    _signed_in_as(acct, "main", "person-1", "org-personal")
+    _slot(acct, "work", "person-2", "org-team")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", acct.config_dir("work"))
+    assert acct.main_config_dir() == main_dir
+    assert _twins(acct) == {"main": "", "work": ""}
+
+
+def test_an_operators_own_config_dir_is_still_main(acct, monkeypatch, tmp_path):
+    _slot(acct, "work")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "elsewhere"))
+    assert acct.main_config_dir() == tmp_path / "elsewhere"
+
+
 # ── 5. the live-client fingerprint must move with the account ──────────────────────────────
 
 def test_account_changes_the_live_client_fingerprint():

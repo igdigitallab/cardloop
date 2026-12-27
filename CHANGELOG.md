@@ -18,6 +18,8 @@ Versions follow semver-like conventions (0.x while the project is under active d
   approves whoever is signed in to the browser, and says so when it happened. `doctor` and
   `claude-acct check` report it too.
 - After signing an account in again the menu drops the numbers cached for the previous login.
+- `doctor` and `claude-acct`, run by an agent whose chat is on an extra subscription, no longer take that
+  subscription for `main` and report two slots on one login.
 - Codex: a used-up week is no longer hidden behind the 5-hour window, and an empty top-up wallet is not
   an alarm while the plan still serves.
 

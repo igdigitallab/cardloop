@@ -54,8 +54,16 @@ def accounts_root() -> Path:
 
 
 def main_config_dir() -> Path:
-    """The config dir account `main` uses — CLAUDE_CONFIG_DIR if the operator set one, else ~/.claude."""
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
+    """The config dir account `main` uses — CLAUDE_CONFIG_DIR if the operator set one, else ~/.claude.
+
+    A chat on an extra account carries that account's dir in the same variable, and its shell hands it to
+    `doctor` and `claude-acct`. That dir is the extra account, never `main`."""
+    own = Path.home() / ".claude"
+    env = os.environ.get("CLAUDE_CONFIG_DIR")
+    if not env:
+        return own
+    extra = {Path(rec["config_dir"]).resolve() for rec in load_state()["accounts"].values()}
+    return own if Path(env).resolve() in extra else Path(env)
 
 
 def _state_path() -> Path:
