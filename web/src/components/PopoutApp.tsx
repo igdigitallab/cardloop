@@ -19,6 +19,7 @@ import { ProjectActivityProvider } from '../hooks/useProjectActivity'
 import { Spinner } from './Spinner'
 import { UsageBadge } from './UsageBadge'
 import { AccountLoginHost } from './AccountLoginDialog'
+import { SubscriptionsHost } from './SubscriptionsDialog'
 import { UpdatePill } from './UpdatePill'
 import { ModulesProvider } from '../hooks/useModules'
 import { useBuildWatch } from '../hooks/useBuildWatch'
@@ -199,6 +200,7 @@ export function PopoutApp({ params, open }: { params?: PopoutParams; open?: Open
     return (
       <ModulesProvider>
         <div className="app-layout popout-layout embed-layout">
+          <SubscriptionsHost />
           <AccountLoginHost />
           {updateReady && <UpdatePill onApply={applyUpdate} />}
           <div className="main-area">
@@ -224,6 +226,7 @@ export function PopoutApp({ params, open }: { params?: PopoutParams; open?: Open
   return (
     <ModulesProvider>
       <div className="app-layout popout-layout">
+        <SubscriptionsHost />
         <AccountLoginHost />
         {updateReady && <UpdatePill onApply={applyUpdate} />}
         <div className="main-area">

@@ -14,6 +14,7 @@ import dataclasses
 import glob
 import hashlib
 import json
+import functools
 import logging
 import ipaddress
 import io
@@ -3312,7 +3313,7 @@ def _collect_projects(ctx: dict) -> list[dict]:
             # Policy rules: opt-in to project rule files that version control tracks (docs/RULES.md)
             "rules_trust_tracked": b.get("rules_trust_tracked") is True,
             # Subscription pinned to this project (None = follow the global choice).
-            "account": b.get("account") or None,
+            "account": _accounts.live_pin(b.get("account")),
             # spec-092 P3: the project's inference-endpoint pin. Omitted here it would be
             # invisible to every endpoint and the Settings selector would silently do nothing.
             "backend": b.get("backend") or None,
@@ -3341,7 +3342,7 @@ def _collect_projects(ctx: dict) -> list[dict]:
             **{a.model_field: b.get(a.model_field) or "" for a in providers.adapters()},
             # spec-095 D5: a free chat is its own synthetic project — the opt-in lives on its record
             **{g: b.get(g) is True for g in providers.gate_fields()},
-            "account": b.get("account") or None,
+            "account": _accounts.live_pin(b.get("account")),
             # spec-092 P3: the project's inference-endpoint pin. Omitted here it would be
             # invisible to every endpoint and the Settings selector would silently do nothing.
             "backend": b.get("backend") or None,
@@ -9408,18 +9409,42 @@ async def api_usage(req: web.Request) -> web.Response:
 # GET  /api/accounts           → every selectable account + which one new runs use
 # POST /api/accounts           → scaffold + register an extra config dir (login happens in a terminal)
 # POST /api/accounts/active    → switch every subsequent run to another subscription
+# POST /api/accounts/off       → turn a subscription off or on (menus, fallback, pins)
 # POST /api/accounts/remove    → forget an account (its files on disk are left alone)
 
+def _account_pins(ctx: dict) -> "dict[str, dict[str, int]]":
+    """{account id: {"chats": n, "projects": n}} — who picked a subscription explicitly. Raw records: the
+    pins of a subscription that is off count too, they are what turning it on brings back."""
+    pins: dict[str, dict[str, int]] = {}
+
+    def add(account, kind: str) -> None:
+        if account:
+            pins.setdefault(str(account), {"chats": 0, "projects": 0})[kind] += 1
+
+    chats = _load_chats(ctx)
+    for project in _collect_projects(ctx):  # chats.json also keeps the chats of deleted projects
+        add((ctx["topics"].get(project["session_key"]) or {}).get("account"), "projects")
+        for chat in (chats.get(project["id"]) or {}).get("chats", []):
+            add(chat.get("account"), "chats")
+    return pins
+
+
 async def api_accounts(req: web.Request) -> web.Response:
-    accounts = _accounts.list_accounts()
-    probe = req.app["ctx"].get("account_auth_status")
+    ctx = req.app["ctx"]
+    accounts = _accounts.list_accounts(include_off=True)
+    pins = _account_pins(ctx)
+    for a in accounts:
+        a["pins"] = pins.get(a["id"], {"chats": 0, "projects": 0})
+    probe = ctx.get("account_auth_status")
     if probe is not None:
-        res = await asyncio.gather(*(probe(a["id"]) for a in accounts), return_exceptions=True)
-        for a, st in zip(accounts, res):
+        on = [a for a in accounts if not a["off"]]   # an off one may cost a CLI start, and nobody asks
+        res = await asyncio.gather(*(probe(a["id"]) for a in on), return_exceptions=True)
+        for a, st in zip(on, res):
             st = None if isinstance(st, BaseException) else st
             a["login_required"] = _account_login.needs_login(st) or (
                 not a.get("ok") and any(r in (a.get("reason") or "") for r in _LOGIN_FIXABLE_REASONS))
             a["login_expires_at"] = (st or {}).get("expires_at")
+            a["login_ends_soon"] = _accounts.login_ends_soon(a["id"])
     return web.json_response({
         "active": _accounts.active_id(),
         "accounts": accounts,
@@ -9470,6 +9495,24 @@ async def api_accounts_activate(req: web.Request) -> web.Response:
     in_flight = sum(1 for v in (ctx.get("running") or {}).values() if v)
     return web.json_response({"ok": True, "active": aid, "in_flight": in_flight,
                               "account": _accounts.inspect(aid)})
+
+
+async def api_accounts_off(req: web.Request) -> web.Response:
+    ctx = req.app["ctx"]
+    try:
+        body = await req.json()
+    except Exception:
+        return web.json_response({"error": "bad request"}, status=400)
+    if not isinstance(body, dict) or not isinstance(body.get("off"), bool):
+        return web.json_response({"error": "expected {id, off: true|false}"}, status=400)
+    aid = str(body.get("id") or "").strip()
+    ok, reason = _accounts.set_off(aid, body["off"])
+    if not ok:
+        return web.json_response({"error": reason}, status=400)
+    # Nothing is evicted: the account is part of the live-client fingerprint, so each chat moves with its
+    # next turn, and a turn or a background shell already running finishes where it started.
+    return web.json_response({"ok": True, "off": body["off"], "active": _accounts.active_id(),
+                              "pins": _account_pins(ctx).get(aid, {"chats": 0, "projects": 0})})
 
 
 async def api_accounts_remove(req: web.Request) -> web.Response:
@@ -9532,6 +9575,23 @@ async def api_account_auth_status(req: web.Request) -> web.Response:
     status = await _account_login.auth_status(aid, max_age=0)
     return web.json_response({"account": aid, "status": status,
                               "login_required": _account_login.needs_login(status)})
+
+
+async def _announce_login_end(ctx: dict, account_id: str, label: str, days: int) -> None:
+    """Toast + Web Push: this subscription's login is about to end (account_login.expiry_watch_loop)."""
+    when = "today" if days < 1 else "tomorrow" if days == 1 else f"in {days} days"
+    title = f"Claude login \u201c{label}\u201d ends {when}"
+    body = "Sign in again: limits menu \u2192 Manage subscriptions \u2192 Log in again."
+    logging.warning("[account-login] %s", title)
+    await _notify_operator(ctx, f"\U0001F511 {title}. {body}")
+    if not _PUSH_AVAILABLE:
+        return
+    _push_ensure_vapid_keys()
+    if _PUSH_PRIV_KEY and _PUSH_PUB_KEY:
+        await _push_broadcast(json.dumps({
+            "title": f"\U0001F511 {title}", "body": body, "icon": "/icons/icon-192.png",
+            "tag": f"login-end-{account_id}", "data": {"url": "/"},
+        }))
 
 
 async def _evict_after_login(account_id: str, ctx: dict) -> None:
@@ -12450,6 +12510,8 @@ def _chat_response(chat: dict) -> dict:
         "provider": _chat_provider(chat),
         "provider_status": lookup.status.value,
         "model": chat.get("model"),
+        # A pin on a subscription that is off is no pin; the record keeps it for when it is on again.
+        **({"account": _accounts.live_pin(chat["account"])} if chat.get("account") else {}),
         "codex_thread_id": chat.get("codex_thread_id"),
         # spec-095: every further adapter's own continuity id is always present (null when unset)
         **{a.continuity_field: chat.get(a.continuity_field) for a in providers.adapters()
@@ -12987,6 +13049,7 @@ async def api_agent_providers(req: web.Request) -> web.Response:
             # name a subscription the server is not going to use.
             "falls_back": not bool(a.get("ok")),
             "login_expires_at": (_st or {}).get("expires_at"),
+            "login_ends_soon": _accounts.login_ends_soon(str(a.get("id"))),
             # Signed in to the subscription another row already shows (accounts.list_accounts).
             "same_login_as": a.get("same_login_as") or "",
         })
@@ -15103,14 +15166,14 @@ def _resolve_run_account(chat: "dict | None", project: "dict | None") -> "tuple[
 
     Returns (account_id_or_None, error_message). `None` with no error means "inherit".
     """
-    chat_acct = (chat or {}).get("account") if isinstance(chat, dict) else None
+    chat_acct = _accounts.live_pin(chat.get("account")) if isinstance(chat, dict) else None
     if chat_acct:
         ok, reason = _accounts.validate(str(chat_acct))
         if not ok:
             return None, (f"this chat runs on the {str(chat_acct)!r} subscription, which "
                           f"cannot run: {reason}")
         return str(chat_acct), ""
-    return (project or {}).get("account"), ""
+    return _accounts.live_pin((project or {}).get("account")), ""
 
 
 def _pin_chat_runtime(ctx: dict, project: dict, chat_id: "str | None") -> "dict | None":
@@ -15556,7 +15619,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         _resume_chat: "dict | None" = None
         # Default: the project's own subscription, exactly as before spec-092. The per-chat
         # override (pinned or freshly resolved) replaces it inside the branch below.
-        _q_account = topic.get("account")
+        _q_account = _accounts.live_pin(topic.get("account"))
         _q_account_err = ""
         _q_backend = ""
         _q_armed: "dict | None" = None
@@ -15603,7 +15666,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                             # inheriting (so changing the project default still reaches it),
                             # while an item accepted on an explicit chat pin spends exactly
                             # that subscription no matter what the chat record says now.
-                            if _pinned_rt.get("account"):
+                            if _accounts.live_pin(_pinned_rt.get("account")):
                                 _q_account = _pinned_rt["account"]
                                 _q_account_err = ""
                             else:
@@ -18506,7 +18569,7 @@ async def _build_handoff_inner(ctx: dict, session_key: str, cwd: str, session_id
                 disallowed_tools=[],
                 # Internal helpers must never touch a project's memory wiki; the CLI's own
                 # memory-extraction pass is not gated by any tool list.
-                env={"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},
+                env={"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", **_accounts.env_overrides()},
                 effort="low",
             )
 
@@ -18744,7 +18807,7 @@ async def _build_session_title(summary: str) -> str:
             tools=[],                                # zero tools — see engine.HELPER_NO_TOOLS
             extra_args={"strict-mcp-config": None},
             disallowed_tools=[],
-            env={"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},  # never let a helper write the wiki
+            env={"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", **_accounts.env_overrides()},  # never let a helper write the wiki
             effort="low",
         )
         truncated = summary[:1500]
@@ -21847,6 +21910,7 @@ async def start(ctx: dict) -> None:
         app.router.add_get("/api/accounts", api_accounts)
         app.router.add_post("/api/accounts", api_accounts_create)
         app.router.add_post("/api/accounts/active", api_accounts_activate)
+        app.router.add_post("/api/accounts/off", api_accounts_off)
         app.router.add_post("/api/accounts/remove", api_accounts_remove)
         app.router.add_post("/api/accounts/{id}/login", api_account_login_start)
         app.router.add_post("/api/accounts/login/{login_id}/code", api_account_login_code)
@@ -22050,6 +22114,10 @@ async def start(ctx: dict) -> None:
         # SDK release watch — a stale SDK resolves model aliases to older models silently
         _STARTUP_BG_TASKS.append(_spawn_bg(_sdk_watch_loop(ctx)))
         print(f"[webapp] SDK release watch started (interval {int(_SDK_WATCH_INTERVAL_SEC)}s)")
+        # A login ends about a month after the sign-in and takes every chat on it along: say so in time
+        if _claude_billing() == "subscription":
+            _STARTUP_BG_TASKS.append(_spawn_bg(_account_login.expiry_watch_loop(
+                ctx["DATA"], functools.partial(_announce_login_end, ctx))))
         # Root-fix B1: replay crash-recovery state from the previous process life — flips
         # orphaned monitors and re-arms completion wakes so orchestrator sessions report what
         # happened WITHOUT an operator ping. Then start the coalesced snapshot writer.

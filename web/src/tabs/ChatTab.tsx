@@ -14,7 +14,7 @@ import { UsageBadge } from '../components/UsageBadge'
 import { LoadMeter } from '../components/LoadMeter'
 import { RuntimeTagChip } from '../components/RuntimeTag'
 import {
-  useRuntimeProviders, useGlobalAccountId, buildRuntimeRows, effectiveRuntimeKey,
+  useRuntimeProviders, useGlobalAccountId, useClaudeAccountIds, buildRuntimeRows, effectiveRuntimeKey,
   inheritedRuntimeKey, chatIsPinned, publishCurrentChat, clearCurrentChat, claimCurrentChat,
   unusableAccounts, leadPlanWindow,
   type RuntimeRow,
@@ -1473,6 +1473,19 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       .finally(() => { if (!cancelled) setChatsLoaded(true) })
     return () => { cancelled = true }
   }, [projectId])
+
+  // A subscription was turned off or on (in any window): the server now masks or restores this chat's pin.
+  const accountIds = useClaudeAccountIds()
+  const seenAccountIds = useRef('')
+  useEffect(() => {
+    const before = seenAccountIds.current
+    if (accountIds) seenAccountIds.current = accountIds
+    if (!before || !accountIds || before === accountIds) return
+    let cancelled = false
+    api.chats(projectId).then(res => { if (!cancelled) setChats(res.chats) })
+      .catch(() => { /* the next project switch re-reads them */ })
+    return () => { cancelled = true }
+  }, [projectId, accountIds])
 
   // A go link switched the active chat on the server while this tab was already mounted. Not the
   // effect above: that one drops chatsLoaded, which blanks the feed and the composer for a moment.

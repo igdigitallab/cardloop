@@ -389,9 +389,11 @@ def _resolve_account(
     global active account instead of failing the run -- that is documented and desired
     behaviour for a *default*). What it does NOT do, and must not be asked to do, is answer
     for an operator who explicitly picked an account on THIS chat: that pick is validated
-    strictly and raises rather than silently running on a different subscription.
+    strictly and raises rather than silently running on a different subscription. A pick the
+    operator later turned off as a whole (`accounts.live_pin`) is no pick any more.
     """
     chat_account = (chat or {}).get("account") if isinstance(chat, Mapping) else None
+    chat_account = accounts_mod.live_pin(chat_account) if chat_account else None
     if chat_account:
         ok, reason = accounts_mod.validate(chat_account)
         if not ok:

@@ -35,6 +35,8 @@ export interface RuntimeRow {
   reason?: string
   /** Claude accounts only: signed out — the menu offers "Log in" for this row. */
   loginRequired?: boolean
+  /** Claude accounts only: ISO time the login ends, set only while that is days away. */
+  loginEnds?: string
   /** False when there is no percentage to show: a local backend (it spends no subscription)
    *  or a provider that publishes no limit windows (Grok). `limitsNote` tells them apart. */
   hasQuota: boolean
@@ -179,6 +181,13 @@ export function useRuntimeProviders(): AgentProviderInfo[] {
   return useSyncExternalStore(subscribe, () => snap.providers)
 }
 
+/** Which Claude subscriptions exist right now, as one string (equal values never re-render). It changes
+ *  when one is turned off or on, and that is when a chat's or project's pin starts or stops counting. */
+export function useClaudeAccountIds(): string {
+  return useSyncExternalStore(subscribe, () =>
+    (snap.providers.find(p => p.provider === 'claude')?.accounts ?? []).map(a => a.id).join(' '))
+}
+
 /** Only the globally active account id (a string — equal values never re-render). */
 export function useGlobalAccountId(): string {
   return useSyncExternalStore(subscribe, () => globalDefaultAccount(snap.providers, snap.usage))
@@ -310,6 +319,7 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
           reason: !p.available ? (p.error || 'Claude is not available')
             : a.available ? undefined : (a.reason || 'this subscription cannot run'),
           loginRequired: !!a.login_required,
+          ...(!perToken && a.login_ends_soon && a.login_expires_at ? { loginEnds: a.login_expires_at } : {}),
           // An API key / cloud provider bills per token: the plan windows do not apply, and an
           // empty bar would read as "limits not read yet" forever.
           hasQuota: !perToken,

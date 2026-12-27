@@ -1,7 +1,7 @@
 // Cockpit sign-in helpers + the runtime row flag. Run: cd web && npm test
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cleanLoginCode, loginRequiredAccount } from './accountLogin'
+import { cleanLoginCode, loginRequiredAccount, loginEndsText } from './accountLogin'
 import { buildRuntimeRows, effectiveRuntimeKey, unusableAccounts } from './runtimeStatus'
 import type { AgentProviderInfo } from '../types'
 
@@ -56,4 +56,14 @@ test('a signed-out main is greyed but NOT swapped: the pill names what the serve
   assert.deepEqual([...unusable], ['gone'])
   assert.equal(effectiveRuntimeKey(null, { account: 'main' }, 'work', unusable), 'claude:main:')
   assert.equal(effectiveRuntimeKey(null, { account: 'gone' }, 'work', unusable), 'claude:work:')
+})
+
+test('loginEndsText: counts calendar days, like the date printed next to it', () => {
+  const now = new Date(2026, 11, 27, 20, 0).getTime()   // local time, as the operator reads it
+  const at = (day: number, hour: number) => loginEndsText(new Date(2026, 11, day, hour).toISOString(), now)
+  assert.equal(at(27, 19), 'has ended')
+  assert.equal(at(27, 23), 'ends today')
+  assert.equal(at(28, 1), 'ends tomorrow')
+  assert.equal(at(28, 19), 'ends tomorrow')
+  assert.equal(at(29, 19), 'ends in 2 days')
 })

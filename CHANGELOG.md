@@ -7,6 +7,21 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Added — a subscriptions manager
+- Limits menu → "Manage subscriptions": every Claude subscription with its owner, plan, the date its login
+  works until and how many chats and projects picked it. From there: log in again, make default, turn off.
+- "Turn off" is for a plan you cancelled. It leaves every menu, nothing falls back to it any more, and the
+  chats and projects that picked it run on the default. Nothing is deleted: "Turn on" puts them all back.
+- A login that ends within 3 days is announced: a yellow row in the menu, a mark on the limits pill, a line
+  in `doctor`, and one notification per login. Until now a cockpit went silent about a month after sign-in.
+- `doctor` no longer calls an idle subscription EXPIRED because its hourly token lapsed.
+
+### Fixed — helpers and saves that ignored the chosen subscription
+- The rotation digest, the session title and conversation rewind ran on `main` whatever subscription was the
+  default; with that plan cancelled the digest silently came back empty.
+- Saving project Settings no longer sends the subscription unless it was changed there.
+- Signing in again no longer closes a chat whose turn started while other idle chats were being closed.
+
 ### Fixed — the limits menu shows every subscription, Codex included
 - Codex had a "—" where its percentage belongs since the row was added: the cockpit waited for a
   notification its SDK never delivers. It now asks Codex directly (about a second, spends no quota), at

@@ -78,10 +78,12 @@ import sys, os
 sys.path.insert(0, os.environ["CARDLOOP_REPO"])
 import accounts
 active = accounts.active_id()
-for a in accounts.list_accounts():
+for a in accounts.list_accounts(include_off=True):
     mark = "*" if a["id"] == active else " "
     bits = [a["plan"] or "?", a["email"] or "no email on file"]
-    if not a["ok"]:
+    if a["off"]:
+        bits.append("TURNED OFF")
+    elif not a["ok"]:
         bits.append(f"UNUSABLE: {a['reason']}")
     if not a["shared_ok"]:
         bits.append("NOT SHARED: " + ",".join(a["shared_broken"]))

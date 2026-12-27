@@ -116,6 +116,8 @@ export interface AgentProviderAccount {
   /** Signed out (or credentials gone): the runtime menu offers "Log in" for it. */
   login_required?: boolean
   login_expires_at?: string | null
+  /** The login ended or ends within days (the server owns the threshold). */
+  login_ends_soon?: boolean
   /** The server swaps an INHERITED pin on this account for the global one (failed file check).
    *  A CLI-reported sign-out greys the row but does not swap — the turn is refused instead. */
   falls_back?: boolean

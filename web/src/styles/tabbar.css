@@ -241,6 +241,8 @@
 .rt-tag-tab { margin-left: 5px; min-width: 13px; height: 13px; font-size: 9px; opacity: .8; }
 .composer-modelthink-btn .rt-tag { margin-right: 5px; vertical-align: 1px; }
 .rt-pill-reset-short { opacity: .75; }
+/* The login of the subscription on screen ends within days. */
+.rt-pill-ending { margin-left: 4px; font-weight: 700; color: var(--yellow); }
 
 .rt-list { display: flex; flex-direction: column; gap: 1px; }
 .rt-line {

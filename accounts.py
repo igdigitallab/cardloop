@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,11 @@ SHARED_LINKS = (
 
 # Only `projects` is fatal enough to warn about loudly — the rest degrade gracefully.
 CRITICAL_LINKS = ("projects",)
+
+OFF_REASON = "turned off"
+
+# How long before a login ends the menu, `doctor` and the push start saying so.
+LOGIN_WARN_SEC = 3 * 86400
 
 
 def accounts_root() -> Path:
@@ -79,7 +85,10 @@ def _state_path() -> Path:
 # ---------------------------------------------------------------------------
 
 def load_state() -> dict[str, Any]:
-    """Read data/accounts.json. Missing/corrupt → the default single-account state."""
+    """Read data/accounts.json. Missing/corrupt → the default single-account state.
+
+    `off` (present only when non-empty) lists subscriptions the operator turned off. The default one is
+    never among them, whatever the file says: there must always be one to run on."""
     p = _state_path()
     if not p.exists():
         return {"active": MAIN_ID, "accounts": {}}
@@ -100,7 +109,12 @@ def load_state() -> dict[str, Any]:
         active = raw.get("active")
         if not isinstance(active, str) or (active != MAIN_ID and active not in clean):
             active = MAIN_ID
-        return {"active": active, "accounts": clean}
+        state: dict[str, Any] = {"active": active, "accounts": clean}
+        raw_off = raw.get("off")
+        off = [a for a in ([MAIN_ID, *clean] if isinstance(raw_off, list) else []) if a in raw_off and a != active]
+        if off:
+            state["off"] = off
+        return state
     except Exception:
         return {"active": MAIN_ID, "accounts": {}}
 
@@ -137,14 +151,29 @@ def creds_path(account_id: str) -> str:
     return str(Path(cdir) / ".credentials.json") if cdir else ""
 
 
+def is_off(account_id: str, state: "dict | None" = None) -> bool:
+    """Did the operator turn this subscription off? Its files and login stay on disk."""
+    return account_id in (state or load_state()).get("off", ())
+
+
+def live_pin(account_id: "str | None") -> "str | None":
+    """A chat's or project's pin as it counts now: a pin on a subscription that is off is no pin.
+
+    The record itself is left alone, so turning the subscription back on restores every pin."""
+    return account_id if account_id and not is_off(str(account_id)) else None
+
+
 def active_id() -> str:
-    """The account every new run should use. Degrades to `main` if the selection broke."""
+    """The account every new run should use. Degrades to `main` if the selection broke — unless `main` is
+    off: then the broken account stays, and the run fails naming the subscription that needs a login."""
     state = load_state()
     aid = state["active"]
     if aid == MAIN_ID:
         return MAIN_ID
     ok, reason = _validate(aid, state)
     if not ok:
+        if is_off(MAIN_ID, state):
+            return aid
         print(f"[accounts] active account {aid!r} unusable ({reason}) — falling back to {MAIN_ID}")
         return MAIN_ID
     return aid
@@ -157,6 +186,7 @@ def resolve(project_account: "str | None" = None) -> str:
     An override naming an account that is gone or not logged in does NOT fail the run — it
     falls through to the global choice, and `inspect()` still shows the operator why.
     """
+    project_account = live_pin(project_account)
     if project_account:
         ok, reason = _validate(project_account)
         if ok:
@@ -178,6 +208,9 @@ def env_overrides(account_id: "str | None" = None) -> dict[str, str]:
     state = load_state()
     ok, reason = _validate(aid, state)
     if not ok:
+        if is_off(MAIN_ID, state) and aid in state["accounts"]:
+            print(f"[accounts] {aid!r} unusable ({reason}) and {MAIN_ID} is off — nothing to fall back to")
+            return {"CLAUDE_CONFIG_DIR": state["accounts"][aid]["config_dir"]}
         print(f"[accounts] {aid!r} unusable ({reason}) — running on {MAIN_ID}")
         return {}
     cdir = Path(state["accounts"][aid]["config_dir"])
@@ -268,10 +301,12 @@ def sync_shared_config(cdir: Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def _validate(account_id: str, state: "dict | None" = None) -> "tuple[bool, str]":
-    """(usable?, reason). Usable = registered, dir present, credentials readable."""
+    """(usable?, reason). Usable = registered, not turned off, dir present, credentials readable."""
+    st = state or load_state()
+    if is_off(account_id, st):
+        return False, OFF_REASON
     if account_id == MAIN_ID:
         return True, ""
-    st = state or load_state()
     rec = st["accounts"].get(account_id)
     if not rec:
         return False, "not registered"
@@ -324,6 +359,7 @@ def inspect(account_id: str) -> dict[str, Any]:
         "active": state["active"] == account_id,
         "ok": ok,
         "reason": reason,
+        "off": is_off(account_id, state),
         "email": "",
         "plan": "",
         "expires_at": None,
@@ -333,7 +369,7 @@ def inspect(account_id: str) -> dict[str, Any]:
     if cdir and not is_main:
         shared_ok, broken = _links_ok(cdir)
         info["shared_ok"], info["shared_broken"] = shared_ok, broken
-    if not ok or not cdir:
+    if not cdir or not (ok or info["off"]):
         return info
     try:
         oauth = json.loads((cdir / ".credentials.json").read_text(encoding="utf-8")).get("claudeAiOauth") or {}
@@ -361,14 +397,31 @@ def inspect(account_id: str) -> dict[str, Any]:
     return info
 
 
+def login_deadline(account_id: str) -> "float | None":
+    """Unix time this login stops working for good, or None when the CLI did not write it.
+
+    The access token (`expiresAt`) lapses every few hours and the CLI renews it; the refresh token's
+    deadline is about a month after the sign-in, does not move, and only a new sign-in resets it."""
+    try:
+        oauth = json.loads(Path(creds_path(account_id)).read_text(encoding="utf-8"))["claudeAiOauth"]
+        return float(oauth["refreshTokenExpiresAt"]) / 1000 if oauth["accessToken"] else None
+    except Exception:
+        return None
+
+
+def login_ends_soon(account_id: str) -> bool:
+    deadline = login_deadline(account_id)
+    return deadline is not None and deadline - time.time() <= LOGIN_WARN_SEC
+
+
 def _identity(account_id: str) -> "tuple[str, str] | None":
-    """Whose login a slot holds: (account uuid, organization uuid), or None when it is signed out or
-    the files do not say.
+    """Whose login a slot holds: (account uuid, organization uuid), or None when it is signed out, turned
+    off or the files do not say.
 
     Both halves matter. One person's own plan and their seat in a Team share the account uuid and
     have separate limits; only the pair names a subscription."""
     cdir = config_dir(account_id)
-    if account_id != MAIN_ID and not cdir:
+    if (account_id != MAIN_ID and not cdir) or is_off(account_id):
         return None
     state_file = Path(cdir) / ".claude.json" if cdir else _main_state_file()
     try:
@@ -396,10 +449,14 @@ def twin_of(account_id: str) -> str:
     return next((other for other in ids if other != account_id and _identity(other) == who), "")
 
 
-def list_accounts() -> list[dict[str, Any]]:
+def list_accounts(*, include_off: bool = False) -> list[dict[str, Any]]:
     """All selectable accounts, `main` first. `same_login_as` names the earlier row a slot shares its
-    subscription with ("" when it has its own), so a repeated number never reads as a second plan."""
-    rows = [inspect(MAIN_ID)] + [inspect(aid) for aid in sorted(load_state()["accounts"])]
+    subscription with ("" when it has its own), so a repeated number never reads as a second plan.
+
+    A subscription that is turned off is not selectable: only the manager, `doctor` and `claude-acct` ask
+    for it."""
+    rows = [inspect(aid) for aid in (MAIN_ID, *sorted(load_state()["accounts"]))]
+    rows = [r for r in rows if include_off or not r["off"]]
     seen: dict[tuple[str, str], str] = {}
     for row in rows:
         who = _identity(row["id"])
@@ -425,6 +482,23 @@ def set_active(account_id: str) -> "tuple[bool, str]":
     return True, ""
 
 
+def set_off(account_id: str, off: bool) -> "tuple[bool, str]":
+    """Turn a subscription off (or back on): out of every menu, never a fallback, its pins ignored.
+
+    Nothing is deleted and no chat or project record is rewritten (see `live_pin`)."""
+    state = load_state()
+    if account_id != MAIN_ID and account_id not in state["accounts"]:
+        return False, "not registered"
+    if off and account_id == state["active"]:
+        return False, "this is the default subscription — make another one the default first"
+    others = [a for a in state.pop("off", []) if a != account_id]
+    if off or others:
+        state["off"] = others + ([account_id] if off else [])
+    _save_state(state)
+    print(f"[accounts] {account_id} turned {'off' if off else 'on'}")
+    return True, ""
+
+
 def register(account_id: str, label: str, cdir: str) -> "tuple[bool, str]":
     """Add/update an extra account. The dir must exist; credentials may come later (login)."""
     if not account_id or account_id == MAIN_ID:
@@ -447,7 +521,11 @@ def unregister(account_id: str) -> "tuple[bool, str]":
     state = load_state()
     if account_id not in state["accounts"]:
         return False, "not registered"
+    if state["active"] == account_id and is_off(MAIN_ID, state):
+        return False, f"this is the default subscription and {MAIN_ID} is off — make another one the default first"
     state["accounts"].pop(account_id)
+    if is_off(account_id, state):          # or a slot registered under this id later would start off
+        state["off"].remove(account_id)
     if state["active"] == account_id:
         state["active"] = MAIN_ID
     _save_state(state)
@@ -500,6 +578,7 @@ __all__ = [
     "MAIN_ID", "SHARED_LINKS", "accounts_root", "main_config_dir", "load_state",
     "sync_shared_config",
     "config_dir", "creds_path", "active_id", "env_overrides", "inspect", "list_accounts", "twin_of",
-    "set_active", "register", "unregister", "scaffold", "summary_for_prompt", "touched_at",
+    "set_active", "set_off", "is_off", "live_pin", "login_deadline", "login_ends_soon",
+    "register", "unregister", "scaffold", "summary_for_prompt", "touched_at",
     "resolve", "validate",
 ]

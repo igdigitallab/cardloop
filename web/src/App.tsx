@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { AccountLoginHost } from './components/AccountLoginDialog'
+import { SubscriptionsHost } from './components/SubscriptionsDialog'
 import { api, apiErrorMessage } from './api'
 import { AgentProviderInfo, Project, Provider, SearchHit, SearchNavTarget, SessionPeekTarget } from './types'
 import { t } from './i18n'
@@ -217,6 +218,7 @@ export default function App() {
               p.id === n.id &&
               p.name === n.name &&
               p.model === n.model &&
+              p.account === n.account &&
               p.incidents === n.incidents &&
               p.group === n.group &&
               p.favorite === n.favorite &&
@@ -1031,6 +1033,7 @@ export default function App() {
     <ModulesProvider>
     <div className={`app-layout${sidebarCollapsed ? ' sidebar-collapsed' : ''} mobile-on-${mobileScreen}`}>
       <ToastContainer toasts={toasts} onDismiss={dismiss} />
+      <SubscriptionsHost />
       <AccountLoginHost />
       {updateReady && <UpdatePill onApply={applyUpdate} />}
       {/* Backdrop for mobile drawer — tap to close */}

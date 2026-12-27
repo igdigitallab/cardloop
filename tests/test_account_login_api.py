@@ -323,3 +323,145 @@ def test_evict_after_login_takes_only_idle_clients_of_that_account(monkeypatch):
     evicted.clear()
     out = asyncio.new_event_loop().run_until_complete(engine.evict_idle_clients_for_account("main", ctx))
     assert sorted(out) == ["m-idle", "m-legacy"], "an entry with no recorded account is main's"
+
+
+def test_evict_after_login_spares_a_turn_that_started_meanwhile(monkeypatch):
+    """Closing one CLI takes seconds. A message sent to the next idle chat in that time gives it a new
+    client on the new login; the sweep used to close that one by its key, in the middle of the turn."""
+    import engine
+
+    def entry(key):
+        return engine._LiveEntry(client=None, fingerprint="f", last_used=0.0, idle_task=None,
+                                 session_key=key, account="work")
+    ctx = {"live_clients": {"a": entry("a"), "b": entry("b"), "c": entry("c")}, "running": {}}
+    evicted = []
+
+    async def slow_evict(key, _ctx):
+        evicted.append(key)
+        ctx["live_clients"].pop(key)
+        if key == "a":
+            ctx["running"]["b"] = True                 # b: a turn is running
+            ctx["live_clients"]["c"] = entry("c")      # c: a turn came and went, its client is new
+    monkeypatch.setattr(engine, "_evict_live_client", slow_evict)
+    monkeypatch.setattr(engine, "_session_has_live_subagents", lambda k: False)
+    out = asyncio.new_event_loop().run_until_complete(engine.evict_idle_clients_for_account("work", ctx))
+    assert out == evicted == ["a"]
+
+
+# ── a pin on a subscription that is turned off ──────────────────────────────────────────────
+
+@pytest.fixture
+def work_is_default_main_is_off(tmp_path, monkeypatch):
+    import accounts as _accounts
+    monkeypatch.setenv("CLAUDE_ACCOUNTS_DIR", str(tmp_path / "accts"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "main-claude"))
+    cdir, _ = _accounts.scaffold("work")
+    assert _accounts.register("work", "work", str(cdir))[0]
+    (cdir / ".credentials.json").write_text('{"claudeAiOauth": {"accessToken": "tok-work"}}')
+    assert _accounts.set_active("work")[0] and _accounts.set_off("main", True)[0]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_pinned_to_an_off_subscription_runs_on_the_default(
+        aiohttp_client, fake_ctx, chats_app, work_is_default_main_is_off):
+    engine, calls = _engine_spy()
+    fake_ctx["run_engine"] = engine
+    probe = _probe({"main": SIGNED_OUT, "work": LOGGED_IN})
+    fake_ctx["account_auth_status"] = probe
+    _chat(fake_ctx, account="main")
+    client = await aiohttp_client(chats_app)
+    resp = await _send(client, fake_ctx)
+    assert resp.status == 200, await resp.text()
+    await resp.read()
+    assert calls and calls[0]["project_account"] is None
+    assert {aid for aid, _ in probe.calls} == {"work"}
+
+
+@pytest.mark.asyncio
+async def test_a_message_queued_for_an_off_subscription_drains_on_the_default(
+        fake_ctx, chats_app, work_is_default_main_is_off):
+    """Accepted while `main` was on, drained after it was turned off."""
+    engine, calls = _engine_spy()
+    fake_ctx["run_engine"] = engine
+    _chat(fake_ctx, account="main")
+    key = _webapp._find_project_by_id(fake_ctx, "myproject")["session_key"]
+    item = _webapp._chat_queue_enqueue(key, "queued", "aaaaaa", "myproject",
+                                       pinned_runtime={"provider": "claude", "model": "opus", "account": "main"})
+    assert item["runtime"]["account"] == "main"
+    await _webapp._chat_queue_drain_one(fake_ctx, key)
+    for _ in range(100):
+        if calls:
+            break
+        await asyncio.sleep(0.02)
+    assert calls and calls[0]["project_account"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_switch_to_an_off_subscription_is_refused_and_the_menu_does_not_offer_it(
+        aiohttp_client, fake_ctx, chats_app, work_is_default_main_is_off):
+    _chat(fake_ctx)
+    client = await aiohttp_client(chats_app)
+    r = await client.patch("/api/projects/myproject/chats/aaaaaa", json={"account": "main"}, headers=_auth(fake_ctx))
+    assert r.status == 400 and "main" in (await r.json())["error"]
+
+
+@pytest.mark.asyncio
+async def test_internal_helpers_run_on_the_default_not_on_a_cancelled_main(monkeypatch, work_is_default_main_is_off):
+    """The rotation digest and the session title built their own options without the account: they ran on
+    plain ~/.claude whatever the operator had picked, and with that plan cancelled came back empty."""
+    import accounts as _accounts
+    seen = []
+
+    async def fake_haiku(prompt, opts, **_kw):
+        seen.append(opts.env.get("CLAUDE_CONFIG_DIR"))
+        return "A title"
+    monkeypatch.setattr(_webapp, "_haiku_summarize", fake_haiku)
+    monkeypatch.setattr(_webapp, "_read_history", lambda *a, **k: [{"role": "user", "text": "do it"}], raising=False)
+    assert await _webapp._build_session_title("a finished digest") == "A title"
+    assert seen == [_accounts.config_dir("work")]
+    import inspect
+    assert "_accounts.env_overrides()" in inspect.getsource(_webapp._build_handoff_inner)
+
+
+# ── the login is about to end ───────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_an_ending_login_is_announced_once_per_login(tmp_path, monkeypatch):
+    import json
+    import time
+    from datetime import date
+
+    import accounts as _accounts
+    cfg = tmp_path / "claude"
+    cfg.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+    monkeypatch.delenv("CLAUDE_CREDENTIALS_PATH", raising=False)
+    said = []
+
+    async def announce(aid, label, days):
+        said.append((aid, label, days))
+
+    async def tick(days):
+        (cfg / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "t", "refreshTokenExpiresAt": deadline(days)}}))
+        await _al.announce_ending_logins(tmp_path, announce)
+
+    now = time.time()
+
+    def deadline(days):
+        return int((now + days * 86400 + 60) * 1000)
+
+    def calendar_days(days):
+        return (date.fromtimestamp(deadline(days) / 1000) - date.today()).days
+
+    await tick(20)
+    assert said == [] and _accounts.login_ends_soon("main") is False
+    await tick(2)
+    await tick(2)
+    await tick(2.01)
+    assert said == [("main", "Main", calendar_days(2))], "once per login, not on every pass"
+    await tick(-1)
+    assert len(said) == 1, "a login that already ended is refused in the chat, not announced"
+    await tick(20)
+    await tick(0.5)
+    assert said[1:] == [("main", "Main", calendar_days(0.5))], "a new login has a new deadline"

@@ -416,14 +416,20 @@ def probe_auth(env: dict, cred_path: "Path | None" = None) -> "list[Fact]":
     mode = env.get("CLAUDE_AUTH_MODE", "subscription")
     facts.append(Fact("CLAUDE_AUTH_MODE", mode))
 
+    main_off = cred_path is None and _main_is_off()
     if cred_path is None:
         cred_path = Path(env.get("CLAUDE_CREDENTIALS_PATH") or "~/.claude/.credentials.json").expanduser()
 
-    if cred_path.exists():
+    if main_off:
+        facts.append(Fact("OAuth credentials", f"{cred_path} not checked: subscription 'main' is turned off",
+                          level="info"))
+    elif cred_path.exists():
         try:
             data = json.loads(cred_path.read_text(encoding="utf-8"))
             oauth = data.get("claudeAiOauth") or {}
-            expires_at = oauth.get("expiresAt")
+            # The access token lapses every few hours and the CLI renews it while the refresh token lives:
+            # the login ends with the refresh token. An older CLI wrote only the first.
+            expires_at = oauth.get("refreshTokenExpiresAt") or oauth.get("expiresAt")
             if expires_at:
                 try:
                     exp_dt = datetime.fromtimestamp(int(expires_at) / 1000.0, tz=timezone.utc)
@@ -474,6 +480,27 @@ def probe_auth(env: dict, cred_path: "Path | None" = None) -> "list[Fact]":
     return facts
 
 
+def _main_is_off() -> bool:
+    try:
+        sys.path.insert(0, str(REPO_ROOT))
+        import accounts as _accounts
+        return _accounts.is_off(_accounts.MAIN_ID)
+    except Exception:
+        return False
+
+
+def _login_end_fact(accounts, row: dict) -> "Fact | None":
+    """The login of this subscription ended or ends within days; None while there is nothing to say."""
+    if not accounts.login_ends_soon(row["id"]):
+        return None
+    left = accounts.login_deadline(row["id"]) - time.time()
+    return Fact(f"Login '{row['id']}'",
+                "ENDED — every turn on it is refused" if left <= 0 else f"ends in {left / 86400:.1f} days",
+                level="fail" if left <= 0 and row["active"] else "warn",
+                remedy="cockpit → limits menu → Manage subscriptions → Log in again"
+                       + ("" if row["is_main"] else f", or tools/claude-acct login {row['id']}"))
+
+
 def _probe_accounts() -> "list[Fact]":
     """Extra subscriptions (data/accounts.json). Silent on a single-account install.
 
@@ -487,18 +514,22 @@ def _probe_accounts() -> "list[Fact]":
     except Exception:
         return []
     try:
-        rows = _accounts.list_accounts()
+        rows = _accounts.list_accounts(include_off=True)
     except Exception as exc:
         return [Fact("Accounts", f"could not read accounts.json ({exc})", level="warn")]
+    ending = [f for f in (_login_end_fact(_accounts, r) for r in rows if not r["off"]) if f]
     if len(rows) < 2:
-        return []  # nothing registered — nothing to say
+        return ending  # nothing registered — nothing else to say
 
-    facts = [Fact("Accounts", f"{len(rows)} subscriptions, active = {_accounts.active_id()}")]
+    facts = [Fact("Accounts", f"{len(rows)} subscriptions, active = {_accounts.active_id()}"), *ending]
     for row in rows:
-        if row["is_main"]:
-            continue
         name = f"Account '{row['id']}'"
         who = row["email"] or row["config_dir"]
+        if row["off"]:
+            facts.append(Fact(name, f"{who} — turned off", level="info"))
+            continue
+        if row["is_main"]:
+            continue
         if not row["ok"]:
             facts.append(Fact(name, f"unusable — {row['reason']}", level="warn",
                               remedy=f"tools/claude-acct login {row['id']}"))

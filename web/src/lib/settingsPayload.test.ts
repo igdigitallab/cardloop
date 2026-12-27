@@ -37,3 +37,12 @@ test('the input record is not mutated', () => {
   projectSettingsPayload(input, { context_pack_enabled: null })
   assert.equal('context_pack_enabled' in input, true)
 })
+
+test('the subscription pin is posted only when it was changed on this page', () => {
+  const save = (next: string | null, saved: string | null) =>
+    projectSettingsPayload({ ...base, account: next }, { context_pack_enabled: true, account: saved })
+  assert.equal('account' in save(null, null), false)       // the pin of an off subscription reads as null
+  assert.equal('account' in save('main', 'main'), false)   // turned off in another window meanwhile
+  assert.equal(save('work', null).account, 'work')
+  assert.equal(save(null, 'work').account, null)           // back to Inherit
+})

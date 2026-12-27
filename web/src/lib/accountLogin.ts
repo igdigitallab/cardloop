@@ -17,6 +17,22 @@ export function openAccountLogin(account: string, label?: string): void {
   window.dispatchEvent(new CustomEvent<AccountLoginRequest>(ACCOUNT_LOGIN_OPEN, { detail: { account, label } }))
 }
 
+/** The subscriptions manager, from anywhere (components/SubscriptionsDialog owns the window). */
+export const SUBSCRIPTIONS_OPEN = 'cops:subscriptions'
+
+export function openSubscriptions(): void {
+  window.dispatchEvent(new Event(SUBSCRIPTIONS_OPEN))
+}
+
+/** "ends today" / "ends tomorrow" / "ends in 3 days" / "has ended", by the calendar: the date is
+ *  printed next to it, and "today" beside tomorrow's date reads as a mistake. */
+export function loginEndsText(iso: string, nowMs: number = Date.now()): string {
+  const end = new Date(iso)
+  if (end.getTime() <= nowMs) return 'has ended'
+  const days = Math.round((new Date(iso).setHours(0, 0, 0, 0) - new Date(nowMs).setHours(0, 0, 0, 0)) / 86_400_000)
+  return days < 1 ? 'ends today' : days === 1 ? 'ends tomorrow' : `ends in ${days} days`
+}
+
 /** Fired after a successful sign-in, so surfaces that showed "signed out" can refetch. */
 export function announceAccountLogin(account: string): void {
   window.dispatchEvent(new CustomEvent<AccountLoginRequest>(ACCOUNT_LOGIN_DONE, { detail: { account } }))

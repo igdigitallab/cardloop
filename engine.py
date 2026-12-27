@@ -2362,13 +2362,18 @@ async def evict_idle_clients_for_account(account_id: str, ctx: "dict | None") ->
     want = "" if account_id in ("", "main") else account_id
     registry: "dict[str, _LiveEntry]" = (ctx or {}).get("live_clients", _live_clients)
     _running_dict = (ctx or {}).get("running", running)
-    keys = [k for k, e in list(registry.items())
-            if (e.account if e.account not in ("", "main") else "") == want
-            and k not in _running_dict and not _session_has_live_subagents(k)]
-    for k in keys:
+    evicted: "list[str]" = []
+    for k, e in list(registry.items()):
+        if (e.account if e.account not in ("", "main") else "") != want:
+            continue
+        # Asked right before each eviction: closing the previous client takes seconds, and by now this
+        # chat may run a turn or hold a new client under the same key.
+        if registry.get(k) is not e or k in _running_dict or _session_has_live_subagents(k):
+            continue
         print(f"[live-client] {k}: evicting after a login to {account_id or 'main'!r}")
+        evicted.append(k)
         await _evict_live_client(k, ctx)
-    return keys
+    return evicted
 
 
 async def rewind_conversation(
@@ -2422,6 +2427,7 @@ async def rewind_conversation(
         resume_drops_turn=rewind_drop_turn_uuid,
         fork_session=True,
         cli_path=_runtime.cli_path(),
+        env=_accounts.env_overrides(),
         stderr=stderr_lines.append,
     )
 

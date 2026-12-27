@@ -63,7 +63,9 @@ def app(tmp_path, acct_env):
     application.router.add_get("/api/accounts", _webapp.api_accounts)
     application.router.add_post("/api/accounts", _webapp.api_accounts_create)
     application.router.add_post("/api/accounts/active", _webapp.api_accounts_activate)
+    application.router.add_post("/api/accounts/off", _webapp.api_accounts_off)
     application.router.add_post("/api/accounts/remove", _webapp.api_accounts_remove)
+    application.router.add_get("/api/projects/{id}/chats", _webapp.api_project_chats_list)
     return application
 
 
@@ -394,3 +396,84 @@ async def test_a_disabled_codex_is_never_started(aiohttp_client, app, monkeypatc
     app["ctx"]["codex_refresh_limits"] = boom
     client = await aiohttp_client(app)
     assert await _codex_block(client, app) is None
+
+
+# ── turning a subscription off ─────────────────────────────────────────────────────────────
+
+async def _main_and_work(client, app, monkeypatch, tmp_path):
+    """`work` is the default; one project and one of its two chats are pinned to `main`."""
+    async def _fake(creds_path=None):
+        return {"limits": [{"kind": "session", "percent": 5, "severity": "normal", "resets_at": "2026-08-21T14:10:00Z"}]}
+    monkeypatch.setattr(_webapp, "_fetch_oauth_usage", _fake)
+    await client.post("/api/accounts", json={"id": "work"}, headers=_hdr(app))
+    _login("work")
+    assert (await client.post("/api/accounts/active", json={"id": "work"}, headers=_hdr(app))).status == 200
+    app["ctx"]["topics"]["1:1"] = {"project": "p", "cwd": str(tmp_path), "account": "main"}
+    pid = _webapp._project_id(str(tmp_path))
+    _webapp._save_chats(app["ctx"], {
+        pid: {"active": "aaaaaa", "chats": [{"id": "aaaaaa", "name": "Main", "provider": "claude", "account": "main"},
+                                            {"id": "bbbbbb", "name": "Two", "provider": "claude"}]},
+        "deleted-project": {"active": "cccccc", "chats": [{"id": "cccccc", "name": "x", "account": "main"}]},
+    })
+    return pid
+
+
+async def _turn(client, app, aid, off):
+    return await client.post("/api/accounts/off", json={"id": aid, "off": off}, headers=_hdr(app))
+
+
+@pytest.mark.asyncio
+async def test_turning_a_subscription_off_and_on(aiohttp_client, app, monkeypatch, tmp_path):
+    client = await aiohttp_client(app)
+    pid = await _main_and_work(client, app, monkeypatch, tmp_path)
+    chats_file = _webapp._chats_path(app["ctx"])
+    before = chats_file.read_text()
+
+    async def chat_accounts():
+        r = await client.get(f"/api/projects/{pid}/chats", headers=_hdr(app))
+        return [c.get("account") for c in (await r.json())["chats"]]
+
+    assert await chat_accounts() == ["main", None]
+    r = await _turn(client, app, "main", True)
+    body = await r.json()
+    assert r.status == 200 and body["active"] == "work"
+    assert body["pins"] == {"chats": 1, "projects": 1}, "chats of a deleted project are nobody's"
+
+    assert await chat_accounts() == [None, None]
+    assert _webapp._find_project_by_id(app["ctx"], pid)["account"] is None
+    usage = await (await client.get("/api/usage", headers=_hdr(app))).json()
+    assert usage["account"] == "work" and usage["accounts"] is None, "one subscription left: the plain payload"
+    rows = {a["id"]: a for a in (await (await client.get("/api/accounts", headers=_hdr(app))).json())["accounts"]}
+    assert rows["main"]["off"] is True and rows["main"]["pins"] == {"chats": 1, "projects": 1}
+    assert rows["work"]["off"] is False and rows["work"]["pins"] == {"chats": 0, "projects": 0}
+
+    assert (await _turn(client, app, "main", False)).status == 200
+    assert await chat_accounts() == ["main", None]
+    assert chats_file.read_text() == before, "no chat record is rewritten either way"
+
+
+@pytest.mark.asyncio
+async def test_the_off_switch_refuses_the_default_and_nonsense(aiohttp_client, app, monkeypatch, tmp_path):
+    client = await aiohttp_client(app)
+    await _main_and_work(client, app, monkeypatch, tmp_path)
+    r = await _turn(client, app, "work", True)
+    assert r.status == 400 and "default" in (await r.json())["error"]
+    for body in ({"id": "ghost", "off": True}, {"id": "main"}, {"id": "main", "off": "yes"}, []):
+        r = await client.post("/api/accounts/off", json=body, headers=_hdr(app))
+        assert r.status == 400, body
+    assert (await client.post("/api/accounts/off", json={"id": "main", "off": True})).status in (401, 403)
+    assert _accounts.is_off("main") is False
+
+
+@pytest.mark.asyncio
+async def test_an_off_subscription_is_not_probed(aiohttp_client, app, monkeypatch, tmp_path):
+    client = await aiohttp_client(app)
+    await _main_and_work(client, app, monkeypatch, tmp_path)
+    await _turn(client, app, "main", True)
+    asked = []
+
+    async def probe(aid, max_age=90.0):
+        asked.append(aid)
+    app["ctx"]["account_auth_status"] = probe
+    assert (await client.get("/api/accounts", headers=_hdr(app))).status == 200
+    assert asked == ["work"]

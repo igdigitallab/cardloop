@@ -121,7 +121,15 @@ export interface AccountRow {
   login_required?: boolean
   /** ISO time the CLI reports the login lapses, when it knows. */
   login_expires_at?: string | null
+  /** The login ended or ends within days (the server owns the threshold). */
+  login_ends_soon?: boolean
+  /** Turned off by the operator: in no menu, never a fallback, its pins ignored. */
+  off?: boolean
+  /** Explicit picks of this subscription; those of an off one count too — turning it on restores them. */
+  pins?: AccountPins
 }
+
+export interface AccountPins { chats: number; projects: number }
 
 /** One cockpit sign-in (`claude auth login` running on the server, waiting for the code). */
 export interface AccountLoginSession {
@@ -794,6 +802,9 @@ export const api = {
   accountActivate: (id: string) =>
     apiFetch<{ ok: boolean; active: string; in_flight: number }>(
       '/api/accounts/active', { method: 'POST', body: JSON.stringify({ id }) }),
+  accountOff: (id: string, off: boolean) =>
+    apiFetch<{ ok: boolean; off: boolean; active: string; pins: AccountPins }>(
+      '/api/accounts/off', { method: 'POST', body: JSON.stringify({ id, off }) }),
   accountRemove: (id: string) =>
     apiFetch<{ ok: boolean; active: string }>(
       '/api/accounts/remove', { method: 'POST', body: JSON.stringify({ id }) }),

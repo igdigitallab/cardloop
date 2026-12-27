@@ -344,16 +344,17 @@ terminal fallback.
 
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
-| `GET` | `/api/accounts` | All selectable accounts: `{id,label,is_main,active,ok,reason,email,plan,shared_ok,shared_broken,same_login_as,login_required,login_expires_at}` + `active`, `accounts_root`, `login_hint`. `login_required` = the CLI says signed out (or the credentials a login would write are missing) | Yes |
+| `GET` | `/api/accounts` | Every account, turned-off ones included: `{id,label,is_main,active,ok,reason,email,plan,shared_ok,shared_broken,same_login_as,login_required,login_expires_at,login_ends_soon,off,pins}` + `active`, `accounts_root`, `login_hint`. `login_required` = the CLI says signed out (or the credentials a login would write are missing) | Yes |
 | `POST` | `/api/accounts` | `{id,label?}` → scaffold `~/.claude-accounts/<id>` with shared symlinks and register it. Returns `linked[]` and `next_step` (the login command). Not usable until logged in | Yes |
 | `POST` | `/api/accounts/active` | `{id}` → every SUBSEQUENT run uses that subscription. `400` + reason if the account has no readable credentials. Response `in_flight` = runs still executing on the previous account | Yes |
+| `POST` | `/api/accounts/off` | `{id, off: true\|false}` → turn a subscription off or back on. Off = in no menu, never a fallback, and an explicit pick of it (chat, project, queued message) counts as "follow the default"; no record is rewritten, so turning it on restores the picks. `400` for the default one. Returns `{active, pins:{chats,projects}}` | Yes |
 | `POST` | `/api/accounts/remove` | `{id}` → forget the account (files on disk are left untouched); active falls back to `main` | Yes |
 | `POST` | `/api/accounts/{id}/login` | Start `claude auth login --claudeai` for that account (its own `CLAUDE_CONFIG_DIR`; `main` = none) → `{login_id, account, state:"waiting_code", url, expires_in}`. One sign-in per account: a new start cancels the previous one. An abandoned or failed attempt never touches existing credentials. `400` + reason if no URL appears within 25 s | Yes |
 | `POST` | `/api/accounts/login/{login_id}/code` | `{code}` → written to the waiting CLI's stdin (never logged). `200 {state:"done", email, account_info, shares_login_with}` (label of another account already on this subscription, "" = none: claude.ai approves whoever is signed in to that browser) or `400 {state:"failed", error}` with the CLI's own reason; a refused code ends that CLI run, so retry = a new `/login` | Yes |
 | `POST` | `/api/accounts/login/{login_id}/cancel` | Kill the waiting CLI | Yes |
 | `GET` | `/api/accounts/{id}/auth-status` | Fresh sign-in state `{account, status:{logged_in,method,email,expires_at}\|null, login_required}`. A credentials file with a token and a future `refreshTokenExpiresAt` answers without spawning the CLI; otherwise `claude auth status --json` | Yes |
 
-A chat send on a signed-out subscription is refused BEFORE the engine runs: `409 {error, login_required:true, account}` — the chat renders a "Log in" button and puts the text back in the composer. `/api/agent-providers` account rows carry `login_required`, `login_expires_at` and `falls_back` (the server swaps an inherited pin only on a failed file check, never on a CLI-reported sign-out).
+A chat send on a signed-out subscription is refused BEFORE the engine runs: `409 {error, login_required:true, account}` — the chat renders a "Log in" button and puts the text back in the composer. `/api/agent-providers` account rows carry `login_required`, `login_expires_at`, `login_ends_soon` (3 days or less) and `falls_back` (the server swaps an inherited pin only on a failed file check, never on a CLI-reported sign-out).
 
 Per-project pinning rides on the ordinary project settings: `POST /api/projects/{id}/settings`
 with `{"account": "<id>"}` pins that project (chat, board cards and deferred runs) to one

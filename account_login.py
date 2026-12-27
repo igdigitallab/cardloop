@@ -31,10 +31,12 @@ import shutil
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
 import accounts
+import fsutil
 import runtime
 
 _REPO = Path(__file__).resolve().parent
@@ -247,6 +249,43 @@ def invalidate_status(account_id: "str | None" = None) -> None:
         _status_cache.clear()
     else:
         _status_cache.pop(account_id, None)
+
+
+# ---------------------------------------------------------------------------------------------
+# "This login ends in N days" — once per login
+# ---------------------------------------------------------------------------------------------
+
+EXPIRY_WATCH_SEC = 6 * 3600
+
+
+async def announce_ending_logins(data: Path, announce: "Callable[[str, str, int], Any]") -> None:
+    """One pass: `announce(account id, label, calendar days left)` for every login inside the warning window
+    that was not announced yet. A new sign-in moves the deadline by weeks, so it is announced in its own
+    time; a deadline rewritten a little differently for the same login is not a new one."""
+    told_file = data / "login-expiry-told.json"
+    try:
+        told = json.loads(told_file.read_text(encoding="utf-8"))
+        assert isinstance(told, dict)
+    except Exception:
+        told = {}
+    for row in accounts.list_accounts():
+        aid, deadline = row["id"], accounts.login_deadline(row["id"])
+        left = (deadline or 0) - time.time()
+        if left <= 0 or not accounts.login_ends_soon(aid) or abs(told.get(aid, 0) - deadline) < 86400:
+            continue
+        told[aid] = deadline
+        fsutil.atomic_write(told_file, json.dumps(told), 0o600)
+        await announce(aid, row["label"], (date.fromtimestamp(deadline) - date.today()).days)
+
+
+async def expiry_watch_loop(data: Path, announce: "Callable[[str, str, int], Any]") -> None:
+    await asyncio.sleep(90)                 # let the service settle and the first browser connect
+    while True:
+        try:
+            await announce_ending_logins(data, announce)
+        except Exception as exc:
+            print(f"[account-login] login-expiry watch failed: {exc!r}")
+        await asyncio.sleep(EXPIRY_WATCH_SEC)
 
 
 # ---------------------------------------------------------------------------------------------

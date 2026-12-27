@@ -569,3 +569,10 @@ test('codex: nothing read yet says exactly that', () => {
   assert.equal(s.pct, '—')
   assert.match(s.title, /limits not read yet/)
 })
+
+test('a login that ends within days is on the row; a far one is not', () => {
+  const p = claude([{ id: 'main', label: 'Main', active: true }, { id: 'work', label: 'work' }])
+  Object.assign(p.accounts![0], { login_expires_at: '2027-01-24T18:49:05Z', login_ends_soon: false })
+  Object.assign(p.accounts![1], { login_expires_at: '2026-12-29T12:55:35Z', login_ends_soon: true })
+  assert.deepEqual(buildRuntimeRows([p], null).map(r => r.loginEnds), [undefined, '2026-12-29T12:55:35Z'])
+})

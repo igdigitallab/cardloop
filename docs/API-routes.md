@@ -11,7 +11,7 @@
 venv/bin/python tools/gen_route_index.py
 ```
 
-210 routes on 182 paths (204 need the session cookie, 6 do not). Methods and paths are exact; the description is the first line of the handler's docstring, or the matching [API.md](API.md) row when the handler has no docstring (a dash means neither has one). Request and response shapes for the main flows are in [API.md](API.md); for the rest, the handler named in the table is the reference.
+211 routes on 183 paths (205 need the session cookie, 6 do not). Methods and paths are exact; the description is the first line of the handler's docstring, or the matching [API.md](API.md) row when the handler has no docstring (a dash means neither has one). Request and response shapes for the main flows are in [API.md](API.md); for the rest, the handler named in the table is the reference.
 
 ## Authentication
 
@@ -35,11 +35,12 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 | Method | Path | Auth | Handler | Description |
 |--------|------|------|---------|-------------|
 | `GET` | `/.well-known/assetlinks.json` | none | `assetlinks_handler` | (unauthenticated) — lets Android open links to this |
-| `GET` | `/api/accounts` | cookie | `api_accounts` | All selectable accounts: `{id,label,is_main,active,ok,reason,email,plan,shared_ok,shared_broken,same_login_as,login_required,login_expires_at}` + `ac…` |
+| `GET` | `/api/accounts` | cookie | `api_accounts` | Every account, turned-off ones included: `{id,label,is_main,active,ok,reason,email,plan,shared_ok,shared_broken,same_login_as,login_required,login_ex…` |
 | `POST` | `/api/accounts` | cookie | `api_accounts_create` | `{id,label?}` → scaffold `~/.claude-accounts/<id>` with shared symlinks and register it. Returns `linked[]` and `next_step` (the login command). Not… |
 | `POST` | `/api/accounts/active` | cookie | `api_accounts_activate` | `{id}` → every SUBSEQUENT run uses that subscription. `400` + reason if the account has no readable credentials. Response `in_flight` = runs still ex… |
 | `POST` | `/api/accounts/login/{login_id}/cancel` | cookie | `api_account_login_cancel` | Kill the waiting CLI |
 | `POST` | `/api/accounts/login/{login_id}/code` | cookie | `api_account_login_code` | `{code}` → written to the waiting CLI's stdin (never logged). `200 {state:"done", email, account_info, shares_login_with}` (label of another account… |
+| `POST` | `/api/accounts/off` | cookie | `api_accounts_off` | `{id, off: true\|false}` → turn a subscription off or back on. Off = in no menu, never a fallback, and an explicit pick of it (chat, project, queued m… |
 | `POST` | `/api/accounts/remove` | cookie | `api_accounts_remove` | `{id}` → forget the account (files on disk are left untouched); active falls back to `main` |
 | `GET` | `/api/accounts/{id}/auth-status` | cookie | `api_account_auth_status` | Fresh sign-in state `{account, status:{logged_in,method,email,expires_at}\|null, login_required}`. A credentials file with a token and a future `refre…` |
 | `POST` | `/api/accounts/{id}/login` | cookie | `api_account_login_start` | Start `claude auth login --claudeai` for that account (its own `CLAUDE_CONFIG_DIR`; `main` = none) → `{login_id, account, state:"waiting_code", url,…` |

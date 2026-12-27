@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { fmtReset, pickClass, fmtPct, limitLabel } from './usageFormat'
 import { RuntimeLine, RuntimeTagChip, rowStats, runtimeStats } from './RuntimeTag'
-import { openAccountLogin } from '../lib/accountLogin'
+import { loginEndsText, openAccountLogin, openSubscriptions } from '../lib/accountLogin'
 import {
   useRuntimeStatus, buildRuntimeRows, fallbackRuntimeRow, globalDefaultAccount, refreshRuntimeStatus,
   serverNow, windowKeys, type RuntimeRow,
@@ -78,14 +78,14 @@ function DefaultSwitch({ rows, now, projectAccount, onSwitched }: {
   )
 }
 
-/** Sign-in from the menu: a red "Log in" per signed-out Claude account, a yellow one per slot
- *  that holds another slot's login (its own subscription is not being used), and a quiet
- *  "log in again" line for the rest (a login the CLI still reports as valid can still be
- *  revoked on claude.ai). All open the ONE cockpit sign-in dialog (lib/accountLogin). */
+/** What needs a sign-in, from the menu: a red "Log in" per signed-out Claude account, a yellow one per
+ *  slot that holds another slot's login (its own subscription is not being used) or whose login ends
+ *  within days. Everything else about subscriptions, signing a healthy one in again included, is
+ *  behind the last line. All open the ONE cockpit sign-in dialog (lib/accountLogin). */
 function AccountSignIn({ rows, onOpen }: { rows: RuntimeRow[]; onOpen: () => void }) {
   const out = rows.filter(r => r.loginRequired)
   const twins = rows.filter(r => !r.loginRequired && r.twin)
-  const ok = rows.filter(r => !r.loginRequired && !r.twin)
+  const ending = rows.filter(r => !r.loginRequired && !r.twin && r.loginEnds)
   if (!rows.length) return null
   const open = (r: RuntimeRow) => { onOpen(); openAccountLogin(r.account!, r.name) }
   return (
@@ -106,17 +106,21 @@ function AccountSignIn({ rows, onOpen }: { rows: RuntimeRow[]; onOpen: () => voi
           <span className="rt-signin-cta">Log in</span>
         </button>
       ))}
-      {ok.length > 0 && (
-        <div className="usage-accounts-foot rt-signin-again">
-          Log in again:{' '}
-          {ok.map((r, i) => (
-            <span key={r.key}>
-              {i > 0 && ' · '}
-              <button className="rt-signin-link" onClick={() => open(r)}>{r.name}</button>
-            </span>
-          ))}
-        </div>
-      )}
+      {ending.map(r => (
+        <button key={r.key} className="rt-signin-btn rt-signin-twin" onClick={() => open(r)}
+                title={`Until ${new Date(r.loginEnds!).toLocaleString()}. After that every turn on it is refused.`}
+                data-testid={`account-ending-${r.account}`}>
+          <RuntimeTagChip tag={r.tag} />
+          <span>{r.name} login {loginEndsText(r.loginEnds!)}</span>
+          <span className="rt-signin-cta">Log in</span>
+        </button>
+      ))}
+      <div className="usage-accounts-foot rt-signin-again">
+        <button className="rt-signin-link" data-testid="manage-subscriptions"
+                onClick={() => { onOpen(); openSubscriptions() }}>
+          Manage subscriptions
+        </button>
+      </div>
     </div>
   )
 }
@@ -207,6 +211,7 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
       <span>{stats.pct}</span>
       {stats.reset && !compact && <span className="usage-sep">—</span>}
       {stats.reset && <span className={compact ? 'rt-pill-reset-short' : undefined}>{stats.reset}</span>}
+      {shown.loginEnds && <span className="rt-pill-ending" title={`The ${shown.name} login ${loginEndsText(shown.loginEnds)}`}>!</span>}
     </>
   )
 

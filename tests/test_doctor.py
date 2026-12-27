@@ -2844,3 +2844,61 @@ def test_retention_failed_sweep_warns(tmp_path):
     f = _retention({"TRANSCRIPT_RETENTION_DAYS": "7"}, tmp_path,
                    {"at": 1_000_000, "days": 7, "error": "PermissionError: denied"}, now=1_000_000 + 60)
     assert f.level == "warn" and "FAILED" in f.value
+
+
+# ─────────────────────────── Subscriptions: turned off, login about to end ─────────────────
+
+@pytest.fixture
+def two_slots(tmp_path, monkeypatch):
+    """`main` and `work` (the default), each login ending in `days[slot]`."""
+    import time
+
+    import accounts
+    monkeypatch.setenv("_CARDLOOP_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CLAUDE_ACCOUNTS_DIR", str(tmp_path / "accts"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "main"))
+    monkeypatch.delenv("CLAUDE_CREDENTIALS_PATH", raising=False)
+    (tmp_path / "main").mkdir()
+    cdir, _ = accounts.scaffold("work")
+    accounts.register("work", "work", str(cdir))
+
+    def sign_in(slot, days):
+        Path(accounts.creds_path(slot)).write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "t", "expiresAt": 1, "refreshTokenExpiresAt": int((time.time() + days * 86400) * 1000)}}))
+    sign_in("main", 20)
+    sign_in("work", 20)
+    accounts.set_active("work")
+    return accounts, sign_in
+
+
+def _levels(facts):
+    return {f.label: f.level for f in facts}
+
+
+def test_accounts_a_login_about_to_end_is_named(two_slots):
+    accounts, sign_in = two_slots
+    assert not [f for f in doctor._probe_accounts() if f.label.startswith("Login")]
+    sign_in("work", 2)
+    assert _levels(doctor._probe_accounts())["Login 'work'"] == "warn"
+    sign_in("work", -1)
+    assert _levels(doctor._probe_accounts())["Login 'work'"] == "fail"
+    sign_in("main", -1)
+    assert _levels(doctor._probe_accounts())["Login 'main'"] == "warn", "not the default: nothing runs on it"
+
+
+def test_a_cancelled_main_that_is_off_is_not_a_problem(two_slots, tmp_path):
+    accounts, sign_in = two_slots
+    sign_in("main", -1)
+    accounts.set_off("main", True)
+    facts = doctor.probe_auth({"CLAUDE_CREDENTIALS_PATH": str(tmp_path / "main" / ".credentials.json")})
+    levels = _levels(facts)
+    assert levels["OAuth credentials"] == "info" and levels["Account 'main'"] == "info"
+    assert "Login 'main'" not in levels
+
+
+def test_a_lapsed_access_token_is_normal_while_the_login_lives(tmp_path):
+    """The CLI renews it every few hours; an idle subscription used to read EXPIRED within a day."""
+    cred = tmp_path / "creds.json"
+    cred.write_text(json.dumps({"claudeAiOauth": {"expiresAt": 1, "refreshTokenExpiresAt": 99999999999999}}))
+    facts = doctor.probe_auth({"CLAUDE_AUTH_MODE": "subscription"}, cred_path=cred)
+    assert _levels(facts)["OAuth credentials"] == "ok"

@@ -278,6 +278,98 @@ def test_an_operators_own_config_dir_is_still_main(acct, monkeypatch, tmp_path):
     assert acct.main_config_dir() == tmp_path / "elsewhere"
 
 
+# ── 4b. a subscription that is turned off ──────────────────────────────────────────────────
+
+def _off(mod, aid):
+    ok, reason = mod.set_off(aid, True)
+    assert ok, reason
+
+
+def test_a_cancelled_main_is_never_a_fallback(acct):
+    """2026-12-27: the personal plan was cancelled, its credentials file still held a token, and every
+    broken `work` run would have landed on it and answered "can't use your Claude subscription"."""
+    _slot(acct, "work")
+    acct.set_active("work")
+    _off(acct, "main")
+    (Path(acct.config_dir("work")) / ".credentials.json").unlink()
+    assert acct.active_id() == "work"
+    assert acct.resolve("main") == "work"
+    assert acct.env_overrides(acct.resolve()) == {"CLAUDE_CONFIG_DIR": acct.config_dir("work")}
+
+
+def test_a_pin_on_an_off_subscription_counts_as_no_pin_and_comes_back(acct):
+    _slot(acct, "work")
+    acct.set_active("work")
+    assert acct.live_pin("main") == "main"
+    _off(acct, "main")
+    assert acct.live_pin("main") is None and acct.live_pin("work") == "work" and acct.live_pin(None) is None
+    assert acct.set_off("main", False) == (True, "")
+    assert acct.live_pin("main") == "main" and acct.resolve("main") == "main"
+
+
+def test_the_default_subscription_cannot_be_turned_off(acct):
+    _slot(acct, "work")
+    ok, reason = acct.set_off("main", True)
+    assert not ok and "default" in reason
+    assert acct.set_off("ghost", True)[0] is False
+    acct.set_active("work")
+    _off(acct, "main")
+    ok, reason = acct.set_active("main")
+    assert not ok and "turned off" in reason
+
+
+def test_removing_the_default_never_revives_an_off_main(acct):
+    _slot(acct, "work")
+    acct.set_active("work")
+    _off(acct, "main")
+    ok, reason = acct.unregister("work")
+    assert not ok and "default" in reason
+    assert acct.active_id() == "work"
+
+
+def test_a_slot_removed_while_off_starts_on_when_added_again(acct):
+    _slot(acct, "work")
+    _off(acct, "work")
+    assert acct.unregister("work") == (True, "")
+    _slot(acct, "work")
+    assert acct.is_off("work") is False
+
+
+def test_an_off_slot_leaves_the_lists_but_not_the_manager(acct):
+    _signed_in_as(acct, "main", "person-1", "org-personal")
+    _slot(acct, "work", "person-1", "org-personal")
+    acct.set_active("work")
+    _off(acct, "main")
+    assert [r["id"] for r in acct.list_accounts()] == ["work"]
+    assert acct.list_accounts()[0]["same_login_as"] == "" and acct.twin_of("work") == ""
+    rows = {r["id"]: r for r in acct.list_accounts(include_off=True)}
+    assert rows["main"]["off"] is True and rows["main"]["plan"] == "max" and rows["work"]["off"] is False
+
+
+def test_an_accounts_file_that_turns_off_its_own_default_is_read_as_on(acct):
+    """Hand-edited or half-restored: there must always be one subscription to run on."""
+    acct._state_path().write_text(json.dumps({"active": "main", "accounts": {}, "off": ["main", "ghost", 3]}))
+    assert acct.active_id() == "main" and acct.validate("main") == (True, "")
+
+
+def test_an_install_that_never_used_the_switch_keeps_its_file_shape(acct):
+    _slot(acct, "work")
+    assert "off" not in json.loads(acct._state_path().read_text())
+
+
+# ── 4c. when a login ends ──────────────────────────────────────────────────────────────────
+
+def test_login_deadline_reads_the_refresh_token_not_the_access_token(acct):
+    path = Path(acct.creds_path("main"))
+    assert acct.login_deadline("main") is None              # an older CLI wrote no deadline
+    creds = json.loads(path.read_text())
+    creds["claudeAiOauth"]["refreshTokenExpiresAt"] = 1_800_000_000_000
+    path.write_text(json.dumps(creds))
+    assert acct.login_deadline("main") == 1_800_000_000
+    path.write_text("{broken")
+    assert acct.login_deadline("main") is None
+
+
 # ── 5. the live-client fingerprint must move with the account ──────────────────────────────
 
 def test_account_changes_the_live_client_fingerprint():

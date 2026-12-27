@@ -289,3 +289,23 @@
 .acct-login-shared { font-size: 13px; color: var(--yellow); }
 .acct-login-fail { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .acct-login-foot { display: flex; justify-content: flex-end; gap: 6px; }
+
+/* ── Subscriptions manager (SubscriptionsDialog) ─────────────────────── */
+.subs-modal { max-width: 480px; }
+.subs-body { display: flex; flex-direction: column; font-size: 13px; }
+.subs-row { padding: 10px 0; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; }
+.subs-row:first-child { border-top: none; padding-top: 0; }
+.subs-row.is-off .subs-head { color: var(--text3); }
+.subs-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.subs-name { font-weight: 600; }
+.subs-email { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text3); font-size: 12px; }
+.subs-state { margin-left: auto; flex: 0 0 auto; font-size: 11px; color: var(--text3); }
+.subs-line { font-size: 12px; color: var(--text2); }
+.subs-warn { color: var(--yellow); }
+.subs-bad { color: var(--red); }
+.subs-actions { display: flex; gap: 6px; flex-wrap: wrap; padding-top: 2px; }
+.subs-actions .btn { font-size: 12px; padding: 4px 10px; width: auto; }
+.subs-msg { font-size: 12px; color: var(--text2); padding-top: 8px; border-top: 1px solid var(--border); }
+@media (max-width: 640px) {
+  .subs-actions .btn { min-height: 40px; padding: 8px 12px; }
+}
