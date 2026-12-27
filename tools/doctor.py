@@ -503,12 +503,17 @@ def _probe_accounts() -> "list[Fact]":
             facts.append(Fact(name, f"unusable — {row['reason']}", level="warn",
                               remedy=f"tools/claude-acct login {row['id']}"))
             continue
+        if row["same_login_as"]:
+            facts.append(Fact(name, f"{who} — signed in to the same Claude account as '{row['same_login_as']}': "
+                                    "both spend one limit", level="warn",
+                              remedy="open claude.ai with the other account (a private window), then sign the slot "
+                                     f"in again: cockpit → runtime menu, or tools/claude-acct login {row['id']}"))
         if not row["shared_ok"]:
             facts.append(Fact(name, f"{who} — NOT sharing {', '.join(row['shared_broken'])} with ~/.claude",
                               level="warn",
                               remedy="session resume and chat history diverge on this account; "
                                      f"re-link with: tools/claude-acct new {row['id']}"))
-        else:
+        elif not row["same_login_as"]:
             facts.append(Fact(name, f"{who} ({row['plan'] or 'plan unknown'})"))
     return facts
 

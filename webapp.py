@@ -9241,19 +9241,22 @@ def _claude_billing() -> str:
 
 
 async def _fetch_oauth_usage(creds_path: "str | None" = None):
-    token = _read_oauth_token(creds_path)
-    if not token:
-        return None
-    headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"}
-    try:
-        async with aiohttp.ClientSession() as s:
-            async with s.get(_OAUTH_USAGE_URL, headers=headers,
-                             timeout=aiohttp.ClientTimeout(total=10)) as r:
-                if r.status != 200:
-                    return None
-                return await r.json()
-    except Exception:
-        return None
+    for _attempt in range(2):
+        token = _read_oauth_token(creds_path)
+        if not token:
+            return None
+        headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"}
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.get(_OAUTH_USAGE_URL, headers=headers,
+                                 timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    body = await r.json() if r.status == 200 else None
+        except Exception:
+            return None
+        # A sign-in finished while we waited: this answer is the previous login's. Ask again.
+        if _read_oauth_token(creds_path) == token:
+            return body
+    return None
 
 
 def _slugify_model_name(name: str) -> str:
@@ -9329,6 +9332,20 @@ async def _other_account_limits(account_id: str) -> dict:
     return entry
 
 
+async def _codex_limits(ctx: dict) -> "dict | None":
+    """The stored Codex limits; an old reading is refreshed behind the answer, for the next poll. Only
+    an install that has never had one waits, briefly, so the first menu is not blank."""
+    data_dir = ctx.get("DATA")
+    # Wired by bot.py only: a ctx built by a unit test must never start the real Codex.
+    refresh = ctx.get("codex_refresh_limits")
+    task = refresh(data_dir) if refresh else None
+    limits = _codex.rate_limits_for_ui(data_dir)
+    if limits is None and task is not None:
+        await asyncio.wait({task}, timeout=3.0)
+        limits = _codex.rate_limits_for_ui(data_dir)
+    return limits
+
+
 async def api_usage(req: web.Request) -> web.Response:
     ctx = req.app["ctx"]
     now = time.time()
@@ -9352,7 +9369,7 @@ async def api_usage(req: web.Request) -> web.Response:
     # Codex limits ride alongside rather than inside `limits` — every existing consumer of
     # that dict (badge dropdown, Usage tab) treats each key as a Claude window, so merging
     # them would silently relabel a Codex window as a Claude one.
-    codex_limits = _codex.rate_limits_for_ui(ctx.get("DATA")) if _codex.codex_enabled() else None
+    codex_limits = await _codex_limits(ctx) if _codex.codex_enabled() else None
 
     # Multi-subscription: only emit the accounts block when the operator actually registered a
     # second one, so a single-account install sees the exact same payload it always did.
@@ -9362,7 +9379,8 @@ async def api_usage(req: web.Request) -> web.Response:
         accounts_block = []
         for info in known:
             row = {k: info[k] for k in ("id", "label", "is_main", "active", "ok", "reason",
-                                        "email", "plan", "shared_ok", "shared_broken")}
+                                        "email", "plan", "shared_ok", "shared_broken",
+                                        "same_login_as")}
             if info["id"] == active:
                 row["limits"], row["limits_ts"] = cached, _usage_cache["ts"] or None
             elif info["ok"]:
@@ -9371,6 +9389,15 @@ async def api_usage(req: web.Request) -> web.Response:
             else:
                 row["limits"], row["limits_ts"] = None, None
             accounts_block.append(row)
+        # Slots on one login share the freshest reading: the one that is not running lets its token
+        # lapse, and the menu prints the number on one row only. Freshness is the windows' own `ts`:
+        # the CLI's passive snapshot carries no reading time of its own.
+        for first in [r for r in accounts_block if not r["same_login_as"]]:
+            group = [first] + [r for r in accounts_block if r["same_login_as"] == first["id"]]
+            best = max(group, key=lambda r: max(((w.get("ts") or 0) for w in (r["limits"] or {}).values()), default=-1))
+            shared = {k: best[k] for k in ("limits", "limits_ts")}
+            for row in group:
+                row.update(shared)
 
     return web.json_response({"limits": cached, "codex": codex_limits, "now": time.time(),
                               "account": active, "accounts": accounts_block,
@@ -9486,7 +9513,11 @@ async def api_account_login_code(req: web.Request) -> web.Response:
     if sess.state != "done":
         return web.json_response({"ok": False, **out, "error": sess.error or "login failed"},
                                  status=400)
-    return web.json_response({"ok": True, **out, "account_info": _accounts.inspect(sess.account_id)})
+    # claude.ai approves whoever is signed in to that browser: a "success" can still be the wrong
+    # person, and then two slots spend one limit. Say so while the operator is looking at it.
+    twin = _accounts.twin_of(sess.account_id)
+    return web.json_response({"ok": True, **out, "account_info": _accounts.inspect(sess.account_id),
+                              "shares_login_with": _accounts.inspect(twin)["label"] if twin else ""})
 
 
 async def api_account_login_cancel(req: web.Request) -> web.Response:
@@ -9504,7 +9535,11 @@ async def api_account_auth_status(req: web.Request) -> web.Response:
 
 
 async def _evict_after_login(account_id: str, ctx: dict) -> None:
-    """A CLI launched while the account was signed out keeps its dead tokens; drop the idle ones."""
+    """A CLI launched while the account was signed out keeps its dead tokens; drop the idle ones. The
+    cached percentages go too: the slot may now hold another subscription."""
+    _usage_cache_others.pop(account_id, None)
+    if _usage_cache.get("account") == account_id:
+        _usage_cache.update({"data": None, "ts": 0.0})
     try:
         import engine as _eng
         await _eng.evict_idle_clients_for_account(account_id, ctx)
@@ -12952,6 +12987,8 @@ async def api_agent_providers(req: web.Request) -> web.Response:
             # name a subscription the server is not going to use.
             "falls_back": not bool(a.get("ok")),
             "login_expires_at": (_st or {}).get("expires_at"),
+            # Signed in to the subscription another row already shows (accounts.list_accounts).
+            "same_login_as": a.get("same_login_as") or "",
         })
     # spec-092 P3: the local endpoint is a BACKEND of claude, not a third provider — the
     # bundled CLI is the harness either way, only ANTHROPIC_BASE_URL changes. Its row is

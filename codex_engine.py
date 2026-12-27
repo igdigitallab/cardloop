@@ -5,6 +5,7 @@ web layer selects this adapter only for provider-pinned Codex chats/cards.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -23,6 +24,10 @@ DEFAULT_CODEX_MODEL = os.getenv("CODEX_MODEL", "").strip()
 CODEX_REASONING_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
 _REGISTRY_TTL_SEC = 300.0
 _registry_cache: dict = {"ts": 0.0, "data": None}
+# Limits (`refresh_rate_limits`): when they were last asked for, the read in flight, the last failure.
+_LIMITS_TTL_SEC = 300.0
+_LIMITS_TIMEOUT_SEC = 20.0
+_limits_state: dict = {"checked": 0.0, "task": None, "error": ""}
 
 
 def _configured_extra_models() -> list[str]:
@@ -353,12 +358,8 @@ def _append_usage(data_dir: Path | None, *, thread_id: str, model: str, project_
 
 
 def _save_rate_limits(data_dir: Path | None, snapshot: dict) -> None:
-    """Persist the newest rate-limit snapshot so the badge survives a restart.
-
-    Codex only PUSHES limits (`account/rateLimits/updated`) during a turn — there is no
-    endpoint to ask. Between runs the last snapshot is all we have, so it goes to disk
-    with the time we heard it; the UI dims a stale one instead of presenting it as live.
-    """
+    """Persist the newest rate-limit snapshot so the badge survives a restart, with the time it was
+    read; the UI dims an old one instead of presenting it as live."""
     if data_dir is None or not snapshot:
         return
     try:
@@ -369,6 +370,58 @@ def _save_rate_limits(data_dir: Path | None, snapshot: dict) -> None:
         tmp.replace(path)
     except Exception as exc:
         print(f"[codex] rate-limit snapshot write failed: {exc}")
+
+
+async def read_rate_limits() -> dict:
+    """Ask Codex for the subscription's limits: a RateLimitSnapshot plus `ordinaryUsageAllowed`.
+
+    Starts one app-server for about a second and spends no quota. Asking is the only way that works:
+    the pushed `account/rateLimits/updated` carries no turn id, so the SDK files it in its global
+    queue and a turn's own stream never sees it."""
+    from pydantic import BaseModel, ConfigDict
+
+    class _Raw(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+    AsyncCodex, _, _ = _sdk()
+    codex = AsyncCodex()
+    try:
+        # Not `async with`: when the timeout cancels a start that hangs, the SDK leaves the process
+        # and its blocked worker thread behind, one more on every retry. close() ends both.
+        await codex.__aenter__()
+        response = await codex._client.request(
+            "account/rateLimits/read", {"excludeResetCreditDetails": True}, response_model=_Raw)
+    finally:
+        await codex.close()
+    raw = response.model_dump(mode="json")
+    limits = raw.get("rateLimits") or {}
+    return {**limits, "ordinaryUsageAllowed": raw.get("ordinaryUsageAllowed")} if limits else {}
+
+
+async def _refresh_rate_limits(data_dir: Path) -> None:
+    try:
+        snapshot = await asyncio.wait_for(read_rate_limits(), _LIMITS_TIMEOUT_SEC)
+        error = ""
+    except Exception as exc:
+        snapshot, error = {}, str(exc) or type(exc).__name__
+    if error and error != _limits_state["error"]:
+        print(f"[codex] could not read the limits: {error}")
+    _limits_state["error"] = error
+    _save_rate_limits(data_dir, snapshot)
+
+
+def refresh_rate_limits(data_dir: Path | None) -> "asyncio.Task | None":
+    """Start reading the limits in the background when the last read is older than the TTL; None when
+    it is not. Concurrent callers share one read, and a failed one waits out the TTL as well, so a
+    signed-out Codex does not start a process on every poll of the badge."""
+    task = _limits_state["task"]
+    if task is not None and not task.done():
+        return task
+    now = time.time()
+    if data_dir is None or now - _limits_state["checked"] < _LIMITS_TTL_SEC:
+        return None
+    _limits_state.update(checked=now, task=asyncio.create_task(_refresh_rate_limits(data_dir)))
+    return _limits_state["task"]
 
 
 def _window_label(window: dict, fallback: str) -> str:
@@ -386,6 +439,11 @@ def _window_label(window: dict, fallback: str) -> str:
     return f"{mins}-minute window"
 
 
+def _window_spent(window: dict | None) -> bool:
+    pct = (window or {}).get("usedPercent")
+    return isinstance(pct, (int, float)) and pct >= 100
+
+
 def _norm_codex_window(window: dict | None, fallback_label: str, *, reached: bool) -> dict | None:
     """One RateLimitWindow → the same row shape the Claude limits use."""
     if not isinstance(window, dict):
@@ -397,7 +455,7 @@ def _norm_codex_window(window: dict | None, fallback_label: str, *, reached: boo
         # forever. Anything below ~2001 cannot be an absolute unix timestamp.
         resets_at = time.time() + resets_at
     return {
-        "status": "rejected" if reached else "allowed",
+        "status": "rejected" if reached or _window_spent(window) else "allowed",
         "resets_at": int(resets_at) if isinstance(resets_at, (int, float)) else None,
         "utilization": (pct / 100.0) if isinstance(pct, (int, float)) else None,
         "label": _window_label(window, fallback_label),
@@ -405,11 +463,10 @@ def _norm_codex_window(window: dict | None, fallback_label: str, *, reached: boo
 
 
 def rate_limits_for_ui(data_dir: Path | None) -> dict | None:
-    """Last known Codex limits in the frontend's row shape, or None if never seen.
+    """Last known Codex limits in the frontend's row shape, or None if never read.
 
-    `ts` is when the snapshot arrived, NOT when it was true — a window may have rolled
-    over since. The badge shows the age; it does not silently refresh a number nobody
-    reported.
+    `ts` is when the snapshot was read — a window may have rolled over since, and the badge shows
+    the age. `refresh_rate_limits` is what keeps it young.
     """
     if data_dir is None:
         return None
@@ -418,7 +475,11 @@ def rate_limits_for_ui(data_dir: Path | None) -> dict | None:
     except Exception:
         return None
     snapshot = raw.get("snapshot") or {}
-    reached = bool(snapshot.get("rateLimitReachedType"))
+    # "A limit was reached" names no window: blame the spent one, and both only when neither is
+    # (a workspace or credit limit). Otherwise a used-up week would lead with the 5-hour window's
+    # "3%, resets in 2h".
+    reached = bool(snapshot.get("rateLimitReachedType")) and not (
+        _window_spent(snapshot.get("primary")) or _window_spent(snapshot.get("secondary")))
     limits: dict = {}
     primary = _norm_codex_window(snapshot.get("primary"), "Primary window", reached=reached)
     if primary:
@@ -427,7 +488,10 @@ def rate_limits_for_ui(data_dir: Path | None) -> dict | None:
     if secondary:
         limits["secondary"] = secondary
     credits = snapshot.get("credits") or {}
-    if credits and not credits.get("unlimited") and not credits.get("hasCredits"):
+    # An empty wallet matters once the plan itself stops serving. While Codex says ordinary usage is
+    # allowed it is just an unused top-up, and a red row beside 16 % would be a false alarm.
+    if (credits and not credits.get("unlimited") and not credits.get("hasCredits")
+            and snapshot.get("ordinaryUsageAllowed") is not True):
         # The failure Igor actually hit: auth fine, subscription fine, wallet empty.
         limits["credits"] = {
             "status": "rejected", "resets_at": None, "utilization": None,
@@ -513,6 +577,7 @@ async def run_codex_engine(
                 usage = payload.token_usage
             elif payload_kind == "TurnCompletedNotification":
                 final_turn = payload.turn
+        _limits_state["checked"] = 0.0   # this turn spent quota: the badge's next poll asks again
         usage_data = _usage_dict(usage)
         duration_ms = getattr(final_turn, "duration_ms", None)
         _append_usage(

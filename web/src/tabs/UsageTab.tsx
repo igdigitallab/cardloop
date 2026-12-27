@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { api, UsageDashboard, UsageLimits, UsageLedger } from '../api'
-import { fmtReset, pickClass, fmtPct, orderedLimitKeys, limitLabel } from '../components/usageFormat'
+import { api, UsageDashboard, UsageLedger } from '../api'
+import { fmtReset, pickClass, fmtPct, limitLabel } from '../components/usageFormat'
+import { buildRuntimeRows, serverNow, useRuntimeStatus, windowKeys } from '../lib/runtimeStatus'
 import {
   PROVIDER_IDS, isAdapterProvider, providerLabel, providerShort, providerSubscription, usageSectionVisible,
   type Provider, type UsageFilter,
@@ -96,40 +97,32 @@ function DailyChart({ rows }: { rows: UsageDashboard['by_day'] }) {
 }
 
 // ── live subscription limits panel (card 3a) ─────────────────────────────────
-function LiveLimitsPanel({ data }: { data: UsageLimits }) {
-  const now = data.now
-  const keys = orderedLimitKeys(data.limits)
-  const rows = keys.map(k => ({ k, d: data.limits[k] })).filter(x => x.d)
-  // Codex windows are labelled by provider: they live in their own payload block precisely
-  // because a bare "Week 71%" next to Claude's rows would read as a Claude number.
-  const codexRows = Object.entries(data.codex?.limits || {}).map(([k, d]) => ({ k, d }))
-  if (!rows.length && !codexRows.length) {
-    return <div className="usage-empty">No live limit data available yet.</div>
-  }
+function LiveLimitsPanel() {
+  const status = useRuntimeStatus()
+  const now = serverNow(status)
+  const all = buildRuntimeRows(status.providers, status.usage)
+  const rows = all.filter(r => r.windows && !r.twin)
+  if (!rows.length) return <div className="usage-empty">No live limit data available yet.</div>
   return (
     <div className="usage-live-limits">
-      {rows.map(({ k, d }) => (
-        <div key={k} className={`usage-limit-row ${pickClass(d)}`}>
-          <span className="usage-limit-label">{limitLabel(k, d)}</span>
-          <span className="usage-limit-pct">{fmtPct(d.utilization) || d.status}</span>
-          <div className="usage-limit-bar">
-            <div className="usage-limit-fill" style={{ width: `${Math.round((d.utilization ?? 0) * 100)}%` }} />
-          </div>
-          <span className="usage-limit-reset">resets {fmtReset(d.resets_at, now)}</span>
-        </div>
-      ))}
-      {codexRows.map(({ k, d }) => (
-        <div key={`codex-${k}`} className={`usage-limit-row ${pickClass(d)}`}>
-          <span className="usage-limit-label">Codex · {limitLabel(k, d)}</span>
-          <span className="usage-limit-pct">{fmtPct(d.utilization) || d.status}</span>
-          <div className="usage-limit-bar">
-            <div className="usage-limit-fill" style={{ width: `${Math.round((d.utilization ?? 0) * 100)}%` }} />
-          </div>
-          <span className="usage-limit-reset">
-            {d.resets_at ? `resets ${fmtReset(d.resets_at, now)}` : '—'}
-          </span>
-        </div>
-      ))}
+      {rows.flatMap(r => {
+        // One block per subscription: slots on one login share it and its name ("Main + work").
+        const name = [r, ...all.filter(o => o.twin?.key === r.key)].map(o => o.name).join(' + ')
+        return windowKeys(r).map(k => {
+          const d = r.windows![k]
+          return (
+            <div key={`${r.key}${k}`} className={`usage-limit-row ${r.stale ? 'usage-dim' : pickClass(d)}`}
+                 title={r.stale && r.ts ? `Read ${fmtReset(now, r.ts)} ago` : undefined}>
+              <span className="usage-limit-label">{name} · {limitLabel(k, d)}</span>
+              <span className="usage-limit-pct">{fmtPct(d.utilization) || d.status}{r.stale && '*'}</span>
+              <div className="usage-limit-bar">
+                <div className="usage-limit-fill" style={{ width: `${Math.round((d.utilization ?? 0) * 100)}%` }} />
+              </div>
+              <span className="usage-limit-reset">{d.resets_at ? `resets ${fmtReset(d.resets_at, now)}` : '—'}</span>
+            </div>
+          )
+        })
+      })}
     </div>
   )
 }
@@ -332,7 +325,6 @@ function ProviderUsageCard({ provider, usage }: { provider: Provider; usage: Pro
 
 export function UsageTab() {
   const [data, setData] = useState<UsageDashboard | null>(null)
-  const [liveLimits, setLiveLimits] = useState<UsageLimits | null>(null)
   const [ledger, setLedger] = useState<UsageLedger | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -349,13 +341,11 @@ export function UsageTab() {
     if (showSpinner) setLoading(true)
     try {
       const sel = models && models.size ? [...models] : undefined
-      const [res, limits, ldg] = await Promise.all([
+      const [res, ldg] = await Promise.all([
         api.usageDashboard(days, sel),
-        api.usage().catch(() => null),
         api.usageLedger(days).catch(() => null),
       ])
       setData(res)
-      if (limits) setLiveLimits(limits)
       if (ldg) setLedger(ldg)
       setError(null)
       // While a background scan is running, re-poll until it settles.
@@ -521,15 +511,13 @@ export function UsageTab() {
           </div>
 
           {/* ── Live subscription limits (card 3a) ── */}
-          {liveLimits && (
-            <div className="usage-card">
-              <div className="usage-card-head">
-                <span className="usage-card-title">Live subscription limits</span>
-                <span className="usage-note">current window utilization</span>
-              </div>
-              <LiveLimitsPanel data={liveLimits} />
+          <div className="usage-card">
+            <div className="usage-card-head">
+              <span className="usage-card-title">Live subscription limits</span>
+              <span className="usage-note">current window utilization</span>
             </div>
-          )}
+            <LiveLimitsPanel />
+          </div>
 
           {/* ── Daily cost ── */}
           <div className="usage-card">

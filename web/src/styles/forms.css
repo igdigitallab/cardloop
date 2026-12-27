@@ -286,5 +286,6 @@
 .acct-login-submit { width: auto; padding: 7px 16px; }
 .acct-login-note { font-size: 12px; color: var(--text3); }
 .acct-login-ok { font-size: 13px; color: var(--green, var(--text)); }
+.acct-login-shared { font-size: 13px; color: var(--yellow); }
 .acct-login-fail { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .acct-login-foot { display: flex; justify-content: flex-end; gap: 6px; }

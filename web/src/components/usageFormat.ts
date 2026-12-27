@@ -56,15 +56,6 @@ export const LIMIT_LABELS: Record<string, string> = {
   overage: 'Overage',
 }
 
-/** Fixed display order for the well-known limit rows; anything else (e.g. seven_day_fable,
- *  a per-model weekly bucket the backend discovered dynamically) is appended after, sorted. */
-const KNOWN_LIMIT_ORDER = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet', 'overage']
-
-export function orderedLimitKeys(limits: Record<string, RawLimit>): string[] {
-  const extra = Object.keys(limits).filter(k => !KNOWN_LIMIT_ORDER.includes(k)).sort()
-  return [...KNOWN_LIMIT_ORDER, ...extra]
-}
-
 /** Row label: static map first, then the server-supplied model label, then the raw key. */
 export function limitLabel(key: string, d: RawLimit | undefined): string {
   return LIMIT_LABELS[key] || d?.label || key

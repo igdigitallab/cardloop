@@ -186,6 +186,79 @@ def test_inspect_never_leaks_a_token(acct):
     assert "SECRET" not in json.dumps(acct.inspect("work"))
 
 
+# ── 4b. two slots, one login ────────────────────────────────────────────────────────────────
+
+def _signed_in_as(mod, aid, account, org):
+    """Whose login a slot holds, as the CLI records it: uuids next to the token."""
+    path = Path(mod.creds_path(aid))
+    creds = json.loads(path.read_text())
+    creds["claudeAiOauth"].update(accountUuid=account, organizationUuid=org)
+    path.write_text(json.dumps(creds))
+
+
+def _slot(mod, aid, account=None, org=None):
+    cdir, _ = mod.scaffold(aid)
+    mod.register(aid, aid, str(cdir))
+    _login(mod, aid, token=f"tok-{aid}")
+    if account:
+        _signed_in_as(mod, aid, account, org)
+
+
+def _twins(mod):
+    return {row["id"]: row["same_login_as"] for row in mod.list_accounts()}
+
+
+def test_a_slot_signed_in_to_mains_subscription_is_marked(acct):
+    """2026-12-23: the work slot was signed in again while claude.ai was open on the personal
+    account. Different tokens, one subscription: the menu showed 83 % twice and nothing said why."""
+    _signed_in_as(acct, "main", "person-1", "org-personal")
+    _slot(acct, "work", "person-1", "org-personal")
+    assert _twins(acct) == {"main": "", "work": "main"}
+    assert acct.twin_of("work") == "main" and acct.twin_of("main") == "work"
+
+
+def test_one_person_on_two_plans_is_two_subscriptions(acct):
+    """A personal plan and a Team seat can share the account uuid; the organization differs, and
+    so do the limits."""
+    _signed_in_as(acct, "main", "person-1", "org-personal")
+    _slot(acct, "work", "person-1", "org-team")
+    assert _twins(acct) == {"main": "", "work": ""}
+    assert acct.twin_of("work") == ""
+
+
+def test_an_unknown_identity_never_matches(acct):
+    """An older CLI wrote no uuids: two unknowns are not the same person."""
+    _slot(acct, "work")
+    assert _twins(acct) == {"main": "", "work": ""}
+
+
+def test_identity_falls_back_to_the_cli_state_file(acct):
+    _signed_in_as(acct, "main", "person-1", "org-personal")
+    _slot(acct, "work")
+    state = Path(acct.config_dir("work")) / ".claude.json"
+    state.write_text(json.dumps({"oauthAccount": {
+        "accountUuid": "person-1", "organizationUuid": "org-personal"}}))
+    assert _twins(acct)["work"] == "main"
+
+
+@pytest.mark.parametrize("creds", [None, {"claudeAiOauth": {"accessToken": "", "refreshToken": ""}}])
+def test_a_signed_out_slot_spends_nothing_and_is_nobodys_twin(acct, creds):
+    """The CLI deletes or blanks the credentials when a login lapses, and ~/.claude.json still names it."""
+    _slot(acct, "work", "person-1", "org-personal")
+    (Path.home() / ".claude.json").write_text(json.dumps({"oauthAccount": {
+        "accountUuid": "person-1", "organizationUuid": "org-personal"}}))
+    path = Path(acct.creds_path("main"))
+    path.unlink() if creds is None else path.write_text(json.dumps(creds))
+    assert acct.twin_of("work") == "" and _twins(acct) == {"main": "", "work": ""}
+
+
+def test_the_first_slot_of_a_shared_login_keeps_its_own_row(acct):
+    _signed_in_as(acct, "main", "person-1", "org-personal")
+    _slot(acct, "a-team", "person-2", "org-team")
+    _slot(acct, "b-team", "person-2", "org-team")
+    assert _twins(acct) == {"main": "", "a-team": "", "b-team": "a-team"}
+
+
 # ── 5. the live-client fingerprint must move with the account ──────────────────────────────
 
 def test_account_changes_the_live_client_fingerprint():

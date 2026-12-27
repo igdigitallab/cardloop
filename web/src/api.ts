@@ -78,8 +78,8 @@ export interface UsageLimitRow {
   /** Window length in seconds when known; picks the SHORTEST window a plan has. */
   period?: number | null
 }
-// Codex reports limits only while a turn is running, so `ts` is when the snapshot
-// arrived — the badge dims an old one rather than passing it off as live.
+// The server asks Codex every few minutes while the cockpit is open and after each Codex turn;
+// `ts` is when the numbers were read — the badge dims an old reading rather than passing it off as live.
 export interface CodexLimits {
   ts: number | null
   plan_type: string | null
@@ -114,6 +114,9 @@ export interface AccountRow {
   shared_broken: string[]
   limits: Record<string, UsageLimitRow> | null
   limits_ts: number | null
+  /** Id of an earlier slot signed in to the SAME subscription ("" = this slot has its own): its
+   *  numbers are that slot's numbers, not a second plan's. */
+  same_login_as?: string
   /** The CLI says this account is signed out (or its credentials are gone) — offer "Log in". */
   login_required?: boolean
   /** ISO time the CLI reports the login lapses, when it knows. */
@@ -131,6 +134,8 @@ export interface AccountLoginSession {
   error: string
   email: string
   expires_in: number
+  /** After a sign-in: label of another slot already on this subscription ("" = none). */
+  shares_login_with?: string
 }
 
 export interface AccountsPayload {

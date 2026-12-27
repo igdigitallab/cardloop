@@ -30,6 +30,13 @@ from test_spec092_runtime_wiring import (  # noqa: F401 — fixtures are used by
 )
 
 
+@pytest.fixture(autouse=True)
+def _own_accounts_registry(tmp_path, monkeypatch):
+    """The accounts.json of the machine running the suite must not decide a test: on a cockpit whose
+    active account is an extra one, a signed-out `main` refused nothing and the first test failed."""
+    monkeypatch.setenv("_CARDLOOP_DATA_DIR", str(tmp_path / "accounts-registry"))
+
+
 def _probe(answers):
     """A fake `auth_status`: answers[(account, fresh?)] -> status; records every call."""
     calls = []
@@ -244,6 +251,21 @@ async def test_login_start_and_code_success(aiohttp_client, fake_ctx, login_app,
     assert r.status == 200
     body = await r.json()
     assert body["state"] == "done" and body["email"] == "w@x.y" and body["account_info"]["ok"] is True
+    assert body["shares_login_with"] == ""
+
+
+@pytest.mark.asyncio
+async def test_login_into_an_already_used_subscription_says_which(aiohttp_client, fake_ctx, login_app, monkeypatch):
+    """claude.ai approves whoever is signed in to the browser. Signing the work slot in with the
+    personal account succeeds, so the success itself has to say both slots now spend one limit."""
+    async def submit(lid, code):
+        return _Sess(state="done", email="me@x.y")
+    monkeypatch.setattr(_al, "submit", submit)
+    monkeypatch.setattr(_webapp._accounts, "inspect", lambda aid: {"id": aid, "ok": True, "label": aid.title()})
+    monkeypatch.setattr(_webapp._accounts, "twin_of", lambda aid: "main" if aid == "work" else "")
+    client = await aiohttp_client(login_app)
+    r = await client.post("/api/accounts/login/L1/code", json={"code": "abc#def"}, headers=_auth(fake_ctx))
+    assert r.status == 200 and (await r.json())["shares_login_with"] == "Main"
 
 
 @pytest.mark.asyncio

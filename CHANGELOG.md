@@ -7,6 +7,20 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Fixed — the limits menu shows every subscription, Codex included
+- Codex had a "—" where its percentage belongs since the row was added: the cockpit waited for a
+  notification its SDK never delivers. It now asks Codex directly (about a second, spends no quota), at
+  most every 5 minutes while the menu is on screen and after each Codex turn.
+- The menu lists all windows of all subscriptions, not only those of the chat on screen; the Usage tab
+  does the same.
+- Two account slots signed in to one Claude account no longer look like two subscriptions with the same
+  percentage. The second one reads `= M` and offers a "Log in"; the sign-in dialog warns that claude.ai
+  approves whoever is signed in to the browser, and says so when it happened. `doctor` and
+  `claude-acct check` report it too.
+- After signing an account in again the menu drops the numbers cached for the previous login.
+- Codex: a used-up week is no longer hidden behind the 5-hour window, and an empty top-up wallet is not
+  an alarm while the plan still serves.
+
 ### Changed — `claude-agent-sdk` 0.2.205
 - Floor 0.2.201 → 0.2.205 (bundled CLI 2.1.358). No model change: all four aliases resolve as before. The
   SDK's own code changed only in how it merges the `sandbox` option, which the cockpit does not pass. An

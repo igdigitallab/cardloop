@@ -16,7 +16,7 @@ import {
   globalDefaultAccount, unusableAccounts, publishCurrentChat, claimCurrentChat, clearCurrentChat,
   getRuntimeSnapshot, serverNow, windowKeys, type CurrentChat,
 } from './runtimeStatus'
-import { runtimeStats } from '../components/RuntimeTag'
+import { runtimeStats, rowStats } from '../components/RuntimeTag'
 import type { AgentProviderInfo } from '../types'
 import type { UsageLimits, UsageLimitRow } from '../api'
 
@@ -26,14 +26,14 @@ function win(utilization: number, resetsIn = 3600, status = 'allowed'): UsageLim
   return { status, resets_at: NOW + resetsIn, utilization, ts: NOW }
 }
 
-function claude(accounts: { id: string; label: string; active?: boolean; available?: boolean }[],
+function claude(accounts: { id: string; label: string; active?: boolean; available?: boolean; same_login_as?: string }[],
   backends: { id: string; label: string; available: boolean }[] = []): AgentProviderInfo {
   return {
     provider: 'claude', enabled: true, available: true, authenticated: true,
     models: [{ value: 'opus', label: 'Opus', default: true } as never],
     reasoning_levels: [], capabilities: {},
     accounts: accounts.map(a => ({ id: a.id, label: a.label, active: !!a.active,
-      available: a.available ?? true })),
+      available: a.available ?? true, same_login_as: a.same_login_as })),
     backends: [{ id: '', label: 'Claude subscription', available: true, models: [] },
       ...backends.map(b => ({ ...b, models: [{ value: 'qwen', label: 'qwen' }] }))],
   }
@@ -468,4 +468,104 @@ test('fallback row: an unknown provider has no account dimension - it is named b
   const u = fallbackRuntimeRow('gemini:acct:', 'claude:main:', null, NOW)
   assert.equal(u.name, 'gemini')
   assert.equal(u.provider, 'gemini')
+})
+
+// ── Two slots on one login (2026-12-27) ─────────────────────────────────────
+// The work slot had been signed in with the personal account: two rows, two tokens, one
+// subscription. The menu showed "83%" twice, and nothing said the second plan was not in use.
+
+const TWINS = [claude([
+  { id: 'main', label: 'Main' }, { id: 'work', label: 'work', active: true, same_login_as: 'main' },
+]), CODEX]
+
+const TWIN_USAGE: UsageLimits = {
+  limits: { seven_day: win(0.83, 100_000) }, now: NOW, account: 'work',
+  accounts: ['main', 'work'].map(id => ({
+    id, label: id, is_main: id === 'main', active: id === 'work', ok: true, reason: '', email: '', plan: 'max',
+    shared_ok: true, shared_broken: [], limits: { seven_day: win(0.83, 100_000) }, limits_ts: NOW - 30,
+  })),
+}
+
+test('twin: in a list the second slot points at the first instead of repeating its number', () => {
+  const rows = buildRuntimeRows(TWINS, TWIN_USAGE)
+  const work = rows.find(r => r.key === 'claude:work:')!
+  assert.deepEqual(work.twin, { key: 'claude:main:', tag: 'M', name: 'Main' })
+  assert.equal(rows.find(r => r.key === 'claude:main:')!.twin, undefined)
+  const s = rowStats(work, NOW)
+  assert.equal(s.pct, '= M')
+  assert.equal(s.reset, '')
+  assert.equal(s.cls, 'usage-yellow')
+  assert.match(s.title, /same Claude account as Main/)
+})
+
+test('twin: the pill of a chat that runs on that slot still shows what is spent', () => {
+  const work = buildRuntimeRows(TWINS, TWIN_USAGE).find(r => r.key === 'claude:work:')!
+  assert.equal(runtimeStats(work, NOW).pct, '83%')
+})
+
+test('twin: a signed-out slot reads as signed out, not as a twin', () => {
+  const rows = buildRuntimeRows([claude([
+    { id: 'main', label: 'Main', active: true },
+    { id: 'work', label: 'work', available: false, same_login_as: 'main' }])], null)
+  assert.equal(rows.find(r => r.key === 'claude:work:')!.twin, undefined)
+})
+
+test('twin: a slot keeps its own number while the one it points at is signed out', () => {
+  const rows = buildRuntimeRows([claude([
+    { id: 'main', label: 'Main', available: false },
+    { id: 'work', label: 'work', active: true, same_login_as: 'main' }])], TWIN_USAGE)
+  const work = rows.find(r => r.key === 'claude:work:')!
+  assert.equal(work.twin, undefined)
+  assert.equal(rowStats(work, NOW).pct, '83%')
+  // …and it is the only row with that number: one subscription, one 83 %.
+  assert.equal(rows.find(r => r.key === 'claude:main:')!.windows, null)
+})
+
+test('twin: with the first slot signed out, the others point at the first one that works', () => {
+  const rows = buildRuntimeRows([claude([
+    { id: 'main', label: 'Main', available: false },
+    { id: 'alpha', label: 'alpha', active: true, same_login_as: 'main' },
+    { id: 'beta', label: 'beta', same_login_as: 'main' }])], null)
+  assert.equal(rows.find(r => r.key === 'claude:alpha:')!.twin, undefined)
+  assert.equal(rows.find(r => r.key === 'claude:beta:')!.twin?.name, 'alpha')
+})
+
+test('twin: a pointer at a slot the registry does not list is ignored', () => {
+  const rows = buildRuntimeRows([claude([{ id: 'work', label: 'work', active: true, same_login_as: 'gone' }])], null)
+  assert.equal(rows[0].twin, undefined)
+})
+
+// ── Codex limits are read on request, not only during a turn ────────────────
+
+test('codex: both windows have a number; a reading older than 15 minutes is dimmed', () => {
+  const usage = (age: number): UsageLimits => ({
+    limits: {}, now: NOW, account: 'main',
+    codex: { ts: NOW - age, plan_type: 'team', limit_name: null, limits: {
+      primary: { ...win(0, 18_000), label: '5-hour window' }, secondary: { ...win(0.16, 500_000), label: 'Week' } } },
+  })
+  const fresh = buildRuntimeRows([CODEX], usage(60))[0]
+  assert.equal(runtimeStats(fresh, NOW).pct, '0%')
+  assert.equal(runtimeStats(fresh, NOW).cls, 'usage-green')
+  assert.deepEqual(windowKeys(fresh), ['primary', 'secondary'])
+  assert.equal(runtimeStats(buildRuntimeRows([CODEX], usage(1000))[0], NOW).pct, '0%*')
+})
+
+test('codex: a plan with only a weekly window leads with it', () => {
+  const row = buildRuntimeRows([CODEX], { limits: {}, now: NOW, account: 'main',
+    codex: { ts: NOW - 60, plan_type: 'pro', limit_name: null, limits: { secondary: win(0.16, 500_000) } } })[0]
+  assert.equal(runtimeStats(row, NOW).pct, '16%')
+})
+
+test('codex: a window that just rolled over is not "never read"', () => {
+  const row = buildRuntimeRows([CODEX], { limits: {}, now: NOW, account: 'main',
+    codex: { ts: NOW - 60, plan_type: 'team', limit_name: null, limits: { primary: win(0.9, -5) } } })[0]
+  const s = runtimeStats(row, NOW)
+  assert.equal(s.pct, '—')
+  assert.match(s.title, /has just reset/)
+})
+
+test('codex: nothing read yet says exactly that', () => {
+  const s = runtimeStats(buildRuntimeRows([CODEX], null)[0], NOW)
+  assert.equal(s.pct, '—')
+  assert.match(s.title, /limits not read yet/)
 })

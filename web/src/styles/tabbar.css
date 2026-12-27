@@ -281,7 +281,8 @@
 .rt-follow .rt-line-stat { color: var(--text3); }
 .rt-head-note { text-transform: none; letter-spacing: 0; }
 .rt-error { color: var(--red); }
-/* Sign-in from the runtime menu: red rows for signed-out accounts, a quiet re-login line. */
+/* Sign-in from the runtime menu: red rows for signed-out accounts, yellow for a slot on another
+   slot's login, a quiet re-login line. */
 .rt-signin { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
 .rt-signin-btn {
   display: flex; align-items: center; gap: 6px; width: 100%;
@@ -290,9 +291,10 @@
 }
 .rt-signin-btn:hover { background: var(--bg3); }
 .rt-signin-cta {
-  margin-left: auto; padding: 1px 7px; border: 1px solid var(--red); border-radius: var(--radius-sm);
+  margin-left: auto; padding: 1px 7px; border: 1px solid currentColor; border-radius: var(--radius-sm);
   font-weight: 600;
 }
+.rt-signin-btn.rt-signin-twin { color: var(--yellow); }
 .rt-signin-again { padding-top: 2px; }
 .rt-signin-link {
   background: none; border: none; padding: 0; color: var(--text2); font: inherit;
@@ -320,6 +322,7 @@
 .rt-seg-btn:hover:not(:disabled) { background: var(--bg3); }
 .rt-seg-btn.is-active { color: var(--text); border-color: var(--text3); background: var(--accent-subtle); cursor: default; }
 .rt-seg-btn:disabled:not(.is-active) { opacity: .45; cursor: default; }
+.rt-seg-pct.usage-yellow { color: var(--yellow); }
 .usage-dropdown { min-width: 300px; }
 /* Mobile: positioned fixed + full-width by UsageBadge; scroll if the list outgrows the screen. */
 .usage-compact .usage-dropdown { max-height: 70vh; overflow-y: auto; }

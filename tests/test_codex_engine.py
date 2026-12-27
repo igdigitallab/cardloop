@@ -186,6 +186,31 @@ async def test_run_start_resume_usage_and_interrupt(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_turn_makes_the_stored_limits_due_again(monkeypatch, tmp_path):
+    """The badge asks for the limits every few minutes; a turn has just spent some of them, so the
+    next poll must not show the number from before it."""
+    monkeypatch.setenv("CODEX_ENABLED", "true")
+    _FakeCodex.notifications = _adapter_notifications()
+    monkeypatch.setattr(
+        codex_engine, "_sdk",
+        lambda: (_FakeCodex, SimpleNamespace(deny_all="deny_all"), SimpleNamespace(full_access="full", read_only="read")),
+    )
+
+    async def read():
+        return {"primary": {"usedPercent": 5, "windowDurationMins": 300}}
+    monkeypatch.setattr(codex_engine, "read_rate_limits", read)
+    await codex_engine.refresh_rate_limits(tmp_path)
+    assert codex_engine.refresh_rate_limits(tmp_path) is None
+    [event async for event in codex_engine.run_codex_engine(
+        project_name="demo", cwd=str(tmp_path), prompt="do it", session_key="chat:demo",
+        model="gpt-test", ctx={"running": {}, "DATA": tmp_path},
+    )]
+    due = codex_engine.refresh_rate_limits(tmp_path)
+    assert due is not None
+    await due
+
+
+@pytest.mark.asyncio
 async def test_disabled_adapter_rejects_without_importing_sdk(monkeypatch):
     monkeypatch.setenv("CODEX_ENABLED", "false")
     monkeypatch.setattr(codex_engine, "_sdk", lambda: (_ for _ in ()).throw(AssertionError("must stay lazy")))

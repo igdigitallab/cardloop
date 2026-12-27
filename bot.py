@@ -135,6 +135,7 @@ def _build_ctx() -> dict:
         print("[e2e] E2E_FAKE_ENGINE=1 — ctx['run_engine'] replaced by e2e_fake_engine.run_engine")
     ctx["run_codex_engine"] = codex_engine.run_codex_engine
     ctx["codex_provider_info"] = codex_engine.provider_info
+    ctx["codex_refresh_limits"] = codex_engine.refresh_rate_limits
     # spec-095: registered unconditionally (like Codex) — the engine itself refuses a run while
     # GROK_ENABLED is off, so a chat pinned to Grok errors instead of falling back to Claude.
     ctx["run_grok_engine"] = grok_engine.run_grok_engine

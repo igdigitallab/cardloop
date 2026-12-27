@@ -85,6 +85,8 @@ for a in accounts.list_accounts():
         bits.append(f"UNUSABLE: {a['reason']}")
     if not a["shared_ok"]:
         bits.append("NOT SHARED: " + ",".join(a["shared_broken"]))
+    if a["same_login_as"]:
+        bits.append(f"SAME LOGIN AS {a['same_login_as']}: both spend one limit")
     print(f"{mark} {a['id']:<12} {a['label']:<16} {' · '.join(bits)}")
 print("\n* = the account every new cockpit run uses")
 PY
@@ -104,6 +106,10 @@ print(f"plan       : {info['plan'] or '—'}")
 print(f"email      : {info['email'] or '—'}")
 if info["expires_at"]:
     print(f"token exp  : {datetime.datetime.fromtimestamp(info['expires_at'])}")
+twin = accounts.twin_of(info["id"])
+if twin:
+    print(f"⚠ signed in to the same Claude account as '{twin}': both slots spend one limit. claude.ai "
+          f"approves whoever is signed in to the browser; open the link in a private window and log in again.")
 if not info["shared_ok"]:
     print(f"⚠ NOT shared with ~/.claude: {', '.join(info['shared_broken'])} "
           f"— session resume and history will diverge on this account")

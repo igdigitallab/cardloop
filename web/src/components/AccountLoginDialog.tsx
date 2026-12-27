@@ -11,7 +11,7 @@ import { Modal, ModalHead } from './Modal'
 import {
   ACCOUNT_LOGIN_OPEN, announceAccountLogin, cleanLoginCode, type AccountLoginRequest,
 } from '../lib/accountLogin'
-import { refreshRuntimeStatus } from '../lib/runtimeStatus'
+import { refreshRuntimeStatus, useRuntimeProviders } from '../lib/runtimeStatus'
 
 type Phase = 'starting' | 'waiting' | 'exchanging' | 'done' | 'failed'
 
@@ -25,6 +25,7 @@ export function AccountLoginDialog({ account, label, onClose }: {
   const [code, setCode] = useState('')
   const [error, setError] = useState('')
   const [email, setEmail] = useState('')
+  const [sharedWith, setSharedWith] = useState('')
   const [opened, setOpened] = useState(false)
   const [copied, setCopied] = useState(false)
   const loginIdRef = useRef<string | null>(null)
@@ -32,6 +33,7 @@ export function AccountLoginDialog({ account, label, onClose }: {
   phaseRef.current = phase
   const codeRef = useRef<HTMLInputElement>(null)
   const name = label || account
+  const severalAccounts = (useRuntimeProviders().find(p => p.provider === 'claude')?.accounts?.length ?? 0) > 1
 
   const start = useCallback(async () => {
     setPhase('starting'); setError(''); setCode(''); setOpened(false); setSession(null)
@@ -81,6 +83,7 @@ export function AccountLoginDialog({ account, label, onClose }: {
       const r = await api.accountLoginCode(session.login_id, c)
       loginIdRef.current = null
       setEmail(r.email || '')
+      setSharedWith(r.shares_login_with || '')
       setPhase('done')
       announceAccountLogin(account)
       refreshRuntimeStatus()
@@ -112,6 +115,13 @@ export function AccountLoginDialog({ account, label, onClose }: {
                   </button>
                 </div>
                 <div className="acct-login-url" title={session.url}>{session.url}</div>
+                {/* The page never asks which account: it approves the one the browser is signed in to. */}
+                {severalAccounts && (
+                  <div className="acct-login-note" data-testid="account-login-whose">
+                    The page signs in whoever is logged in to claude.ai in that browser. If that is another
+                    account, copy the link into a private window.
+                  </div>
+                )}
               </div>
             </div>
             <div className={`acct-login-step${opened ? '' : ' acct-login-step-dim'}`}>
@@ -150,6 +160,12 @@ export function AccountLoginDialog({ account, label, onClose }: {
             ✓ {name} is logged in{email ? <> as <b>{email}</b></> : ''}. Send your message again.
           </div>
         )}
+        {phase === 'done' && sharedWith && (
+          <div className="acct-login-shared" data-testid="account-login-shared">
+            ⚠ This is the same Claude account as <b>{sharedWith}</b>: both now spend one limit. To use another
+            subscription, log in again and open the link in a private window.
+          </div>
+        )}
 
         {phase === 'failed' && (
           <div className="acct-login-fail" data-testid="account-login-error">
@@ -159,9 +175,9 @@ export function AccountLoginDialog({ account, label, onClose }: {
         )}
 
         <div className="acct-login-foot">
-          {phase === 'failed' && (
+          {(phase === 'failed' || (phase === 'done' && sharedWith)) && (
             <button className="btn btn-secondary" onClick={() => void start()} data-testid="account-login-retry">
-              Try again
+              {phase === 'failed' ? 'Try again' : 'Log in again'}
             </button>
           )}
           <button className="btn btn-ghost" onClick={onClose}>{phase === 'done' ? 'Close' : 'Cancel'}</button>

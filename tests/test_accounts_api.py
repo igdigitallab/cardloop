@@ -226,3 +226,171 @@ async def test_project_settings_reject_unknown_account(aiohttp_client, tmp_path,
     r = await client.post("/api/projects/proj/settings", json={"account": ""}, headers=hdr)
     assert r.status == 200 and (await r.json())["settings"]["account"] is None
     assert "account" not in ctx["topics"]["1:1"]
+
+
+async def _work_on_mains_login(client, app, slots=("work",)):
+    for aid in slots:
+        await client.post("/api/accounts", json={"id": aid}, headers=_hdr(app))
+        _login(aid)
+    for aid in ("main", *slots):
+        path = Path(_accounts.creds_path(aid))
+        creds = json.loads(path.read_text())
+        creds["claudeAiOauth"].update(accountUuid="p1", organizationUuid="o1")
+        path.write_text(json.dumps(creds))
+
+
+async def test_a_slot_on_mains_login_is_marked_in_the_payload(aiohttp_client, app, monkeypatch):
+    """Two rows with one number must say they are one subscription."""
+    async def fake_fetch(creds_path=None):
+        return {"seven_day": {"utilization": 83, "resets_at": None}}
+
+    monkeypatch.setattr(_webapp, "_fetch_oauth_usage", fake_fetch)
+    client = await aiohttp_client(app)
+    await _work_on_mains_login(client, app)
+    body = await (await client.get("/api/usage", headers=_hdr(app))).json()
+    assert {a["id"]: a["same_login_as"] for a in body["accounts"]} == {"main": "", "work": "main"}
+
+
+async def test_slots_on_one_login_share_the_reading_that_worked(aiohttp_client, app, monkeypatch):
+    """Everything runs on work, so main's token lapses. The menu prints the shared number on main's
+    row only: without the live reading there it would print none at all."""
+    async def fake_fetch(creds_path=None):
+        if creds_path and creds_path.endswith("/work/.credentials.json"):
+            return {"seven_day": {"utilization": 83, "resets_at": None}}
+        return None                                     # main: 401
+
+    monkeypatch.setattr(_webapp, "_fetch_oauth_usage", fake_fetch)
+    client = await aiohttp_client(app)
+    await _work_on_mains_login(client, app)
+    await client.post("/api/accounts/active", json={"id": "work"}, headers=_hdr(app))
+    body = await (await client.get("/api/usage", headers=_hdr(app))).json()
+    rows = {a["id"]: a for a in body["accounts"]}
+    assert rows["main"]["limits"]["seven_day"]["utilization"] == pytest.approx(0.83)
+    assert rows["main"]["limits_ts"] == rows["work"]["limits_ts"]
+
+
+async def test_every_slot_on_one_login_gets_the_reading_that_worked(aiohttp_client, app, monkeypatch):
+    async def fake_fetch(creds_path=None):
+        if creds_path and creds_path.endswith("/zeta/.credentials.json"):
+            return {"seven_day": {"utilization": 83, "resets_at": None}}
+        return None
+
+    monkeypatch.setattr(_webapp, "_fetch_oauth_usage", fake_fetch)
+    client = await aiohttp_client(app)
+    await _work_on_mains_login(client, app, slots=("alpha", "zeta"))
+    body = await (await client.get("/api/usage", headers=_hdr(app))).json()
+    assert {a["id"]: a["limits"]["seven_day"]["utilization"] for a in body["accounts"]} == {
+        "main": 0.83, "alpha": 0.83, "zeta": 0.83}
+
+
+async def test_an_old_reading_never_hides_that_the_running_slot_is_cut_off(aiohttp_client, app, monkeypatch):
+    """The usage endpoint answers 429 for both slots; the CLI just reported the week as spent. The
+    other slot's two-day-old 20 % must not win over that."""
+    import time
+    monkeypatch.setattr(_webapp, "_fetch_oauth_usage", lambda *a, **k: _noop())
+    now, old = time.time(), time.time() - 48 * 3600
+    app["ctx"]["rate_limits"] = {"seven_day": {"status": "rejected", "utilization": 1.0, "resets_at": None, "ts": now}}
+    client = await aiohttp_client(app)
+    await _work_on_mains_login(client, app)
+    await client.post("/api/accounts/active", json={"id": "work"}, headers=_hdr(app))
+    _webapp._usage_cache_others["main"] = {"ts": old, "checked": now, "limits": {
+        "seven_day": {"status": "allowed", "utilization": 0.2, "resets_at": None, "ts": old}}}
+    body = await (await client.get("/api/usage", headers=_hdr(app))).json()
+    assert [a["limits"]["seven_day"]["utilization"] for a in body["accounts"]] == [1.0, 1.0]
+
+
+async def test_a_reading_that_was_on_its_way_during_a_sign_in_is_asked_again(aiohttp_client, app, monkeypatch):
+    """The answer to the old token arrives after the slot changed hands: it is the old subscription's."""
+    creds = Path(_accounts.creds_path("main"))
+
+    async def usage(req):
+        token = req.headers["Authorization"].removeprefix("Bearer ")
+        if token == "tok-main":
+            creds.write_text(json.dumps({"claudeAiOauth": {"accessToken": "tok-new"}}))   # signed in meanwhile
+        return web.json_response({"seven_day": {"utilization": 83 if token == "tok-main" else 23}})
+    upstream = web.Application()
+    upstream.router.add_get("/usage", usage)
+    server = (await aiohttp_client(upstream)).server
+    monkeypatch.setattr(_webapp, "_OAUTH_USAGE_URL", str(server.make_url("/usage")))
+    assert (await _webapp._fetch_oauth_usage(str(creds)))["seven_day"]["utilization"] == 23
+
+
+@pytest.mark.parametrize("active", ["main", "work"])
+async def test_a_new_login_drops_the_previous_subscriptions_numbers(aiohttp_client, app, monkeypatch, active):
+    """The slot was signed in to another subscription; its cached percentages belong to the old one."""
+    pct = {"value": 83}
+
+    async def fake_fetch(creds_path=None):
+        return {"seven_day": {"utilization": pct["value"], "resets_at": None}}
+
+    monkeypatch.setattr(_webapp, "_fetch_oauth_usage", fake_fetch)
+    client = await aiohttp_client(app)
+    await client.post("/api/accounts", json={"id": "work"}, headers=_hdr(app))
+    _login("work")
+    await client.post("/api/accounts/active", json={"id": active}, headers=_hdr(app))
+    await client.get("/api/usage", headers=_hdr(app))
+    pct["value"] = 23
+    await _webapp._evict_after_login("work", app["ctx"])
+    body = await (await client.get("/api/usage", headers=_hdr(app))).json()
+    work = next(a for a in body["accounts"] if a["id"] == "work")
+    assert work["limits"]["seven_day"]["utilization"] == pytest.approx(0.23)
+
+
+# ── Codex limits ride in the same payload ───────────────────────────────────────────────────
+
+def _codex_snapshot(used):
+    return {"planType": "team", "ordinaryUsageAllowed": True,
+            "primary": {"usedPercent": used, "resetsAt": 4_102_444_800, "windowDurationMins": 300}}
+
+
+async def _codex_block(client, app):
+    return (await (await client.get("/api/usage", headers=_hdr(app))).json())["codex"]
+
+
+async def test_the_first_codex_reading_is_already_in_the_first_answer(aiohttp_client, app, monkeypatch):
+    import codex_engine
+    monkeypatch.setenv("CODEX_ENABLED", "true")
+    monkeypatch.setattr(_webapp, "_fetch_oauth_usage", lambda *a, **k: _noop())
+
+    async def read():
+        return _codex_snapshot(37)
+    monkeypatch.setattr(codex_engine, "read_rate_limits", read)
+    app["ctx"]["codex_refresh_limits"] = codex_engine.refresh_rate_limits
+    client = await aiohttp_client(app)
+    block = await _codex_block(client, app)
+    assert block["limits"]["primary"]["utilization"] == pytest.approx(0.37)
+
+
+async def test_a_slow_codex_never_holds_the_claude_numbers(aiohttp_client, app, monkeypatch):
+    """With a stored reading the answer goes out at once; the new one is there on the next poll."""
+    import asyncio
+    import time
+    import codex_engine
+    monkeypatch.setenv("CODEX_ENABLED", "true")
+    monkeypatch.setattr(_webapp, "_fetch_oauth_usage", lambda *a, **k: _noop())
+    codex_engine._save_rate_limits(app["ctx"]["DATA"], _codex_snapshot(10))
+    release = asyncio.Event()
+
+    async def read():
+        await release.wait()
+        return _codex_snapshot(55)
+    monkeypatch.setattr(codex_engine, "read_rate_limits", read)
+    app["ctx"]["codex_refresh_limits"] = codex_engine.refresh_rate_limits
+    client = await aiohttp_client(app)
+    t0 = time.monotonic()
+    block = await _codex_block(client, app)
+    assert time.monotonic() - t0 < 1.0 and block["limits"]["primary"]["utilization"] == pytest.approx(0.10)
+    release.set()
+    await codex_engine._limits_state["task"]
+    assert (await _codex_block(client, app))["limits"]["primary"]["utilization"] == pytest.approx(0.55)
+
+
+async def test_a_disabled_codex_is_never_started(aiohttp_client, app, monkeypatch):
+    monkeypatch.setenv("CODEX_ENABLED", "false")
+    monkeypatch.setattr(_webapp, "_fetch_oauth_usage", lambda *a, **k: _noop())
+
+    def boom(*_a, **_k):
+        raise AssertionError("a disabled provider must not be asked")
+    app["ctx"]["codex_refresh_limits"] = boom
+    client = await aiohttp_client(app)
+    assert await _codex_block(client, app) is None

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { fmtReset, pickClass, fmtPct, limitLabel } from './usageFormat'
-import { RuntimeLine, RuntimeTagChip, runtimeStats } from './RuntimeTag'
+import { RuntimeLine, RuntimeTagChip, rowStats, runtimeStats } from './RuntimeTag'
 import { openAccountLogin } from '../lib/accountLogin'
 import {
   useRuntimeStatus, buildRuntimeRows, fallbackRuntimeRow, globalDefaultAccount, refreshRuntimeStatus,
@@ -53,7 +53,7 @@ function DefaultSwitch({ rows, now, projectAccount, onSwitched }: {
       <div className="usage-accounts-head">Default — unpinned chats &amp; board cards</div>
       <div className="rt-seg">
         {rows.map(r => {
-          const s = runtimeStats(r, now, true)
+          const s = rowStats(r, now, true)
           return (
             <button
               key={r.key}
@@ -78,12 +78,14 @@ function DefaultSwitch({ rows, now, projectAccount, onSwitched }: {
   )
 }
 
-/** Sign-in from the menu: a red "Log in" per signed-out Claude account, and a quiet
+/** Sign-in from the menu: a red "Log in" per signed-out Claude account, a yellow one per slot
+ *  that holds another slot's login (its own subscription is not being used), and a quiet
  *  "log in again" line for the rest (a login the CLI still reports as valid can still be
- *  revoked on claude.ai). Both open the ONE cockpit sign-in dialog (lib/accountLogin). */
+ *  revoked on claude.ai). All open the ONE cockpit sign-in dialog (lib/accountLogin). */
 function AccountSignIn({ rows, onOpen }: { rows: RuntimeRow[]; onOpen: () => void }) {
   const out = rows.filter(r => r.loginRequired)
-  const ok = rows.filter(r => !r.loginRequired)
+  const twins = rows.filter(r => !r.loginRequired && r.twin)
+  const ok = rows.filter(r => !r.loginRequired && !r.twin)
   if (!rows.length) return null
   const open = (r: RuntimeRow) => { onOpen(); openAccountLogin(r.account!, r.name) }
   return (
@@ -93,6 +95,14 @@ function AccountSignIn({ rows, onOpen }: { rows: RuntimeRow[]; onOpen: () => voi
                 title={r.reason || 'signed out'} data-testid={`account-login-${r.account}`}>
           <RuntimeTagChip tag={r.tag} />
           <span>{r.name} is signed out</span>
+          <span className="rt-signin-cta">Log in</span>
+        </button>
+      ))}
+      {twins.map(r => (
+        <button key={r.key} className="rt-signin-btn rt-signin-twin" onClick={() => open(r)}
+                title={rowStats(r, 0).title} data-testid={`account-twin-${r.account}`}>
+          <RuntimeTagChip tag={r.tag} />
+          <span>{r.name} uses {r.twin!.name}&rsquo;s login</span>
           <span className="rt-signin-cta">Log in</span>
         </button>
       ))}
@@ -181,6 +191,9 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
 
   const stats = runtimeStats(shown, now, compact)
   const claudeAccounts = rows.filter(r => r.provider === 'claude' && r.account)
+  // Every subscription's windows, not only the one on screen: the pill and the list carry one
+  // number each, and a free 5-hour window says nothing about the week behind it.
+  const detailed = (rows.some(r => r.key === shown.key) ? rows : [shown, ...rows]).filter(r => r.windows && !r.twin)
   const scope = current ? 'this chat' : 'default (no chat on screen)'
 
   function handleSwitched(msg: string) {
@@ -289,25 +302,23 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
           {current?.error && <div className="usage-accounts-msg rt-error">{current.error}</div>}
           <AccountSignIn rows={claudeAccounts} onOpen={() => { setExpanded(false); setHover(false) }} />
 
-          {/* Every window of the runtime on screen — the pill only carries the binding one. */}
-          {shown.windows ? (
+          {detailed.length > 0 && (
             <div className="rt-windows">
-              {windowKeys(shown).map(k => {
-                const d = shown.windows![k]
+              {detailed.flatMap(r => windowKeys(r).map(k => {
+                const d = r.windows![k]
                 return (
-                  <div key={k} className={`usage-row ${shown.stale || d.utilization == null ? (d.status === 'rejected' ? 'usage-red' : 'usage-dim') : pickClass(d)}`}>
-                    <span className="usage-row-label">{shown.tag} · {limitLabel(k, d)}</span>
+                  <div key={`${r.key}${k}`} className={`usage-row ${r.stale || d.utilization == null ? (d.status === 'rejected' ? 'usage-red' : 'usage-dim') : pickClass(d)}`}>
+                    <span className="usage-row-label">{r.tag} · {limitLabel(k, d)}</span>
                     <span className="usage-row-pct">{fmtPct(d.utilization) || d.status}</span>
                     <span className="usage-row-reset">
                       {d.resets_at ? `resets ${fmtReset(d.resets_at, now)}` : ''}
                     </span>
                   </div>
                 )
-              })}
+              }))}
             </div>
-          ) : (
-            <div className="usage-accounts-foot">{stats.title}</div>
           )}
+          {!shown.windows && <div className="usage-accounts-foot">{stats.title}</div>}
 
           {claudeAccounts.length > 1 && (
             <DefaultSwitch

@@ -353,10 +353,52 @@ def inspect(account_id: str) -> dict[str, Any]:
     return info
 
 
+def _identity(account_id: str) -> "tuple[str, str] | None":
+    """Whose login a slot holds: (account uuid, organization uuid), or None when it is signed out or
+    the files do not say.
+
+    Both halves matter. One person's own plan and their seat in a Team share the account uuid and
+    have separate limits; only the pair names a subscription."""
+    cdir = config_dir(account_id)
+    if account_id != MAIN_ID and not cdir:
+        return None
+    state_file = Path(cdir) / ".claude.json" if cdir else _main_state_file()
+    try:
+        login = json.loads(Path(creds_path(account_id)).read_text(encoding="utf-8"))["claudeAiOauth"]
+        # A lapsed login leaves its name in the state file: a slot without a token spends nothing.
+        if not login["accessToken"]:
+            return None
+        named = login if login.get("accountUuid") else \
+            json.loads(state_file.read_text(encoding="utf-8"))["oauthAccount"]
+        pair = (named["accountUuid"], named["organizationUuid"])
+    except Exception:
+        return None
+    return pair if all(isinstance(x, str) and x for x in pair) else None
+
+
+def twin_of(account_id: str) -> str:
+    """Another slot signed in to the SAME subscription, or "".
+
+    claude.ai approves whoever is signed in to the browser, so signing an extra slot in with the
+    main account's session succeeds: two rows, two tokens, one limit."""
+    who = _identity(account_id)
+    if who is None:
+        return ""
+    ids = [MAIN_ID, *sorted(load_state()["accounts"])]
+    return next((other for other in ids if other != account_id and _identity(other) == who), "")
+
+
 def list_accounts() -> list[dict[str, Any]]:
-    """All selectable accounts, `main` first."""
-    state = load_state()
-    return [inspect(MAIN_ID)] + [inspect(aid) for aid in sorted(state["accounts"])]
+    """All selectable accounts, `main` first. `same_login_as` names the earlier row a slot shares its
+    subscription with ("" when it has its own), so a repeated number never reads as a second plan."""
+    rows = [inspect(MAIN_ID)] + [inspect(aid) for aid in sorted(load_state()["accounts"])]
+    seen: dict[tuple[str, str], str] = {}
+    for row in rows:
+        who = _identity(row["id"])
+        row["same_login_as"] = seen.setdefault(who, row["id"]) if who else ""
+        if row["same_login_as"] == row["id"]:
+            row["same_login_as"] = ""
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -449,7 +491,7 @@ def touched_at() -> float:
 __all__ = [
     "MAIN_ID", "SHARED_LINKS", "accounts_root", "main_config_dir", "load_state",
     "sync_shared_config",
-    "config_dir", "creds_path", "active_id", "env_overrides", "inspect", "list_accounts",
+    "config_dir", "creds_path", "active_id", "env_overrides", "inspect", "list_accounts", "twin_of",
     "set_active", "register", "unregister", "scaffold", "summary_for_prompt", "touched_at",
     "resolve", "validate",
 ]

@@ -106,7 +106,7 @@
 
 /* ── Live subscription limits panel (card 3a) ── */
 .usage-live-limits { display: flex; flex-direction: column; gap: 8px; }
-.usage-limit-row { display: grid; grid-template-columns: 130px 50px 1fr 80px; align-items: center; gap: 10px; font-size: 12px; }
+.usage-limit-row { display: grid; grid-template-columns: 180px 50px 1fr 90px; align-items: center; gap: 10px; font-size: 12px; }
 .usage-limit-label { color: var(--text); font-family: var(--mono); font-size: 11px; }
 .usage-limit-pct { font-family: var(--mono); font-size: 11px; font-weight: 600; text-align: right; }
 .usage-limit-bar { height: 8px; background: var(--bg3); border-radius: 4px; overflow: hidden; }
@@ -128,5 +128,5 @@
   .usage-container { padding: 12px; gap: 14px; }
   .usage-barrow { grid-template-columns: 96px 1fr auto; gap: 7px; }
   .usage-barrow .bl { font-size: 11px; }
-  .usage-limit-row { grid-template-columns: 100px 40px 1fr 70px; gap: 7px; }
+  .usage-limit-row { grid-template-columns: 120px 40px 1fr 70px; gap: 7px; }
 }

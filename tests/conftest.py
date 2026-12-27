@@ -74,6 +74,7 @@ def _cold_codex_registry(monkeypatch):
     test starts with an empty cache."""
     import codex_engine
     monkeypatch.setattr(codex_engine, "_registry_cache", {"ts": 0.0, "data": None})
+    monkeypatch.setattr(codex_engine, "_limits_state", {"checked": 0.0, "task": None, "error": ""})
 
 
 @pytest.fixture

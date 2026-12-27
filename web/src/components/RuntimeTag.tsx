@@ -1,4 +1,4 @@
-/* eslint-disable react-refresh/only-export-components -- `runtimeStats` is a pure helper shared with the other spec-093 surfaces; it stays next to the chip it formats */
+/* eslint-disable react-refresh/only-export-components -- `runtimeStats`/`rowStats` are pure helpers shared with the other spec-093 surfaces; they stay next to the chip they format */
 /** spec-093: the ONE visual vocabulary for a runtime — `M 18% — 1h 9m`.
  *  Used by the top pill, the mobile composer pill, the pill's dropdown, the chat's model
  *  menu and the chat tabs, so the same subscription never looks two different ways. */
@@ -42,9 +42,8 @@ export function runtimeStats(row: RuntimeRow, now: number, compact = false): Run
   }
   const lead = leadWindow(row, now)
   if (!lead) {
-    const why = row.provider === 'codex'
-      ? 'Codex reports its limits only while a Codex turn is running — none seen yet'
-      : (row.available ? 'limits not read yet' : row.reason || 'unavailable')
+    const why = !row.available ? row.reason || 'unavailable'
+      : row.windows ? 'its window has just reset, the new number is not read yet' : 'limits not read yet'
     return { pct: '—', reset: '', cls: 'usage-dim', title: `${row.name}: ${why}` }
   }
   const base = fmtPct(lead.d.utilization) || (lead.d.status === 'rejected' ? 'limit' : '—')
@@ -65,6 +64,16 @@ export function runtimeStats(row: RuntimeRow, now: number, compact = false): Run
   }
 }
 
+/** `runtimeStats` for a place that shows several runtimes side by side. A slot on another slot's
+ *  login points at it (`= M`): the same number twice reads as two subscriptions, each that full. */
+export function rowStats(row: RuntimeRow, now: number, compact = false): RuntimeStats {
+  if (!row.twin) return runtimeStats(row, now, compact)
+  return {
+    pct: `= ${row.twin.tag}`, reset: '', cls: 'usage-yellow',
+    title: `${row.name} is signed in to the same Claude account as ${row.twin.name}: one subscription, one limit`,
+  }
+}
+
 /** One runtime as a list row: `[M] Main MAX ········ 18% — 1h 9m  ●`. */
 export function RuntimeLine({
   row, now, selected, pinnable, isDefault, disabled, onPick, trailing,
@@ -81,7 +90,7 @@ export function RuntimeLine({
   onPick?: () => void
   trailing?: React.ReactNode
 }) {
-  const s = runtimeStats(row, now)
+  const s = rowStats(row, now)
   const inert = disabled || !onPick
   const pinHere = !!selected && !!pinnable
   return (

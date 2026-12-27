@@ -45,9 +45,12 @@ export interface RuntimeRow {
   windows: Record<string, UsageLimitRow> | null
   /** When `windows` was read (unix sec), null if never. */
   ts: number | null
-  /** The number may be old: an inactive account not refreshed recently, or a Codex snapshot
-   *  from a run long ago. Rendered dimmed with a `*` — never passed off as live. */
+  /** The number may be old: an inactive account or Codex not read recently. Rendered dimmed with
+   *  a `*` — never passed off as live. */
   stale: boolean
+  /** This slot is signed in to the subscription of the row named here: one plan, one limit. Lists
+   *  point at that row instead of repeating its number (`rowStats`). */
+  twin?: { key: string; tag: string; name: string }
   /** True for the globally active Claude account (what unpinned chats and cards inherit). */
   isGlobalDefault: boolean
   defaultModel?: string
@@ -83,10 +86,8 @@ interface Snapshot {
   current: CurrentChat | null
 }
 
-/** An inactive account's numbers are only refreshed by the backend every few minutes. */
-const CLAUDE_STALE_AFTER_SEC = 900
-/** Codex reports limits only DURING a run; older than its short window = not a live reading. */
-const CODEX_STALE_AFTER_SEC = 6 * 3600
+/** The backend re-reads an inactive account and Codex every 5 minutes while a cockpit polls it. */
+const LIMITS_STALE_AFTER_SEC = 900
 const USAGE_POLL_MS = 30_000
 const PROVIDERS_POLL_MS = 60_000
 
@@ -280,19 +281,28 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
   const now = usage?.now ?? Date.now() / 1000
   const rows: Omit<RuntimeRow, 'tag'>[] = []
   const seeds: { key: string; seed: string; fixed: boolean }[] = []
+  const twinKeys: Record<string, string> = {}   // slot -> the slot that speaks for their shared login
   const perToken = !!usage?.billing && usage.billing !== 'subscription'
   for (const p of providers) {
     const defaultModel = p.models.find(m => m.default)?.value || p.models[0]?.value
     if (p.provider === 'claude') {
-      for (const a of p.accounts ?? []) {
+      const accounts = p.accounts ?? []
+      // Slots on one login: the first that can run speaks for all of them.
+      const speaker = (loginOf: string) =>
+        accounts.find(o => (o.same_login_as || o.id) === loginOf && o.available && p.available)
+      for (const a of accounts) {
         const key = `claude:${a.id}:`
+        const spokenBy = speaker(a.same_login_as || a.id)
+        const silent = !!spokenBy && spokenBy.id !== a.id
         // Limits: the multi-account block carries every account; a single-account install
         // only has the top-level `limits`, which then belongs to that one account.
         const acctRow = usage?.accounts?.find(r => r.id === a.id)
         // An unnamed active account (server omitted it) on a single-account install is still
         // the one those limits belong to.
         const soleAccount = !usage?.accounts?.length && (!usage?.account || usage.account === a.id)
-        const windows = acctRow ? acctRow.limits : (usage && soleAccount ? usage.limits : null)
+        // A slot that cannot run shows no copy of the number its login-mate shows.
+        const windows = silent && !a.available ? null
+          : acctRow ? acctRow.limits : (usage && soleAccount ? usage.limits : null)
         const ts = acctRow ? acctRow.limits_ts : (windows ? now : null)
         rows.push({
           key, name: a.label, plan: (a.plan || '').toUpperCase(), provider: 'claude',
@@ -305,10 +315,11 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
           hasQuota: !perToken,
           ...(perToken ? { limitsNote: BILLING_NOTE[usage!.billing!] || 'billed per token, no plan limits' } : {}),
           windows: !perToken && windows && Object.keys(windows).length ? windows : null,
-          ts, stale: !a.active && ts != null && now - ts > CLAUDE_STALE_AFTER_SEC,
+          ts, stale: !a.active && ts != null && now - ts > LIMITS_STALE_AFTER_SEC,
           isGlobalDefault: !!a.active, defaultModel,
         })
         seeds.push({ key, seed: a.label || a.id, fixed: false })
+        if (silent && a.available) twinKeys[key] = `claude:${spokenBy.id}:`
       }
       for (const b of p.backends ?? []) {
         if (!b.id) continue
@@ -325,9 +336,9 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
     } else {
       const key = `${p.provider}::`
       const name = providerLabel(p.provider)
-      // Codex is the one adapter that publishes subscription windows (`usage.codex`, filled
-      // while a turn runs). Every other adapter - and any provider this build has never heard
-      // of - is a muted row: unknown is never green, and a bar would be invented.
+      // Codex is the one adapter that publishes subscription windows (`usage.codex`). Every other
+      // adapter - and any provider this build has never heard of - is a muted row: unknown is never
+      // green, and a bar would be invented.
       const reports = providerReportsLimits(p.provider)
       const codex = p.provider === 'codex' ? usage?.codex ?? null : null
       const ts = codex?.ts ?? null
@@ -340,7 +351,7 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
         hasQuota: reports,
         ...(reports ? {} : { limitsNote: 'limits not reported' }),
         windows: codex?.limits && Object.keys(codex.limits).length ? codex.limits : null,
-        ts, stale: ts != null && now - ts > CODEX_STALE_AFTER_SEC, isGlobalDefault: false,
+        ts, stale: ts != null && now - ts > LIMITS_STALE_AFTER_SEC, isGlobalDefault: false,
         defaultModel,
       })
       seeds.push({ key, seed: FIXED_TAGS[p.provider] || p.provider, fixed: !!FIXED_TAGS[p.provider] })
@@ -351,7 +362,10 @@ export function buildRuntimeRows(providers: AgentProviderInfo[], usage: UsageLim
   const seen = new Set<string>()
   const unique = rows.filter(r => !seen.has(r.key) && !!seen.add(r.key))
   const tags = assignTags(seeds.filter((sd, i) => seeds.findIndex(o => o.key === sd.key) === i))
-  return unique.map(r => ({ ...r, tag: tags[r.key] }))
+  return unique.map(r => {
+    const twin = unique.find(o => o.key === twinKeys[r.key])
+    return { ...r, tag: tags[r.key], ...(twin ? { twin: { key: twin.key, tag: tags[twin.key], name: twin.name } } : {}) }
+  })
 }
 
 /** The row to show when the registry does not list the runtime on screen (first paint, a
@@ -445,8 +459,7 @@ export function chatIsPinned(chat: Pick<Chat, 'provider' | 'account' | 'backend'
  *  has only the weekly one, a future plan may report a kind this build has never seen. So no
  *  key is assumed: every window says what it gates (`scope`, from the server or inferred from
  *  the key) and how long it lasts (`period`). Mirrors webapp.py `_lead_plan_window`.
- *  Codex keeps its fixed `primary` (short) / `secondary` (weekly) pair. */
-const PILL_KEY: Record<string, string> = { codex: 'primary' }
+ *  Codex names its pair `primary` (short) / `secondary` (weekly); a plan may have only one. */
 
 const KNOWN_PERIOD: Record<string, number> = { five_hour: 5 * 3600, seven_day: 7 * 86400 }
 
@@ -522,7 +535,7 @@ export function leadWindow(row: RuntimeRow, now: number): Lead | null {
     const d = live(k)
     if (d && d.status === 'rejected') return { key: k, d }
   }
-  const key = PILL_KEY[row.provider]
+  const key = (BLOCKING_KEYS[row.provider] || []).find(k => row.windows![k])
   const d = key ? live(key) : null
-  return d ? { key, d } : null
+  return key && d ? { key, d } : null
 }

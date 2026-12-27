@@ -119,6 +119,8 @@ export interface AgentProviderAccount {
   /** The server swaps an INHERITED pin on this account for the global one (failed file check).
    *  A CLI-reported sign-out greys the row but does not swap — the turn is refused instead. */
   falls_back?: boolean
+  /** Id of an earlier account signed in to the SAME subscription ("" = this one has its own). */
+  same_login_as?: string
 }
 
 /** spec-092 P3: an inference endpoint this provider's harness can be pointed at.
