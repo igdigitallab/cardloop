@@ -221,6 +221,10 @@ async def test_a_manual_compaction(world):
     assert result["context_tokens"] == 37_383 and result["context_compact_at"] == 67_000
     assert world.noted == [(KEY, "claude", done)]
     assert client.asked == 1   # the boundary's answer also serves the first result
+    stored = context_meter.recall(world.data, "claude", SID)
+    assert (stored["tokens"], stored["after_compact"], stored["approx"]) == (37_383, 37_383, False)
+    assert (stored["window"], stored["compact"], stored["fixed"], stored["model"]) \
+        == (100_000, 67_000, FIXED, "opus")
 
 
 @pytest.mark.asyncio
@@ -309,6 +313,9 @@ async def test_without_an_answer_the_size_is_an_estimate(world, monkeypatch, usa
     result = _one(events, "result")
     assert result["context_tokens"] == 25_522 and result["context_approx"] is True
     assert result["context_window"] == 200_000   # the stored limits of this session
+    stored = context_meter.recall(world.data, "claude", SID)
+    assert (stored["tokens"], stored["approx"], stored["after_compact"]) == (25_522, True, None)
+    assert stored["window"] == 200_000           # an estimate replaces no limits
 
 
 @pytest.mark.asyncio
@@ -513,6 +520,8 @@ async def test_a_compaction_between_turns_is_a_background_run(world, monkeypatch
     assert done["item_id"] == "anchor-1"
     assert calls[3][1]["context_tokens"] == 5_522 + FIXED
     assert world.noted == [(KEY, "claude", done)]
+    stored = context_meter.recall(world.data, "claude", SID)
+    assert (stored["tokens"], stored["approx"]) == (5_522 + FIXED, True)
 
 
 @pytest.mark.asyncio

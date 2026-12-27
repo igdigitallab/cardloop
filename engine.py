@@ -1419,6 +1419,20 @@ def _load_context(data_dir, cwd: str, session_id: "str | None", model: "str | No
     return tokens, approx, facts
 
 
+def _remember_compaction(data_dir, meter: "_ContextState", event: dict) -> None:
+    """Store the size right after a compaction: no file of the CLI holds it, and early compaction
+    counts the growth from it (`after_compact`). Only measured values are stored as limits; an
+    estimate keeps the ones already known. Blocking IO, never raises."""
+    measured = not event["post_approx"]
+    _context_meter.remember(
+        data_dir, "claude", meter.session_id, tokens=meter.tokens,
+        window=meter.window if measured else None,
+        compact=meter.compact if measured else None,
+        fixed=meter.fixed if measured else None,
+        approx=meter.approx, model=meter.model, local=meter.local,
+        after_compact=meter.tokens if measured else None)
+
+
 def _client_context(client) -> "_ContextState | None":
     state = getattr(client, "_cardloop_context", None)
     return state if isinstance(state, _ContextState) else None
@@ -3248,6 +3262,7 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                 moved = True
                 _emit(meter.event())
                 _note_compaction(ctx, session_key, _cev)
+                _remember_compaction((ctx or {}).get("DATA", DATA), meter, _cev)
             elif isinstance(msg, SystemMessage):
                 # Task lifecycle (TaskStarted/TaskProgress) and newer subtypes
                 # (background_tasks_changed, status, …) reach the drain too. Until spec-088
@@ -4993,6 +5008,7 @@ async def run_engine(  # type: ignore[return]
                     print(f"[compact] {session_key}: {_cev['trigger']} "
                           f"{_cev['pre_tokens']} -> {_cev['post_tokens']} tokens")
                     _note_compaction(ctx, session_key, _cev)
+                    await asyncio.to_thread(_remember_compaction, _data_dir, _meter, _cev)
                     yield _cev
                     yield _meter.event()
                 else:
