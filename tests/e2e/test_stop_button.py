@@ -17,6 +17,10 @@ the run off"):
 Both drive a real headless browser against a real cockpit (fake engine, no tokens).
 Run with:  venv/bin/python -m pytest tests/e2e -m e2e
 """
+import json
+import time
+from pathlib import Path
+
 import pytest
 from playwright.sync_api import expect
 
@@ -79,3 +83,37 @@ def test_stop_survives_queueing_a_message(logged_in_page):
     expect(page.locator(".chat-status-bar")).to_be_visible()
     expect(page.locator(".chat-send-btn-stop")).to_be_visible()
     expect(page.locator(".chat-send-btn:has-text('Send')")).to_have_count(0)
+
+
+def test_stop_drops_only_its_own_chats_queue(logged_in_page, e2e_server):
+    """The strip lists the queue of the whole project. Stop used to delete all of it, with the
+    message a second chat of the project was waiting to run."""
+    page = logged_in_page
+    pid = "e2e-stop-queue"
+    open_project(page, pid)
+    # the API names a project by its folder's basename, not by its topics key
+    topics = json.loads((e2e_server["app_dir"] / "data" / "topics.json").read_text())
+    api = f"{e2e_server['base_url']}/api/projects/{Path(topics[pid]['cwd']).name}"
+    chats = page.request.get(f"{api}/chats").json()
+    mine = chats.get("active") or chats["chats"][0]["id"]
+    other = page.request.post(f"{api}/chats", data={"name": "other"}).json()["id"]
+
+    def replies(chat_id: str) -> str:
+        return json.dumps(page.request.get(f"{api}/session-history", params={"chat_id": chat_id}).json())
+
+    send_chat(page, "e2e:hold")
+    page.wait_for_selector(".chat-msg-assistant:has-text('holding the turn open')", timeout=10_000)
+    for chat_id, text in ((mine, "mine waits"), (other, "other waits")):
+        r = page.request.post(f"{api}/chat/queue", data={"text": text, "chat_id": chat_id})
+        assert r.status == 201, r.text()
+    page.reload()
+    page.wait_for_selector(".chat-textarea", timeout=10_000)
+    expect(page.locator(".chat-queue-row")).to_have_count(2, timeout=10_000)
+
+    page.locator(".chat-send-btn-stop").click()
+    deadline = time.monotonic() + 15
+    while "e2e fake ack: other waits" not in replies(other):
+        assert time.monotonic() < deadline, "the other chat's message never ran"
+        page.wait_for_timeout(300)
+    assert "mine waits" not in replies(mine) + replies(other)
+    assert page.request.get(f"{api}/chat/queue").json()["items"] == []

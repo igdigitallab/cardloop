@@ -15488,8 +15488,10 @@ def _chat_queue_pop_ready(session_key: str, ctx: "dict | None" = None) -> "dict 
     return None
 
 
-def _chat_queue_take_all(session_key: str) -> list:
-    """Pops and returns EVERY pending item for session_key (does not execute them).
+def _chat_queue_take(session_key: str, chat_id: "str | None") -> list:
+    """Pops and returns every pending item of one chat (does not execute them). An item that names
+    no chat runs on the active one, so it goes too; other chats' messages stay queued. Without
+    `chat_id` everything goes.
 
     Used by conversation rewind (docs/internal/sdk-feature-audit/04-session-rewind.md §4/§6):
     a prompt sitting in the queue when a rewind fires was typed against the about-to-be-
@@ -15499,10 +15501,16 @@ def _chat_queue_take_all(session_key: str) -> list:
     surface the returned items' text back to the operator (composer), never silently drop or
     silently re-send them. Caller is responsible for holding ctx["running"][session_key]
     across this call so _chat_queue_drain_one cannot race a pop out from under it."""
-    items = _CHAT_QUEUE.pop(session_key, None) or []
-    if items:
+    items = _CHAT_QUEUE.get(session_key) or []
+    taken = [it for it in items if not chat_id or it.get("chat_id") in (None, chat_id)]
+    if taken:
+        kept = [it for it in items if it not in taken]
+        if kept:
+            _CHAT_QUEUE[session_key] = kept
+        else:
+            _CHAT_QUEUE.pop(session_key, None)
         _chat_queue_flush()
-    return items
+    return taken
 
 
 def _chat_queue_edit(session_key: str, msg_id: str, new_text: str) -> "dict | None":
@@ -18354,7 +18362,7 @@ async def api_project_rewind_conversation(req: web.Request) -> web.Response:
         # prompt sitting in the queue was typed against the about-to-be-discarded context.
         # Drain it BEFORE rewinding and hand it back to the operator instead of letting it
         # silently drain into the forked session later.
-        drained_items = _chat_queue_take_all(session_key)
+        drained_items = _chat_queue_take(session_key, (active_chat or {}).get("id"))
         drained_texts = [it.get("text", "") for it in drained_items if it.get("text")]
 
         # Stale strips from the discarded turns must not re-hydrate into the rewound chat

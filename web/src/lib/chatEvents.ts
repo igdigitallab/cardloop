@@ -16,6 +16,16 @@ export function addQueueItem<T extends { id: string }>(items: T[], item: T): T[]
   return items.some(other => other.id === item.id) ? items : [...items, item]
 }
 
+/** Which queued messages Stop drops: the ones of this chat. The strip lists the whole project's
+ *  queue, and a message another chat waits with is not part of what is being stopped. An item that
+ *  names no chat runs on the one in view. */
+export function queueAfterStop<T extends { chat_id?: string }>(
+  items: T[], chatId: string,
+): { dropped: T[]; kept: T[] } {
+  const mine = (item: T) => !item.chat_id || item.chat_id === chatId
+  return { dropped: items.filter(mine), kept: items.filter(item => !mine(item)) }
+}
+
 /** What `openQueuedTurn` reads of a feed row. */
 export interface BubbleRow {
   id: string

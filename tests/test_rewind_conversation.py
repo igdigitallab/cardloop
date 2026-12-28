@@ -255,6 +255,25 @@ async def test_drains_pending_queue_and_returns_it(aiohttp_client, fake_ctx, rew
 
 
 @pytest.mark.asyncio
+async def test_another_chats_queued_message_is_not_taken(aiohttp_client, fake_ctx, rewind_app):
+    client = await aiohttp_client(rewind_app)
+    pid = _project_id(fake_ctx)
+    sk = _session_key(fake_ctx, pid)
+    _seed_chat(fake_ctx, pid, "chat1", "old-sid")
+    fake_ctx["rewind_conversation"] = AsyncMock(return_value="new-sid")
+    other = {"id": "q2", "text": "typed in another chat", "chat_id": "chat2"}
+    _webapp._CHAT_QUEUE[sk] = [{"id": "q1", "text": "typed here", "chat_id": "chat1"}, other]
+    try:
+        with patch.object(_webapp, "_get_session_messages", return_value=[_msg("u1"), _msg("u2")]):
+            r = await client.post(f"/api/projects/{pid}/rewind-conversation",
+                                  json={"message_uuid": "u2"}, headers=_auth(fake_ctx))
+        assert (await r.json())["drained_queue"] == ["typed here"]
+        assert _webapp._CHAT_QUEUE[sk] == [other]
+    finally:
+        _webapp._CHAT_QUEUE.pop(sk, None)
+
+
+@pytest.mark.asyncio
 async def test_clears_board_events_buffer(aiohttp_client, fake_ctx, rewind_app):
     client = await aiohttp_client(rewind_app)
     pid = _project_id(fake_ctx)

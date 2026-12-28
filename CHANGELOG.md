@@ -26,8 +26,8 @@ Versions follow semver-like conventions (0.x while the project is under active d
   window, and every window dropped its session. It now resets the chat you are looking at, and its handoff
   goes to that chat only.
 - A message sent while a compaction runs is queued and answered in its own turn.
-- Fixed: a message queued for a chat that was deleted while it waited ran in another chat's session. It is
-  now refused.
+- Fixed: Stop deleted the queued messages of every chat of the project, and so did a conversation rewind
+  (`POST …/rewind-conversation`). Both now take only their own chat's.
 - Fixed: "Stop & send" could list the command twice in the queue.
 - Fixed: with long-lived clients on (`PERSISTENT_CLIENT=1`), a message in one Claude chat of a project
   could be answered inside another chat's conversation. While one chat has background agents running, a
@@ -36,7 +36,8 @@ Versions follow semver-like conventions (0.x while the project is under active d
 - Fixed: a message queued while an answer was being written could appear twice.
 - Fixed: with several chats, only one of them was told about a new board card, and the "carried over from
   the previous session" card showed in all of them.
-- Fixed: a message sent to a chat that had been deleted ran in another chat's session. It is now refused.
+- Fixed: a message sent to a chat that had been deleted, or was deleted while the message waited, ran in
+  another chat's session. It is now refused.
 
 ### Added — a local model that can do what a subscription does
 - **Its real context window.** A chat on the local backend was drawn against the cloud window ("60K / 1M"),

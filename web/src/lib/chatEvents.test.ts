@@ -3,7 +3,7 @@
 //   cd web && npm test
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { SSE_CATCH_UP_RUN_ID, addQueueItem, handoffCard, isDroppedCatchUp, isStillQueued, openQueuedTurn } from './chatEvents'
+import { SSE_CATCH_UP_RUN_ID, addQueueItem, handoffCard, isDroppedCatchUp, isStillQueued, openQueuedTurn, queueAfterStop } from './chatEvents'
 import { api } from '../api'
 
 test('the catch-up nudge is ignored while this tab streams its own turn', () => {
@@ -17,6 +17,14 @@ test('a queued item the strip already fetched is not listed twice', () => {
   const items = [{ id: '1', text: '/compact' }]
   assert.equal(addQueueItem(items, { id: '1', text: '/compact' }), items)
   assert.deepEqual(addQueueItem(items, { id: '2', text: 'x' }).map(i => i.id), ['1', '2'])
+})
+
+test('Stop drops the messages of its own chat and keeps the ones other chats wait with', () => {
+  const items = [{ id: '1', chat_id: 'aaaaaa' }, { id: '2', chat_id: 'bbbbbb' }, { id: '3' }]
+  const { dropped, kept } = queueAfterStop(items, 'aaaaaa')
+  assert.deepEqual([dropped.map(i => i.id), kept.map(i => i.id)], [['1', '3'], ['2']])
+  // before the chats are known nothing that names one is dropped
+  assert.deepEqual(queueAfterStop(items, '').dropped.map(i => i.id), ['3'])
 })
 
 test('a reset names the chat the operator looks at', async () => {

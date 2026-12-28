@@ -542,8 +542,8 @@ async def _script(
     if "e2e:hold" in prompt:
         head = "holding the turn open... "
         yield {"type": "text_delta", "text": head}
-        await asyncio.sleep(_HOLD_SEC)
-        tail = "hold released."
+        stopped = await _pause_stoppable(ctx, session_key, _HOLD_SEC)
+        tail = "hold stopped." if stopped else "hold released."
         yield {"type": "text_delta", "text": tail}
         full = head + tail
         yield {"type": "text", "text": full}

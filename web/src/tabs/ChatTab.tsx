@@ -25,7 +25,7 @@ import { SessionDialog } from '../components/SessionDialog'
 import {
   EMPTY_CHAT_CONTEXT, chatContextReducer, earlyCompactKey, earlyCompactToMigrate, pickReading, sinceLastAnswer,
 } from '../lib/chatContext'
-import { addQueueItem, handoffCard, isDroppedCatchUp, isStillQueued, openQueuedTurn } from '../lib/chatEvents'
+import { addQueueItem, handoffCard, isDroppedCatchUp, isStillQueued, openQueuedTurn, queueAfterStop } from '../lib/chatEvents'
 import {
   compactingLabel, compactionElapsedSec, inCompactTurn, isCompactCommand, isCompactionEvent, lastAnswerIndex,
   mergeCompactRows, placeCompactRow, windowStartTs, type ActiveCompaction,
@@ -1707,7 +1707,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const wasServerRunningRef = useRef<boolean>(false)
   // Server-backed message queue: replaces the old client-only queueRef.
   // Survives page reload via GET /api/projects/{id}/chat/queue on mount.
-  interface QueueItem { id: string; text: string; created_at: number; msg_id?: string; blocked_reason?: string }
+  interface QueueItem { id: string; text: string; created_at: number; msg_id?: string; chat_id?: string; blocked_reason?: string }
   const [queueItems, setQueueItems] = useState<QueueItem[]>([])
   const [queueEditId, setQueueEditId] = useState<string | null>(null)
   const [queueEditText, setQueueEditText] = useState<string>('')
@@ -4010,6 +4010,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   }, [])
 
   async function stopStream() {
+    // The queue goes first: the server starts the next queued message the moment the turn ends.
+    const { dropped, kept } = queueAfterStop(queueItems, effectiveChatId)
+    dropped.forEach(item => api.chatQueueDelete(projectId, item.id).catch(() => {}))
+    setQueueItems(kept)
+    setQueueEditId(null)
     try {
       await api.stopChat(projectId)
     } catch {
@@ -4017,12 +4022,6 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     }
     abortRef.current?.abort()
     resetLocalRunState()
-    // Clear server-side queue entries (fire-and-forget per item)
-    setQueueItems(prev => {
-      prev.forEach(item => api.chatQueueDelete(projectId, item.id).catch(() => {}))
-      return []
-    })
-    setQueueEditId(null)
   }
 
   // spec-089 §5: interrupt-and-send for a local CLI command (/goal, /clear, /compact, /model,
