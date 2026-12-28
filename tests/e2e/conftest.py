@@ -272,7 +272,9 @@ def e2e_server(tmp_path_factory):
     env.pop("WEB_COOKIE_SALT", None)   # a developer's real salt must not leak in (spec-096 P3.1 test)
     _claude_cli_env(env, fake_home, tmp_path_factory.mktemp("e2e-claude-bin"))
     # This cockpit is the "Grok switched OFF" half of the suite: a developer's own GROK_* must not turn it on.
-    for k in [k for k in env if k.startswith("GROK_")]:
+    # The same for Codex: with a developer's CODEX_ENABLED the menu grew a second "Main" row
+    # (test_subscriptions) and the cockpit would probe their real Codex login.
+    for k in [k for k in env if k.startswith(("GROK_", "CODEX_"))]:
         env.pop(k)
 
     yield from _cockpit_process(app_dir, env, port, {
@@ -329,6 +331,8 @@ def e2e_grok_server(tmp_path_factory):
     })
     env.update(gs.grok_env(app_dir, bindir, wrapper, tmp_path_factory.mktemp("e2e-grok-denied")))
     env.pop("ANTHROPIC_API_KEY", None)
+    for k in [k for k in env if k.startswith("CODEX_")]:
+        env.pop(k)
     _claude_cli_env(env, fake_home, tmp_path_factory.mktemp("e2e-grok-claude-bin"))
     for k in [k for k in env if k.startswith("GROK_") and k not in ("GROK_ENABLED", "GROK_BIN", "GROK_SANDBOX_DENY")]:
         env.pop(k)  # a developer's own GROK_HOME / GROK_ENABLED must not leak in
@@ -356,6 +360,13 @@ def e2e_grok_server(tmp_path_factory):
         }
 
     yield from _cockpit_process(app_dir, env, port, info_factory)
+
+
+@pytest.fixture(scope="session")
+def e2e_context_server(tmp_path_factory):
+    """A cockpit with Claude, Codex and Grok all scripted (tests/e2e/context_support.py, spec-102)."""
+    from .context_support import build_context_server
+    yield from build_context_server(tmp_path_factory)
 
 
 def _login(page, server: dict):

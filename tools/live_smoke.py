@@ -19,19 +19,24 @@ dir) and checks, against what the CLI wrote to its own transcript:
   5. resume         after a restart that killed a background shell, the first message is
                     answered in its own turn (the CLI closes an idle turn for the dead task
                     first; taken as the end, it showed the answer as a background run)
-  6. compact        `/compact` keeps the session, and the turn's result and the reloaded
-                    history both report the size AFTER the compaction, the one the CLI wrote
-                    to its transcript (an old cockpit kept showing the size before it until
-                    the next message)
+  6. compact        `/compact` keeps the session; the stream announces its start and its end;
+                    the turn's result and the reloaded history report the size the cockpit
+                    measured (not the CLI's `postTokens`, which leaves out instructions, tools
+                    and memory); the reloaded divider shows the live numbers; and the next
+                    request is within 15 % of the size reported (spec-102 A4)
+  7. codex          only with --codex: one short real Codex thread the same way (turn,
+                    `/compact`, a question that needs the summary)
 
 It never touches the real cockpit's data or service. What it shares with it is the
 subscription login the CLI uses, so it spends a few model turns (six requests of ~40K
-context, one compaction and one small turn after it, about 6 minutes). The scratch session's own transcripts are removed at the end.
+context, one compaction and one small turn after it, about 6 minutes). --codex adds two small
+turns and a compaction on the Codex subscription; its thread stays in the operator's Codex
+home. The scratch session's own Claude transcripts are removed at the end.
 
 Exit codes: 0 all checks passed (a check the run could not exercise is reported as SKIP),
             1 a check failed, 2 the private cockpit did not start.
 
-Run:  venv/bin/python tools/live_smoke.py [--model opus] [--effort high] [--keep]
+Run:  venv/bin/python tools/live_smoke.py [--model opus] [--effort high] [--codex] [--keep]
       The private cockpit runs on the interpreter that runs this script when that is a
       virtualenv (so a candidate venv can be smoked before it replaces venv/), else on venv/.
       Opus 5.6 writes its progress notes as plain text, so check 2 is a SKIP on it; pass
@@ -109,7 +114,7 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _child_env(port: int, password: str, work: Path) -> dict:
+def _child_env(port: int, password: str, work: Path, codex: bool = False) -> dict:
     """A minimal environment: nothing of the caller's shell (an agent's shell carries the
     variables of its own Claude Code session) and none of the real cockpit's .env."""
     env = {
@@ -123,7 +128,11 @@ def _child_env(port: int, password: str, work: Path) -> dict:
         # terminal, that cgroup is the terminal session.
         "OOM_CHILD_SCORE_ADJ": "0",
     }
-    for k in ("CLAUDE_CONFIG_DIR", "CLAUDE_CLI_PATH"):
+    keys = ["CLAUDE_CONFIG_DIR", "CLAUDE_CLI_PATH"]
+    if codex:
+        env["CODEX_ENABLED"] = "true"
+        keys += ["CODEX_HOME", "CODEX_MODEL"]
+    for k in keys:
         if os.environ.get(k):
             env[k] = os.environ[k]
     return env
@@ -133,10 +142,11 @@ class Cockpit:
     def __init__(self, http: aiohttp.ClientSession, base: str, log: Path, effort: str):
         self.http, self.base, self.log, self.effort = http, base, log, effort
 
-    async def turn(self, prompt: str, timeout: float = 420) -> "list[dict]":
+    async def turn(self, prompt: str, timeout: float = 420, chat_id: "str | None" = None) -> "list[dict]":
         events: "list[dict]" = []
+        body = {"prompt": prompt, "think_mode": self.effort, **({"chat_id": chat_id} if chat_id else {})}
         async with self.http.post(f"{self.base}/api/projects/{PROJECT_ID}/chat",
-                                  json={"prompt": prompt, "think_mode": self.effort},
+                                  json=body,
                                   timeout=aiohttp.ClientTimeout(total=timeout)) as r:
             if r.status != 200 or "event-stream" not in r.headers.get("Content-Type", ""):
                 return [{"type": "error", "text": f"HTTP {r.status}: {(await r.text())[:200]}"}]
@@ -219,6 +229,116 @@ def _transcript_facts(path: Path) -> "tuple[list[str], bool]":
             if blk.get("type") == "thinking" and (blk.get("thinking") or "").strip():
                 notes.append(blk["thinking"].strip())
     return notes, board
+
+
+Check = "tuple[str, bool, str]"
+
+
+def compact_stream_checks(events: "list[dict]") -> "list[Check]":
+    """What the stream of a `/compact` turn has to say."""
+    kinds = [e.get("type") for e in events]
+    done = next((e for e in events if e.get("type") == "compact"), {})
+    failed = next((e for e in events if e.get("type") == "compact_failed"), None)
+    pre, post = done.get("pre_tokens"), done.get("post_tokens")
+    started = "compact_start" in kinds and "compact" in kinds and kinds.index("compact_start") < kinds.index("compact")
+    return [
+        ("compact: the stream announced the start, then the end", started and failed is None,
+         str(failed.get("error")) if failed else str([k for k in kinds if str(k).startswith("compact")])),
+        ("compact: the size after it was measured, not estimated",
+         isinstance(post, int) and done.get("post_approx") is False, f"post {post}, approx {done.get('post_approx')}"),
+        (f"compact: it made the context smaller ({pre} -> {post})",
+         isinstance(pre, int) and isinstance(post, int) and post < pre, f"{pre} -> {post}"),
+        ("compact: the turn's result reports the size after it",
+         isinstance(post, int) and res_tokens(events) == post, f"result says {res_tokens(events)}, compact {post}"),
+    ]
+
+
+def compact_row_checks(done: dict, row: "dict | None") -> "list[Check]":
+    """The divider of the reloaded history against the live `compact` event."""
+    row = row or {}
+    wrong = [f"{key} {row.get(field)!r} != {done.get(key)!r}"
+             for key, field in (("item_id", "uuid"), ("trigger", "trigger"), ("pre_tokens", "pre_tokens"),
+                                ("post_tokens", "post_tokens"), ("duration_ms", "duration_ms"))
+             if row.get(field) != done.get(key)]
+    return [("compact: the reloaded divider shows the live numbers", bool(row) and not wrong,
+             "; ".join(wrong) if row else "no compact row in the reloaded history")]
+
+
+def within_15_percent(post: "int | None", following: "int | None") -> bool:
+    """Is the request after a compaction within 15 % of the size the cockpit reported for it?"""
+    if not post or not following:
+        return False
+    return abs(following - post) * 100 <= post * 15
+
+
+def next_request_after_boundary(path: Path) -> "int | None":
+    """Prompt size of the first main-thread request after the last compaction of a transcript."""
+    size: "int | None" = None
+    waiting = False                       # nothing counts before the first boundary
+    if not path.exists():
+        return None
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("subtype") == "compact_boundary":
+            size, waiting = None, True
+        elif waiting and size is None and row.get("type") == "assistant" and not row.get("isSidechain"):
+            usage = (row.get("message") or {}).get("usage") or {}
+            total = sum(usage.get(k) or 0 for k in
+                        ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            size = total or None
+    return size
+
+
+async def _divider(c: Cockpit, chat_query: str = "") -> "tuple[dict, dict | None]":
+    """(the history response, its newest compaction row)."""
+    hist = await c.get(f"/api/projects/{PROJECT_ID}/session-history?limit=50{chat_query}")
+    return hist, next((m for m in reversed(hist.get("messages") or []) if m.get("role") == "compact"), None)
+
+
+async def _codex_checks(c: Cockpit) -> "list[tuple[str, str, str]]":
+    out: "list[tuple[str, str, str]]" = []
+
+    def add(name: str, ok: "bool | None", detail: str = "") -> None:
+        out.append(("codex " + name, "SKIP" if ok is None else ("PASS" if ok else "FAIL"), detail))
+
+    async with c.http.post(f"{c.base}/api/projects/{PROJECT_ID}/chats",
+                           json={"name": "codex", "provider": "codex"}) as r:
+        made = await r.json()
+    chat_id = (made.get("chat") or made).get("id")
+    if not chat_id:
+        add("turn", False, f"no Codex chat: {str(made)[:200]}")
+        return out
+    async with c.http.patch(f"{c.base}/api/projects/{PROJECT_ID}/chats/{chat_id}", json={"active": True}) as r:
+        await r.read()
+    ev = await c.turn("Remember the code word PELICAN. Reply with the single word OK.", chat_id=chat_id)
+    why = _failed(ev)
+    add("turn: ends in a result", not why, why)
+    if why:
+        return out
+    ev = await c.turn("/compact", chat_id=chat_id)
+    why = _failed(ev)
+    add("compact: the /compact turn ends in a result", not why, why)
+    done = next((e for e in ev if e.get("type") == "compact"), {})
+    for name, ok, detail in compact_stream_checks(ev):
+        # on a thread this small a Codex compaction can make the context larger (spec-102 M14)
+        add(name, None if "smaller" in name and done else ok, detail)
+    hist, row = await _divider(c)
+    add("compact: the reloaded history reports the same size", hist.get("context_tokens") == done.get("post_tokens"),
+        f"history says {hist.get('context_tokens')}")
+    for name, ok, detail in compact_row_checks(done, row):
+        add(name, ok, detail)
+    ev = await c.turn("What was the code word? Reply with that word only.", chat_id=chat_id)
+    why = _failed(ev)
+    said = " ".join((e.get("text") or "") for e in ev if e.get("type") == "text" and not e.get("note"))
+    add("compact: the thread still knows what was said", not why and "PELICAN" in said.upper(),
+        why or f"text {said[:80]!r}")
+    add("compact: the next request is within 15 % of the size reported",
+        within_15_percent(done.get("post_tokens"), res_tokens(ev)),
+        f"reported {done.get('post_tokens')}, next {res_tokens(ev)}")
+    return out
 
 
 async def _checks(c: Cockpit, proj: Path, restart) -> "list[tuple[str, str, str]]":
@@ -310,36 +430,43 @@ async def _checks(c: Cockpit, proj: Path, restart) -> "list[tuple[str, str, str]
 
     # 6: compact in place
     before = await c.get(f"/api/projects/{PROJECT_ID}/session-history?limit=1")
-    sid, size_before = before.get("session_id"), before.get("context_tokens")
+    sid = before.get("session_id")
     transcript = _sessions_dir(proj) / f"{sid}.jsonl"
     marks_before = len(_compact_boundaries(transcript))
     logged = len(c.logged("[compact] "))
     ev = await c.turn("/compact")
     why = _failed(ev)
     add("compact: the /compact turn ends in a result", not why, why)
-    after = await c.get(f"/api/projects/{PROJECT_ID}/session-history?limit=1")
+    after, row = await _divider(c)
     add("compact: the session is kept", after.get("session_id") == sid and _session_of(ev) == sid,
         f"{sid} -> history {after.get('session_id')}, result {_session_of(ev)}")
-    marks = _compact_boundaries(transcript)[marks_before:]
-    post = (marks[-1] if marks else {}).get("postTokens")
-    if not isinstance(post, int):
-        add("compact", False, f"no new compact_boundary with postTokens in {transcript.name}")
-        return out
-    add(f"compact: it made the context smaller ({size_before} -> {post})",
-        isinstance(size_before, int) and post < size_before)
+    add("compact: the CLI wrote a new boundary", len(_compact_boundaries(transcript)) > marks_before,
+        transcript.name)
+    done = next((e for e in ev if e.get("type") == "compact"), {})
+    post = done.get("post_tokens")
+    for check in compact_stream_checks(ev):
+        add(*check)
     lines = c.logged("[compact] ")[logged:]
     add("compact: the engine saw the boundary", any(f"-> {post} tokens" in l for l in lines),
         (lines[-1][-120:] if lines else "no [compact] line in the server log"))
-    add("compact: the turn's result reports the size after it",
-        res_tokens(ev) == post, f"result says {res_tokens(ev)}, the transcript {post}")
     add("compact: the reloaded history reports the same size", after.get("context_tokens") == post,
         f"history says {after.get('context_tokens')}")
+    for check in compact_row_checks(done, row):
+        add(*check)
     ev = await c.turn("Reply with the single word PONG.")
     why = _failed(ev)
     said = " ".join((e.get("text") or "") for e in ev if e.get("type") == "text" and not e.get("note"))
     add("compact: the next message is answered in the same session",
         not why and "PONG" in said.upper() and _session_of(ev) == sid,
         why or f"session {_session_of(ev)}, text {said[:80]!r}")
+    following = next_request_after_boundary(transcript)
+    add("compact: the next request is within 15 % of the size reported (A4)",
+        within_15_percent(post, following), f"reported {post}, next request {following}")
+    # From now on history reads the divider's size off that request, so it may differ a little.
+    _, row = await _divider(c)
+    add("compact: the divider still agrees after the next answer",
+        within_15_percent(post, (row or {}).get("post_tokens")),
+        f"live {post}, reloaded {(row or {}).get('post_tokens')}")
     return out
 
 
@@ -369,7 +496,7 @@ async def _run(args) -> int:
 
     def start() -> None:
         procs.append(subprocess.Popen([str(py if py.exists() else sys.executable), str(app / "bot.py")],
-                                      cwd=str(app), env=_child_env(port, password, work),
+                                      cwd=str(app), env=_child_env(port, password, work, codex=args.codex),
                                       stdout=log_f, stderr=subprocess.STDOUT))
 
     def stop() -> None:
@@ -412,7 +539,10 @@ async def _run(args) -> int:
             if why:
                 print(why)
                 return 2
-            results = await _checks(Cockpit(http, base, log_path, args.effort), proj, restart)
+            cockpit = Cockpit(http, base, log_path, args.effort)
+            results = await _checks(cockpit, proj, restart)
+            if args.codex:
+                results += await _codex_checks(cockpit)
     finally:
         stop()
         log_f.close()
@@ -442,6 +572,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", default="opus", help="model alias of the main agent (default: opus)")
     ap.add_argument("--effort", default="high", help="effort of every turn (default: high)")
+    ap.add_argument("--codex", action="store_true", help="also compact one short real Codex thread")
     ap.add_argument("--keep", action="store_true", help="keep the temp dir and the scratch transcripts")
     return asyncio.run(_run(ap.parse_args()))
 

@@ -53,7 +53,7 @@ def local_server(tmp_path_factory):
     home = tmp_path_factory.mktemp("e2e-local-home")
     _seed_data(app_dir, {"e2e-local": tmp_path_factory.mktemp("e2e-local-proj")})
     port, password = _free_port(), "e2e-" + os.urandom(8).hex()
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("GROK_", "OLLAMA_", "CONTEXT_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GROK_", "OLLAMA_", "CONTEXT_", "CODEX_"))}
     env.update({
         "COPS_NO_DOTENV": "1", "WEB_PORT": str(port), "WEB_PASSWORD": password, "E2E_FAKE_ENGINE": "1",
         "CLAUDE_AUTH_MODE": "subscription", "HOME": str(home), "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1M",
@@ -81,6 +81,8 @@ def test_a_local_chat_is_measured_against_its_own_window(local_server, page):
     send_chat(page, "e2e:bigctx")
     page.wait_for_selector(".chat-msg-assistant .chat-msg-body:has-text('e2e big context reply.')")
     expect(page.get_by_text(re.compile(r"612K\s*/\s*1M")).first).to_be_visible()
+    # The control for the "no banner" check below: the same size in the cloud does warn.
+    expect(page.locator("[data-testid=context-banner]")).to_have_count(1)
 
     page.locator(".usage-badge").first.click()
     local = page.locator(".usage-dropdown .rt-line[data-runtime-key='claude::ollama']")
@@ -94,6 +96,13 @@ def test_a_local_chat_is_measured_against_its_own_window(local_server, page):
     expect(page.locator("body")).to_contain_text("Glimmer 1.5 uncensored")
     assert page.get_by_role("button", name="Dismiss context warning").count() == 0, \
         "the re-billing banner has no place in a chat that costs nothing"
+    expect(page.locator("[data-testid=context-banner]")).to_have_count(0)
+    page.click(".chat-session-reset:visible")
+    handoff = page.get_by_role("button", name="New session + handoff", exact=True)
+    expect(handoff).to_be_disabled()
+    expect(handoff).to_contain_text("Not available for a local chat: the digest would send it to a cloud model.")
+    expect(page.get_by_role("button", name="Compact this session", exact=True)).to_be_enabled()
+    page.get_by_role("button", name="Cancel", exact=True).click()
     if os.environ.get("E2E_SHOTS"):
         page.screenshot(path=os.path.join(os.environ["E2E_SHOTS"], "local-chat.png"))
 
