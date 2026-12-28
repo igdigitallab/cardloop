@@ -138,6 +138,41 @@
 .ctx-foot { padding: 6px 10px 8px; font-size: 11px; color: var(--text2); }
 .ctx-sheet .ctx-act { padding-top: 10px; padding-bottom: 10px; }
 
+/* ── The warning above the composer ── */
+.ctx-banner {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--ctx-level) 8%, transparent);
+  border: 1px solid var(--ctx-level);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.4;
+  color: color-mix(in srgb, var(--ctx-level) 85%, var(--text));
+}
+.ctx-banner-text { flex: 1 1 0; min-width: 0; }
+.ctx-banner-act, .ctx-banner-x {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  background: transparent;
+  border: 1px solid var(--ctx-level);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: inherit;
+  cursor: pointer;
+}
+.ctx-banner-act:disabled { opacity: 0.5; cursor: not-allowed; }
+.ctx-banner-x { border-color: transparent; }
+
+/* The phone's composer bar is one tight row: the chip gives its padding to the model pill. */
+.composer-meta .ctx-chip { gap: 4px; padding: 2px; }
+
 /* ── The session dialog ── (below 641px modal.css makes every modal a bottom sheet) */
 @media (min-width: 641px) {
   .run-modal.ctx-dialog { width: min(460px, 94vw); }

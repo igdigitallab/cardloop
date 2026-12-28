@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  breakReason, breakRow, continuesAfterReset, historyId, nextOlder, olderAfterHydrate, sinceFor,
+  breakReason, breakRow, continuesAfterReset, feedSwitched, historyId, historyToMessages, nextOlder, olderAfterHydrate, sinceFor,
   type PrevOf,
 } from './historyPaging'
 import type { ChatMessage, PrevSession } from '../types'
@@ -123,4 +123,35 @@ test('a Codex window keeps its own cursor across a switch and crosses into Claud
   assert.equal(nextOlder([m(0, 'S'), breakRow(sid, p)], sid, 0, links({ S: prev('T') })), null)
   assert.equal(historyId({ provider: 'grok', grok_session_id: 'G', session_id: null, messages: [] }), 'G')
   assert.equal(historyId({ session_id: 'S', messages: [] }), 'S')
+})
+
+test('history rows: compaction data on the divider, a /compact prompt is not a row', () => {
+  const rows = historyToMessages([
+    { role: 'user', text: 'q', tools: [], idx: 0 },
+    { role: 'assistant', text: 'a', tools: [], idx: 1 },
+    { role: 'user', text: '/compact keep the plan', tools: [], idx: 2 },
+    { role: 'compact', text: 'summary', tools: [], idx: 3, uuid: 'u1', trigger: 'manual',
+      pre_tokens: 245_000, post_tokens: 24_000, post_approx: true, duration_ms: null },
+    { role: 'assistant', text: 'Compaction canceled.', tools: [], idx: 4 },
+    { role: 'user', text: 'next', tools: [], idx: 5 },
+    { role: 'assistant', text: 'b', tools: [], idx: 6 },
+  ])
+  assert.deepEqual(rows.map(r => r.id), ['hist-0', 'hist-1', 'hist-3', 'hist-4', 'hist-5', 'hist-6'])
+  assert.deepEqual(rows[2].compaction, {
+    trigger: 'manual', pre: 245_000, post: 24_000, approx: true, ms: null, itemId: 'u1',
+    failed: false, cancelled: false, error: null,
+  })
+  assert.equal(rows[3].compactTurn, true)
+  assert.equal(rows[5].compactTurn, undefined)
+  assert.equal(historyToMessages([{ role: 'user', text: 'x', tools: [] }], 'abcdefabcdefabc')[0].id,
+    'hist-abcdefabcdef-0')
+})
+
+test('feed_id: only a change within the same session is a switch', () => {
+  const before = { sid: 'S', feed: 'transcript' }
+  assert.equal(feedSwitched(before, 'S', 'updates'), true)
+  assert.equal(feedSwitched(before, 'S', 'transcript'), false)
+  assert.equal(feedSwitched(before, 'T', 'updates'), false)
+  assert.equal(feedSwitched(before, 'S', undefined), false)
+  assert.equal(feedSwitched({ sid: null, feed: null }, null, 'updates'), false)
 })

@@ -9,7 +9,7 @@
  *  Mirrors `providers.py` (the server's seam): Claude is the cockpit's OWN harness (`adapter:
  *  false`); every other provider wraps a foreign CLI and so has its own continuity field, a
  *  `<name>_model` project field and a registry-driven model list. Claude-only feature gates
- *  (accounts, auto-rotate, the cloud model list) stay `=== 'claude'` at their sites — a new
+ *  (accounts, the cloud model list) stay `=== 'claude'` at their sites — a new
  *  provider must NOT inherit them by default.
  *
  *  Deliberately NOT here: availability, models and capabilities. Those come from the live
@@ -43,21 +43,19 @@ export interface ProviderMeta {
   /** Does the provider publish subscription windows the pill can show? A provider that does
    *  not is rendered muted ("limits not reported") — unknown is never green. */
   reportsLimits: boolean
-  /** Receives live window readings and in-place compaction events from the provider. */
-  liveContext: boolean
 }
 
 export const PROVIDERS = {
   claude: {
-    label: 'Claude Code', short: 'Claude', tag: null, adapter: false, liveContext: false,
+    label: 'Claude Code', short: 'Claude', tag: null, adapter: false,
     continuityField: 'session_id', modelField: 'model', subscription: 'Claude', servesDefaultModel: false, reportsLimits: true,
   },
   codex: {
-    label: 'Codex', short: 'Codex', tag: 'C', adapter: true, liveContext: true,
+    label: 'Codex', short: 'Codex', tag: 'C', adapter: true,
     continuityField: 'codex_thread_id', modelField: 'codex_model', subscription: 'ChatGPT', servesDefaultModel: false, reportsLimits: true,
   },
   grok: {
-    label: 'Grok', short: 'Grok', tag: 'G', adapter: true, liveContext: false,
+    label: 'Grok', short: 'Grok', tag: 'G', adapter: true,
     continuityField: 'grok_session_id', modelField: 'grok_model', subscription: 'SuperGrok', servesDefaultModel: false, reportsLimits: false,
   },
 } as const satisfies Record<string, ProviderMeta>
@@ -241,4 +239,14 @@ export function canDeleteSession(rows: readonly CapabilityRow[] | null | undefin
 /** Can a single turn be forgotten (spec-098 B)? Same rules. */
 export function canForgetTurn(rows: readonly CapabilityRow[] | null | undefined, provider?: unknown): boolean {
   return hasCapability(rows, provider, 'forget_turn')
+}
+
+/** spec-102: can the engine compact on request (`compact`) / by itself after an answer
+ *  (`early_compact`)? With no registry row (not loaded, fetch failed) only the cockpit's own
+ *  harness is assumed to: a button that refuses on an adapter would be a guess. */
+export function contextCapability(
+  rows: readonly CapabilityRow[] | null | undefined, provider: unknown, cap: 'compact' | 'early_compact',
+): boolean {
+  const name = normalizeProvider(provider)
+  return (rows ?? []).some(r => r.provider === name) ? hasCapability(rows, provider, cap) : !isAdapterProvider(name)
 }

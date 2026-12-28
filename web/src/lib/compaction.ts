@@ -190,6 +190,18 @@ function filled(row: CompactionInfo, live: CompactionInfo): CompactionInfo {
   }
 }
 
+/** `/compact` as the first word, with or without instructions after it: the same rule as the
+ *  server's `context_meter.is_compact_command`. Such a prompt is a command, never a user row. */
+export function isCompactCommand(text: unknown): boolean {
+  return typeof text === 'string' && text.trim().split(/\s+/, 1)[0] === '/compact'
+}
+
+/** A compaction event of either stream or of `/live`. */
+export function isCompactionEvent(event: object): boolean {
+  const type = (event as Raw).type
+  return type === 'compact_start' || type === 'compact' || type === 'compact_failed'
+}
+
 /** History rows plus what the live events of the last turn know (`/live`), on every hydrate:
  *  - a row is matched by `item_id` = `uuid`, and the sizes history could not tell are filled in;
  *  - a finished compaction history does not have yet is appended;
@@ -227,4 +239,64 @@ export function mergeCompactRows<T extends CompactFeedRow>(
     })
   })
   return rows
+}
+
+/** What `placeCompactRow` reads of the row an answer is streaming into. */
+export interface AnswerRow extends CompactFeedRow {
+  streaming?: boolean
+  text?: string
+  tools?: readonly unknown[]
+  error?: string | null
+}
+
+/** One live `compact` / `compact_failed` event drawn into the feed, keeping its place in the turn
+ *  and the open answer row LAST (an engine error that follows has to land on it):
+ *  - the row is already there (history, the other stream): filled in place;
+ *  - the open answer is still empty: the row goes above it;
+ *  - the open answer has content: it is closed and `reopen` makes a new empty one below the row.
+ *  Ids are `mergeCompactRows`'s own, so a later merge never doubles a row. */
+export function placeCompactRow<T extends AnswerRow>(
+  rows: readonly T[], event: object,
+  opts: { reopen: (closed: T) => T; start?: object | null; now?: number },
+): (T | LiveCompactRow)[] {
+  const merged = mergeCompactRows(rows, opts.start ? [opts.start, event] : [event])
+  if (merged.length === rows.length) return merged
+  const added = merged[merged.length - 1] as LiveCompactRow
+  const row = added.ts == null && opts.now != null ? { ...added, ts: opts.now } : added
+  const last = rows[rows.length - 1]
+  if (!last || last.role !== 'assistant' || !last.streaming) return [...rows, row]
+  if (!last.text && !last.tools?.length && !last.error) return [...rows.slice(0, -1), row, last]
+  return [...rows.slice(0, -1), { ...last, streaming: false }, row, opts.reopen(last)]
+}
+
+/** Is the answer starting at `index` the output of a `/compact` turn? "Forget from here" must not
+ *  anchor there: it has no prompt of its own, so it would cut the turn before it. */
+export function inCompactTurn(
+  feed: readonly (CompactFeedRow & { compactTurn?: boolean })[], index: number,
+): boolean {
+  if (feed[index]?.compactTurn) return true
+  for (let i = index - 1; i >= 0; i--) {
+    const row = feed[i]
+    if (row.role === 'user') return false
+    // An automatic one sits inside an ordinary turn; a commanded one starts its own.
+    const how = row.role === 'compact' ? row.compaction?.trigger : null
+    if (how === 'manual' || how === 'early') return true
+  }
+  return false
+}
+
+const HOW = {
+  auto: 'timeline.compacted_auto', manual: 'timeline.compacted_manual', early: 'timeline.compacted_early',
+} as const
+
+/** The timeline's line for a `session_compacted` row. `engine` is the display name. */
+export function timelineCompactionText(
+  row: { trigger?: string | null; pre_tokens?: number | null; post_tokens?: number | null },
+  engine: string,
+): string {
+  const size = (v: unknown) => { const n = num(v); return n ? formatTokens(n) : '—' }
+  return fill(t['timeline.event_compacted'], {
+    how: t[HOW[trigger(row.trigger) ?? 'auto']],
+    pre: size(row.pre_tokens), post: size(row.post_tokens), engine,
+  })
 }

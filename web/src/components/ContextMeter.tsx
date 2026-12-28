@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useBackDismiss } from '../hooks/useBackDismiss'
 import { t } from '../i18n'
-import { fill, meterView, meterVisible, panelPlacement, type PanelPlacement } from '../lib/contextMeter'
+import {
+  fill, meterView, meterVisible, panelPlacement, type MeterLevel, type PanelPlacement,
+} from '../lib/contextMeter'
 import { ContextPanel, MeterBar, type ContextPanelProps } from './ContextPanel'
 
 /** The meter of one chat: the chip and the panel behind it. Everything the panel takes, plus: */
@@ -113,5 +115,27 @@ export function ContextMeter({ phone, hasMessages, ...panel }: ContextMeterProps
         </div>
       )}
     </span>
+  )
+}
+
+/** The one warning above the composer (spec-102 §7.3). The sentence, and whether there is one at
+ *  all, come from `lib/contextMeter`; the button follows the panel's rule. */
+export function ContextBanner({ text, level, disabledReason, onCompact, onDismiss }: {
+  text: string
+  level: MeterLevel
+  disabledReason: string | null
+  onCompact: () => void
+  onDismiss: () => void
+}) {
+  return (
+    <div className={`ctx-banner ctx-${level}`} data-testid="context-banner">
+      <span className="ctx-banner-text">{text}</span>
+      <button type="button" className="ctx-banner-act" disabled={disabledReason != null}
+              title={disabledReason ?? undefined} onClick={onCompact}>
+        {t['context.compact_now']}
+      </button>
+      <button type="button" className="ctx-banner-x" title={t['context.banner_dismiss']}
+              aria-label={t['context.banner_dismiss']} onClick={onDismiss}>✕</button>
+    </div>
   )
 }

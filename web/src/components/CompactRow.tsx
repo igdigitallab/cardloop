@@ -15,9 +15,9 @@ export interface CompactRowProps {
   renderSummary?: (summary: string) => ReactNode
 }
 
-const TRIGGERS = {
-  auto: 'context.trigger_auto', manual: 'context.trigger_manual', early: 'context.trigger_early',
-} as const
+// A commanded one carries no label: a transcript cannot always tell an early one from one by hand
+// after a reload, and "by hand" would then be false.
+const TRIGGERS = { auto: 'context.trigger_auto', early: 'context.trigger_early' } as const
 
 /** "Compaction failed: {error}. Nothing was changed." without a doubled full stop. */
 function failureText(info: CompactionInfo): string {
@@ -42,7 +42,7 @@ export function CompactRow({ info, summary, when, renderSummary }: CompactRowPro
     )
   }
 
-  const key = info?.trigger ? TRIGGERS[info.trigger] : null
+  const key = info?.trigger && info.trigger !== 'manual' ? TRIGGERS[info.trigger] : null
   const details = [
     key && t[key],
     info && changeLine(info.pre, info.post, info.approx),

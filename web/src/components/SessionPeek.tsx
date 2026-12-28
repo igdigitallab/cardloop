@@ -4,6 +4,8 @@ import remarkGfm from 'remark-gfm'
 import { api } from '../api'
 import { HistoryMessage, SessionPeekTarget } from '../types'
 import { t } from '../i18n'
+import { isCompactCommand } from '../lib/compaction'
+import { changeLine } from '../lib/contextMeter'
 import { mdComponents } from './markdown'
 import { Modal } from './Modal'
 
@@ -43,7 +45,8 @@ export function SessionPeek({ target, onClose, onOpenProject }: Props) {
     }, { provider: target.provider, id: target.continuityId })
       .then(res => {
         if (cancelled) return
-        setMessages(res.messages || [])
+        // A `/compact` prompt is a command, not something the operator said.
+        setMessages((res.messages || []).filter(m => m.role !== 'user' || !isCompactCommand(m.text)))
       })
       .catch(() => { if (!cancelled) setFailed(true) })
       .finally(() => { if (!cancelled) setLoading(false) })
@@ -111,7 +114,8 @@ export function SessionPeek({ target, onClose, onOpenProject }: Props) {
             >
               <div className="session-peek-role">
                 {m.role === 'user' ? t['search.peek_you']
-                  : m.role === 'compact' ? t['search.peek_compact'] : t['search.peek_agent']}
+                  : m.role === 'compact' ? t[m.text ? 'search.peek_compact' : 'context.row_title']
+                  : t['search.peek_agent']}
                 {m.ts != null && (
                   <span className="session-peek-ts">{new Date(m.ts).toLocaleString()}</span>
                 )}
@@ -121,6 +125,11 @@ export function SessionPeek({ target, onClose, onOpenProject }: Props) {
                   <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponents}>
                     {m.text}
                   </ReactMarkdown>
+                </div>
+              )}
+              {m.role === 'compact' && changeLine(m.pre_tokens, m.post_tokens, m.post_approx === true) && (
+                <div className="session-peek-tools">
+                  {changeLine(m.pre_tokens, m.post_tokens, m.post_approx === true)}
                 </div>
               )}
               {!m.text && m.tools.length > 0 && (

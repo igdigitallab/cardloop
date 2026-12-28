@@ -8,7 +8,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  PROVIDERS, PROVIDER_IDS, boardModelProviders, continuityField, continuityId, continuityQuery,
+  PROVIDERS, PROVIDER_IDS, boardModelProviders, contextCapability, continuityField, continuityId, continuityQuery,
   hitThread, isAdapterProvider, isKnownProvider, normalizeProvider,
   projectModelField, providerLabel, providerReportsLimits, providerShort, providerSubscription,
   providerTag, providerUnavailableReason, selectableProviders, usageSectionVisible,
@@ -172,4 +172,20 @@ test('settings: a project that pins a model keeps its row even with the adapter 
   assert.deepEqual(boardModelProviders([], { grok_model: '', board_provider: 'grok' }), ['grok'])
   assert.deepEqual(boardModelProviders([], { grok_model: '', board_provider: 'codex' }), ['codex'])
   assert.deepEqual(boardModelProviders([], { board_provider: 'claude' }), [])
+})
+
+test('context capabilities: the registry row decides; without one only the own harness is assumed', () => {
+  const rows: { provider: string; capabilities: Record<string, boolean> }[] = [
+    { provider: 'claude', capabilities: { compact: true, early_compact: true } },
+    { provider: 'codex', capabilities: { compact: true } },
+  ]
+  assert.equal(contextCapability(rows, 'codex', 'compact'), true)
+  assert.equal(contextCapability(rows, 'codex', 'early_compact'), false)
+  assert.equal(contextCapability(rows, undefined, 'early_compact'), true)   // a legacy chat is Claude's
+  for (const empty of [undefined, null, []]) {
+    assert.equal(contextCapability(empty, 'claude', 'compact'), true)
+    assert.equal(contextCapability(empty, 'grok', 'compact'), false)
+  }
+  // A row that does not name the capability is a no, Claude included.
+  assert.equal(contextCapability([{ provider: 'claude' }], 'claude', 'compact'), false)
 })

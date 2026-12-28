@@ -141,12 +141,13 @@ export function durationText(ms: number | null | undefined): string | null {
 }
 
 /** The one warning banner (§7.3), or null when there is nothing to warn about. `local` chats show
- *  colour only (spec-099). */
+ *  colour only (spec-099); while a compaction runs there is nothing left to advise. */
 export function bannerText(
-  reading: ContextReading | null | undefined, engine: string, opts: { local?: boolean } = {},
+  reading: ContextReading | null | undefined, engine: string,
+  opts: { local?: boolean; compacting?: boolean } = {},
 ): string | null {
   const view = meterView(reading)
-  if (opts.local || view.tokens == null || view.level === 'ok') return null
+  if (opts.local || opts.compacting || view.tokens == null || view.level === 'ok') return null
   const mark = tilde(reading?.context_approx)
   const size = mark + formatTokens(view.tokens)
   const red = view.level === 'red'
@@ -161,6 +162,21 @@ export function bannerText(
   return at == null
     ? fill(t['context.banner_capacity_nearly_full'], { head, engine })
     : fill(t['context.banner_capacity'], { head, engine, at: formatTokens(at) })
+}
+
+/** Tokens a dismissed banner has to grow by before it comes back. */
+const BANNER_REGROW = 20_000
+
+/** Whether the ✕ still holds: until the context grows materially, or turns red for the first time
+ *  since it was dismissed (in yellow). `dismissedAt` = the size when it was pressed. */
+export function bannerDismissed(
+  reading: ContextReading | null | undefined, dismissedAt: number | null,
+): boolean {
+  const tokens = count(reading?.context_tokens)
+  if (dismissedAt == null || tokens == null) return false
+  if (tokens >= dismissedAt + BANNER_REGROW) return false
+  const redAt = positive(reading?.context_warn_red)
+  return !(redAt != null && tokens >= redAt && dismissedAt < redAt)
 }
 
 /** Why "Compact now" is disabled, or null when it can run. Shared by the panel, the dialog and the

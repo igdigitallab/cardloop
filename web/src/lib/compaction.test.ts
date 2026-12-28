@@ -8,7 +8,7 @@ import { test, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   compactingLabel, compactionElapsedSec, compactionFromEvent, compactionFromHistory, IDLE_COMPACTION,
-  mergeCompactRows, reduceCompaction, replayCompaction, type CompactFeedRow, type CompactionState,
+  inCompactTurn, isCompactCommand, isCompactionEvent, mergeCompactRows, placeCompactRow, timelineCompactionText, reduceCompaction, replayCompaction, type CompactFeedRow, type CompactionState,
 } from './compaction'
 
 const STARTED = 1_800_000_000   // epoch seconds
@@ -134,4 +134,66 @@ test('merge: unmatched and failed rows are appended, and applying it again chang
   assert.equal(once[4].compaction!.cancelled, true)
   assert.deepEqual(mergeCompactRows(once, events), once)
   assert.deepEqual(mergeCompactRows([], []), [])
+})
+
+test('what counts as a compact command', () => {
+  for (const yes of ['/compact', '  /compact  ', '/compact keep the plan', '/compact\n\nattached file: a']) {
+    assert.equal(isCompactCommand(yes), true, yes)
+  }
+  for (const no of ['/compacted', '/Compact', 'run /compact', '', '↺ /compact', null, undefined]) {
+    assert.equal(isCompactCommand(no), false, String(no))
+  }
+  assert.equal(isCompactionEvent(start(1)), true)
+  assert.equal(isCompactionEvent({ kind: 'compact' }), false)
+  assert.equal(isCompactionEvent({ type: 'context' }), false)
+})
+
+type Row = { id: string; role: string; text: string; tools: unknown[]; streaming: boolean; ts?: number;
+  compaction?: CompactFeedRow['compaction']; compactTurn?: boolean }
+const row = (id: string, role: string, over: Partial<Row> = {}): Row =>
+  ({ id, role, text: '', tools: [], streaming: false, ...over })
+const place = (rows: Row[], event: object) => placeCompactRow(rows, event, {
+  reopen: from => ({ ...from, id: 'reopened', text: '', tools: [], streaming: true }), now: 5_000,
+}) as Row[]
+
+test('a live row goes above an empty open answer, so an error still lands on it', () => {
+  const rows = [row('u', 'user'), row('a', 'assistant', { streaming: true })]
+  const out = place(rows, done(3))
+  assert.deepEqual(out.map(r => r.id), ['u', 'compact:item-1', 'a'])
+  assert.equal(out[1].ts, 5_000)
+  assert.deepEqual(place(out, done(3)).map(r => r.id), ['u', 'compact:item-1', 'a'])   // the other stream
+})
+
+test('mid-turn: the answer so far is closed and a new one opens below the row', () => {
+  const out = place([row('a', 'assistant', { streaming: true, text: 'working' })], failed(4))
+  assert.deepEqual(out.map(r => [r.id, r.streaming]), [['a', false], ['compact-live:4', false], ['reopened', true]])
+})
+
+test('no open answer: the row is appended; history rows are matched, not doubled', () => {
+  assert.deepEqual(place([row('a', 'assistant')], done(3)).map(r => r.id), ['a', 'compact:item-1'])
+  const held = [row('hist-1', 'compact', { compaction: compactionFromHistory({ uuid: 'item-1' }) })]
+  const out = place(held, done(3))
+  assert.equal(out.length, 1)
+  assert.equal(out[0].compaction?.post, 24_000)
+  assert.equal(place(held, start(1)).length, 1)
+})
+
+test('"Forget from here" never anchors on the output of a compaction turn', () => {
+  const commanded = row('c', 'compact', { compaction: compactionFromEvent(done(1)) })
+  const auto = row('c', 'compact', { compaction: compactionFromEvent(done(1, { trigger: 'auto' })) })
+  const u = row('u', 'user')
+  const a = row('a', 'assistant')
+  assert.equal(inCompactTurn([u, a, commanded, row('n', 'assistant')], 3), true)
+  assert.equal(inCompactTurn([u, row('p', 'assistant', { compactTurn: true })], 1), true)
+  assert.equal(inCompactTurn([u, a], 1), false)
+  assert.equal(inCompactTurn([u, a, auto, row('n', 'assistant')], 3), false)
+  assert.equal(inCompactTurn([u, a, commanded, row('u2', 'user'), row('n', 'assistant')], 4), false)
+})
+
+test('the timeline line: how, both sizes, the engine; unknown sizes are dashes', () => {
+  assert.equal(timelineCompactionText({ trigger: 'manual', pre_tokens: 245_000, post_tokens: 24_000 }, 'Codex'),
+    'Context compacted by hand — 245K → 24K · Codex · same session')
+  assert.equal(timelineCompactionText({ trigger: 'early', pre_tokens: null }, 'Grok'),
+    'Context compacted early — — → — · Grok · same session')
+  assert.match(timelineCompactionText({}, 'Claude Code'), /^Context compacted automatically /)
 })
