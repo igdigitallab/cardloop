@@ -311,12 +311,15 @@ the turn: `POST /chat` and `/chat/steer` queue the message, and it gets a turn o
 ### Chats of one project and the live client
 
 With `PERSISTENT_CLIENT=1` a project has one live Claude client, and it is in one chat's conversation at a
-time. While that chat's background agents, workflows or monitors are alive, a message of another Claude
-chat (and a deferred run resuming another session) waits: `POST /chat` answers
-`{"type":"queued","item","reason"}`, and `GET /chat/queue` returns such items with `blocked_reason`. The
-owning chat's own messages and wake-ups go past them, and they run when the last task ends. With no such
-task alive the client is replaced, which ends the previous chat's background shells: their rows turn
-`stopped` and a notification names them.
+time. While that chat's background agents, workflows or monitors are alive, or Claude is answering the last
+of them, a message of another Claude chat (and a deferred run resuming another session) waits: `POST /chat`
+answers `{"type":"queued","item","reason"}`, and `GET /chat/queue` returns such items with
+`blocked_reason`. The owning chat's own messages and wake-ups go past them. With no such work alive the
+client is replaced, which ends the previous chat's background shells: their rows turn `stopped` and a
+notification names them.
+
+A queued turn the client could not take after all ends in a `run_end` with `outcome: "requeued"`: nothing
+was sent and the message is back in the queue. A plan or ask turn behind the chat's own tasks is one.
 
 A `run_start` of a chat send carries the sender's `msg_id`. `/live` carries `pending_handoff_chat_id`, the
 chat the pending summary was made for (null if unknown).

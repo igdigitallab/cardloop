@@ -30,9 +30,15 @@ Versions follow semver-like conventions (0.x while the project is under active d
   (`POST …/rewind-conversation`). Both now take only their own chat's.
 - Fixed: "Stop & send" could list the command twice in the queue.
 - Fixed: with long-lived clients on (`PERSISTENT_CLIENT=1`), a message in one Claude chat of a project
-  could be answered inside another chat's conversation. While one chat has background agents running, a
-  message of another chat waits in the queue and says why; a background command of the other chat is
-  stopped on the switch, with a notice. A finished background task reports to the chat that started it.
+  could be answered inside another chat's conversation. While one chat has background agents running, or
+  is still answering the last of them, a message of another chat waits in the queue and says why; a
+  background command of the other chat is stopped on the switch, with a notice. A finished background task
+  reports to the chat that started it.
+- Fixed: a turn Claude starts by itself when a background agent finishes could be cut off in the middle by
+  the idle timer (`LIVE_CLIENT_TTL_SEC` after your last message), the client limit or the memory guard, and
+  a deploy did not see such a turn past its first 30 minutes.
+- Fixed: a plan or ask message sent while the chat's own agents ran was accepted and then lost. It waits.
+- Fixed: "continue" sent in one chat was dropped as a double of the same word waiting in another.
 - Fixed: a message queued while an answer was being written could appear twice.
 - Fixed: with several chats, only one of them was told about a new board card, and the "carried over from
   the previous session" card showed in all of them.
