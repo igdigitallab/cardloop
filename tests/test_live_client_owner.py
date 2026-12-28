@@ -12,6 +12,7 @@ import asyncio
 import json
 import re
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -47,7 +48,7 @@ class _Cli:
         self.no_result = 0          # turns that end before the CLI says which session they were
 
     def __call__(self, options=None, **_):
-        client = _Client(self, getattr(options, "resume", None))
+        client = _Client(self, options)
         self.built.append(client)
         return client
 
@@ -64,9 +65,11 @@ class _Cli:
 
 
 class _Client:
-    def __init__(self, cli, resume):
+    def __init__(self, cli, options):
         self.cli = cli
-        self.session = resume or f"sess-{len(cli.built) + 1}"
+        self.options = options
+        self.context: "list[str]" = []      # what the prompt hook told the model, per query
+        self.session = getattr(options, "resume", None) or f"sess-{len(cli.built) + 1}"
         self.gone = False
         self.queries: list = []
 
@@ -89,6 +92,9 @@ class _Client:
     async def query(self, prompt):
         assert not self.gone, "a disconnected client was written to"
         self.queries.append(prompt)
+        hook = self.options.hooks["UserPromptSubmit"][0].hooks[0]     # as the CLI does
+        out = await hook({"session_id": self.session}, None, None)
+        self.context.append(out.get("hookSpecificOutput", {}).get("additionalContext", ""))
         self.cli.record(self.session, prompt.strip().splitlines()[-1])
 
     async def receive_response(self):
@@ -122,11 +128,15 @@ async def world(fake_ctx, monkeypatch, tmp_path):
                         ("_has_live_subagents_cb", _webapp._has_live_agent_monitors),
                         ("_monitor_update_cb", _webapp._monitor_update),
                         ("_running_stream_agents_cb", _webapp._running_stream_agents),
+                        ("_client_replaced_cb", _webapp._client_replaced),
                         ("_bg_run_cb", _webapp._bg_run_event)):
         monkeypatch.setattr(_engine, name, value)
     for name in ("_monitors", "_live_chat", "_last_turn_options", "_bg_run_ids", "_bg_run_chat",
-                 "_bg_continue_count", "_completion_wake_pending"):
+                 "_bg_continue_count", "_completion_wake_pending", "_live_turns", "_CHAT_QUEUE"):
         monkeypatch.setattr(_webapp, name, {})
+    for name, empty in (("_board_told", {}), ("_ultracode_told", set()), ("_turn_context", {}),
+                        ("_turn_commit", {})):
+        monkeypatch.setattr(_engine, name, empty)
     monkeypatch.setattr(_webapp, "_WEBAPP_CTX", fake_ctx)
     monkeypatch.setattr(_webapp, "_AUTO_CONTINUE_ON", True)
     monkeypatch.setattr(_webapp, "_AUTO_CONTINUE_DEBOUNCE_SEC", 0)
@@ -161,6 +171,8 @@ def _app(ctx):
     app.router.add_post("/api/projects/{id}/chat/steer", _webapp.api_chat_steer)
     app.router.add_post("/api/projects/{id}/rotate", _webapp.api_project_rotate)
     app.router.add_post("/api/projects/{id}/agents/stop", _webapp.api_project_agents_stop)
+    app.router.add_get("/api/projects/{id}/chat/queue", _webapp.api_chat_queue_list)
+    app.router.add_get("/api/projects/{id}/live", _webapp.api_project_live)
     return app
 
 
@@ -200,42 +212,147 @@ async def test_each_chat_is_answered_from_its_own_conversation(aiohttp_client, w
     assert [c.gone for c in world.cli.built] == [True, True, True, False]
 
 
-async def test_another_chats_sub_agents_keep_their_client(aiohttp_client, world):
+async def _send(client, ctx, prompt, chat_id, **extra):
+    resp = await client.post(f"{URL}/chat", json={"prompt": prompt, "chat_id": chat_id, **extra},
+                             headers=_auth(ctx))
+    assert resp.status == 200, await resp.text()
+    return await _sse_events(resp)
+
+
+async def _listed(client, ctx):
+    resp = await client.get(f"{URL}/chat/queue", headers=_auth(ctx))
+    return (await resp.json())["items"]
+
+
+def _queued():
+    return [(i["chat_id"], i["text"]) for i in _webapp._chat_queue_get(SESSION_KEY)]
+
+
+async def _busy_a(aiohttp_client, world, *tasks):
+    """Chat A has been answered and its background work (`tasks`) is still running."""
     _seed(world.ctx, CHAT_A, CHAT_B)
     client = await aiohttp_client(_app(world.ctx))
-    world.cli.agents = ["a1"]
+    world.cli.agents = list(tasks or ["a1"])
     await _say(client, world.ctx, "apple", CHAT_A)
-    (first,) = world.cli.built
+    return client, world.cli.built[0]
 
-    assert await _say(client, world.ctx, "banana", CHAT_B) == "heard: banana"
-    assert not first.gone, "the client running the sub-agent was disconnected"
-    assert world.ctx["live_clients"][SESSION_KEY].client is first
-    assert first.queries == ["apple"]
-    assert _webapp._live_chat[SESSION_KEY] == (PROJECT_ID, CHAT_A), "the client is still chat A's"
-    assert _webapp._monitors[SESSION_KEY]["a1"]["status"] == "running"
 
+async def test_a_turn_waits_while_another_chats_tasks_hold_the_client(aiohttp_client, world):
+    client, first = await _busy_a(aiohttp_client, world, "a1", "wf1")
+    _webapp._monitor_update(SESSION_KEY, {"id": "wf1", "kind": "workflow", "status": "running"})
+
+    (ack,) = await _send(client, world.ctx, "banana", CHAT_B)
+    reason = f"Waiting for 2 background tasks of chat «{CHAT_A}»"
+    assert (ack["type"], ack["reason"], ack["item"]["blocked_reason"]) == ("queued", reason, reason)
+    assert (await _send(client, world.ctx, "banana", CHAT_B))[0]["duplicate"] is True
+    (listed,) = await _listed(client, world.ctx)
+    assert listed["blocked_reason"] == reason
+    assert "blocked_reason" not in _webapp._chat_queue_get(SESSION_KEY)[0], "computed, never stored"
+
+    assert await _webapp._chat_queue_drain_one(world.ctx, SESSION_KEY) is False
+    assert world.cli.built == [first] and not first.gone and first.queries == ["apple"]
+    assert not world.ctx["running"]
+
+
+async def test_the_owning_chat_goes_on_past_a_waiting_message(aiohttp_client, world):
+    client, first = await _busy_a(aiohttp_client, world)
+    await _send(client, world.ctx, "banana", CHAT_B)
     assert await _say(client, world.ctx, "cherry", CHAT_A) == "heard: apple; cherry"
-    assert len(world.cli.built) == 2, "chat A goes on with the client it had"
+    _webapp._chat_queue_enqueue(SESSION_KEY, "damson", CHAT_A, PROJECT_ID)
+    _webapp._chat_queue_enqueue(SESSION_KEY, "/compact", CHAT_A, PROJECT_ID)
+    await _webapp._chat_queue_drain_one(world.ctx, SESSION_KEY)
+    for _ in range(100):
+        await asyncio.sleep(0.02)
+        if len(first.queries) == 4 and not world.ctx["running"]:
+            break
+    assert first.queries == ["apple", "cherry", "damson", "/compact"]
+    assert _queued() == [(CHAT_B, "banana")] and len(world.cli.built) == 1
+
+
+async def test_the_waiting_message_runs_as_soon_as_the_last_task_ends(aiohttp_client, world, monkeypatch):
+    monkeypatch.setattr(_webapp, "_AUTO_CONTINUE_ON", False)
+    client, first = await _busy_a(aiohttp_client, world, "a1", "a2")
+    await _send(client, world.ctx, "banana", CHAT_B)
+    _finish("a1")
+    await asyncio.sleep(0.6)
+    assert _queued() == [(CHAT_B, "banana")]
+    _finish("a2")
+    for _ in range(100):                       # no backstop loop here: the flip itself redrains
+        await asyncio.sleep(0.02)
+        if len(world.cli.built) == 2 and not world.ctx["running"]:
+            break
+    assert first.gone and world.cli.queries(world.cli.built[1].session) == ["banana"]
+
+
+async def test_a_wake_for_a_waiting_chat_waits_too(aiohttp_client, world):
+    client, first = await _busy_a(aiohttp_client, world)
+    for n in ("b1", "b2"):      # chat B's work, finished while A has the client
+        _webapp._schedule_completion_wake(SESSION_KEY, {
+            "id": n, "kind": "agent", "status": "done", "label": f"work {n}", "chat_id": CHAT_B,
+            "ts": time.time()})
+        await asyncio.sleep(0.1)
+    for _ in range(3):
+        assert await _webapp._chat_queue_drain_one(world.ctx, SESSION_KEY) is False
+    ((chat, text),) = _queued()
+    assert chat == CHAT_B and "work b1" in text and "work b2" in text
+    assert _webapp._bg_continue_count[SESSION_KEY] == 1
+    assert not _webapp._completion_wake_pending and world.cli.built == [first]
+
+
+async def test_the_engine_refuses_rather_than_run_beside_or_inside_another_chat(aiohttp_client, world):
+    client, first = await _busy_a(aiohttp_client, world)
+    events = [e async for e in _engine.run_engine(
+        project_name="t", cwd=world.cwd, prompt="banana", session_key=SESSION_KEY, model="opus",
+        ctx=world.ctx, chat_id=CHAT_B)]
+    assert [e["type"] for e in events] == ["error"]
+    assert "background tasks of another chat" in str(events[0]["exc"])
+    assert world.cli.built == [first] and not first.gone and first.queries == ["apple"]
+    assert not world.ctx["running"]
+
+
+async def test_a_deferred_run_waits_for_the_client_as_well(aiohttp_client, world):
+    await _busy_a(aiohttp_client, world)
+    other = {"session_key": SESSION_KEY, "resume_session_id": "sess-of-b"}
+    assert _webapp._deferred_wait(world.ctx, other)
+    own = {"session_key": SESSION_KEY, "resume_session_id": _record(world.ctx, CHAT_A)["session_id"]}
+    assert not _webapp._deferred_wait(world.ctx, own)
 
 
 async def test_a_finished_task_wakes_the_chat_that_started_it(aiohttp_client, world):
-    _seed(world.ctx, CHAT_A, CHAT_B)
-    client = await aiohttp_client(_app(world.ctx))
-    world.cli.agents = ["a1"]
-    await _say(client, world.ctx, "apple", CHAT_A)
-    await _say(client, world.ctx, "banana", CHAT_B)
+    client, first = await _busy_a(aiohttp_client, world)
     data = _webapp._load_chats(world.ctx)
     data[PROJECT_ID]["active"] = CHAT_B                    # the operator is on the other tab
     _webapp._save_chats(world.ctx, data)
-    session_a = _record(world.ctx, CHAT_A)["session_id"]
-    session_b = _record(world.ctx, CHAT_B)["session_id"]
 
     _finish("a1")
     await _settle(world.ctx)
 
-    wake = world.cli.queries(session_a)[1:]
+    wake = world.cli.queries(first.session)[1:]
     assert len(wake) == 1 and wake[0].startswith(_webapp._BG_CONTINUE_PREFIX) and "work a1" in wake[0]
-    assert world.cli.queries(session_b) == ["banana"], "chat B was told about chat A's work"
+
+
+# ═════════════════════════ background shells of the other chat ═════════════════════════
+
+
+async def test_a_shell_of_the_replaced_client_is_stopped_and_said_so(aiohttp_client, world, monkeypatch):
+    notices: list = []
+    monkeypatch.setattr(_webapp, "_bus_publish",
+                        lambda sk, ev, persist=True: notices.append((sk, ev)))
+    _seed(world.ctx, CHAT_A, CHAT_B)
+    client = await aiohttp_client(_app(world.ctx))
+    await _say(client, world.ctx, "apple", CHAT_A)
+    for mid, command, chat in (("sh1", "npm run dev", CHAT_A), ("sh2", "sleep 99", None)):
+        _webapp._monitor_update(SESSION_KEY, _engine._owned(_engine._monitor_delta(
+            "Bash", {"run_in_background": True, "command": command}, {"backgroundTaskId": mid}, None),
+            chat, None))
+    await _say(client, world.ctx, "banana", CHAT_B)
+
+    assert world.cli.built[0].gone
+    rows = _webapp._monitors[SESSION_KEY]
+    assert [rows[i]["status"] for i in ("sh1", "sh2")] == ["stopped", "stopped"]
+    texts = [e["text"] for sk, e in notices if sk == "__notify__"]
+    assert any("npm run dev" in t and f"«{CHAT_A}»" in t and f"«{CHAT_B}»" in t for t in texts), texts
+    assert not _webapp._completion_wake_pending
 
 
 async def test_a_wake_for_a_deleted_chat_goes_nowhere_and_says_so(aiohttp_client, world, monkeypatch):
@@ -339,21 +456,6 @@ async def test_a_message_without_a_chat_is_not_steered_past_the_clients_owner(wo
     world.ctx["live_clients"].clear()
 
 
-async def test_the_drain_does_not_drop_agents_of_a_fresh_client(world):
-    """`background_tasks_changed` lists only the live client's own tasks."""
-    await _turn(world, "apple", CHAT_A)
-    world.cli.agents = ["wf0"]          # a workflow keeps the client pinned
-    await _turn(world, "more", CHAT_A)
-    _webapp._monitor_update(SESSION_KEY, {"id": "wf0", "kind": "workflow", "status": "running"})
-    world.cli.agents = ["b1"]
-    await _turn(world, "banana", CHAT_B)
-    assert len(world.cli.built) == 2
-    _webapp._monitors[SESSION_KEY]["b1"].update(status="running", started=0)
-    listing = SystemMessage(subtype="background_tasks_changed", data={"tasks": []})
-    assert [d["id"] for d in _engine._gone_agent_deltas(SESSION_KEY, listing)] == []
-    _webapp._monitors.clear()
-
-
 async def test_resetting_the_active_chat_keeps_the_client_of_another_chat(aiohttp_client, world):
     _seed(world.ctx, CHAT_A, CHAT_B, active=CHAT_B)
     client = await aiohttp_client(_app(world.ctx))
@@ -444,3 +546,91 @@ async def test_a_hooks_task_belongs_to_the_chat_of_its_session(world, monkeypatc
                "tool-1", None)
     assert _webapp._monitors[SESSION_KEY]["sh1"]["chat_id"] == CHAT_A
     world.ctx["running"].clear()
+
+
+# ═════════════════════════ what each chat was told ═════════════════════════
+
+
+def _board(world, *cards):
+    rows = "".join(f"- [ ] {text} <!-- id=aaaa0{i} -->\n" for i, text in enumerate(cards))
+    path = Path(world.cwd)
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "TASKS.md").write_text(f"# Tasks\n\n## Backlog\n{rows}\n## In Progress\n\n## Done\n")
+
+
+async def test_each_chat_hears_of_a_new_card(world):
+    _board(world, "first card")
+    await _turn(world, "a1", CHAT_A)
+    await _turn(world, "b1", CHAT_B)
+    session_a, session_b = (c.session for c in world.cli.built)
+    _board(world, "first card", "second card")
+    await _turn(world, "a2", CHAT_A, resume=session_a)
+    await _turn(world, "b2", CHAT_B, resume=session_b)
+    told = [c.context[-1] for c in world.cli.built[-2:]]
+    assert all("second card" in text for text in told), told
+    await _turn(world, "b3", CHAT_B, resume=session_b)
+    assert world.cli.built[-1].context[-1] == "", "told once"
+    _engine.reset_turn_context(SESSION_KEY)
+    assert not _engine._board_told
+
+
+async def test_a_client_connected_without_a_chat_still_hands_over_the_context(world):
+    _board(world, "first card")
+    await _turn(world, "deferred")                       # no chat: the hook is bound now
+    _board(world, "first card", "second card")
+    await _turn(world, "a1", CHAT_A, resume="sess-1")
+    assert len(world.cli.built) == 1 and "second card" in world.cli.built[0].context[-1]
+
+
+# ═════════════════════════ ids, run ids, the handoff card ═════════════════════════
+
+
+async def test_the_run_start_of_a_queued_message_names_it(aiohttp_client, world):
+    _seed(world.ctx, CHAT_A)
+    client = await aiohttp_client(_app(world.ctx))
+    world.ctx["running"][SESSION_KEY] = True
+    await _send(client, world.ctx, "apple", CHAT_A, msg_id="m-1")
+    world.ctx["running"].clear()
+    await _webapp._chat_queue_drain_one(world.ctx, SESSION_KEY)
+    await _settle(world.ctx)
+    (start,) = [e for e in _webapp._live_turns[SESSION_KEY]["events"] if e.get("kind") == "run_start"]
+    assert start["msg_id"] == "m-1"
+    await _send(client, world.ctx, "banana", CHAT_A, msg_id="m-2")
+    (start,) = [e for e in _webapp._live_turns[SESSION_KEY]["events"] if e.get("kind") == "run_start"]
+    assert start["msg_id"] == "m-2"
+
+
+@pytest.mark.parametrize("operator_turn", [True, False])
+async def test_a_background_run_takes_the_run_id_only_while_nobody_else_runs(
+        fake_ctx, monkeypatch, operator_turn):
+    rows: list = []
+    monkeypatch.setattr(_webapp, "_WEBAPP_CTX", fake_ctx)
+    monkeypatch.setattr(_webapp, "_timeline_append", lambda sk, ev: rows.append(ev))
+    monkeypatch.setattr(_webapp, "_bg_run_ids", {})
+    _engine.set_current_run(SESSION_KEY, "operators-run")
+    if operator_turn:
+        fake_ctx["running"][SESSION_KEY] = True
+    _webapp._bg_run_event(SESSION_KEY, "start")
+    background = _webapp._bg_run_ids[SESSION_KEY]
+    _webapp._bg_run_event(SESSION_KEY, "text", "woke")
+    assert _engine.current_run(SESSION_KEY) == ("operators-run" if operator_turn else background)
+    assert [r["run_id"] for r in rows if r.get("kind") == "text"] == [background]
+    _webapp._bg_run_event(SESSION_KEY, "end")
+
+
+async def test_live_says_whose_handoff_summary_waits(aiohttp_client, world):
+    _seed(world.ctx, CHAT_A, CHAT_B)
+    data = _webapp._load_chats(world.ctx)
+    data[PROJECT_ID]["chats"][0]["handoff_pending"] = True
+    _webapp._save_chats(world.ctx, data)
+    world.ctx["pending_handoff"] = {SESSION_KEY: "SUMMARY OF A"}
+    client = await aiohttp_client(_app(world.ctx))
+
+    async def live():
+        return await (await client.get(f"{URL}/live", headers=_auth(world.ctx))).json()
+
+    for turn in (False, True):
+        if turn:
+            _webapp._live_turn_create(SESSION_KEY, "opus", "x")
+        body = await live()
+        assert (body["pending_handoff"], body["pending_handoff_chat_id"]) == ("SUMMARY OF A", CHAT_A)

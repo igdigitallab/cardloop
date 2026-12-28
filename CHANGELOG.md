@@ -30,8 +30,12 @@ Versions follow semver-like conventions (0.x while the project is under active d
   now refused.
 - Fixed: "Stop & send" could list the command twice in the queue.
 - Fixed: with long-lived clients on (`PERSISTENT_CLIENT=1`), a message in one Claude chat of a project
-  could be answered inside another chat's conversation. A finished background task now reports to the chat
-  that started it.
+  could be answered inside another chat's conversation. While one chat has background agents running, a
+  message of another chat waits in the queue and says why; a background command of the other chat is
+  stopped on the switch, with a notice. A finished background task reports to the chat that started it.
+- Fixed: a message queued while an answer was being written could appear twice.
+- Fixed: with several chats, only one of them was told about a new board card, and the "carried over from
+  the previous session" card showed in all of them.
 - Fixed: a message sent to a chat that had been deleted ran in another chat's session. It is now refused.
 
 ### Added — a local model that can do what a subscription does

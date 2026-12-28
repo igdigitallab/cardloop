@@ -1669,23 +1669,25 @@ _bg_run_cb = None
 # spec-089 §6: webapp snapshot — {monitor id: started ts} of this session's running stream-fed
 # agent rows, so the between-turns drain can diff them against the CLI's own live task list.
 _running_stream_agents_cb = None
+_client_replaced_cb = None   # webapp: (session_key, chat left, chat asking) after such an eviction
 
 
 def _register_webapp_callbacks(timeline_append, bus_publish, monitor_update=None,
                                has_live_subagents=None, bg_run_event=None,
                                create_pending_plan=None, resolve_plan=None,
                                pending_plan_id=None, create_pending_tool=None,
-                               running_stream_agents=None):
+                               running_stream_agents=None, client_replaced=None):
     """Inject webapp callbacks so engine.py can publish events without importing webapp."""
     global _timeline_append_cb, _bus_publish_cb, _monitor_update_cb, _has_live_subagents_cb, \
         _bg_run_cb, _create_pending_plan_cb, _resolve_plan_cb, _pending_plan_id_cb, \
-        _create_pending_tool_cb, _running_stream_agents_cb
+        _create_pending_tool_cb, _running_stream_agents_cb, _client_replaced_cb
     _timeline_append_cb = timeline_append
     _bus_publish_cb = bus_publish
     _monitor_update_cb = monitor_update
     _has_live_subagents_cb = has_live_subagents
     _bg_run_cb = bg_run_event
     _running_stream_agents_cb = running_stream_agents
+    _client_replaced_cb = client_replaced
     _create_pending_plan_cb = create_pending_plan
     _resolve_plan_cb = resolve_plan
     _pending_plan_id_cb = pending_plan_id
@@ -2782,9 +2784,9 @@ def _owned(delta: dict, chat_id: "str | None", session_id: "str | None") -> dict
     return {**delta, **{name: value for name, value in known.items() if value}}
 
 
-# session_key -> ids of tasks started on a client that runs beside the persistent one (this turn
-# could not use it, or a card). The persistent client's task list never names them.
-_off_client_tasks: "dict[str, set]" = {}
+class _LiveClientPinned(RuntimeError):
+    """The live client is on another conversation whose background tasks are alive. The cockpit
+    keeps such a turn in the chat queue (webapp._live_client_wait); this is the race behind it."""
 
 
 async def _get_or_create_live_client(
@@ -2806,8 +2808,9 @@ async def _get_or_create_live_client(
     - Feature flag is OFF (PERSISTENT_CLIENT=False)
     - The call site explicitly requests ephemeral isolation (_run_card)
     - ctx is None (ctx-less test/legacy callers; they use the standard `async with` path)
-    - The entry holds another conversation whose sub-agents are alive: it is neither killed nor
-      written to, and this one turn runs on a client of its own
+
+    Raises _LiveClientPinned when the entry holds another conversation whose sub-agents are alive:
+    it is neither killed nor written to, and nothing runs beside it.
 
     On flag-ON + non-ephemeral:
     - Existing matching entry → cancel idle timer, bump last_used, return client.
@@ -2834,11 +2837,19 @@ async def _get_or_create_live_client(
     if _foreign:
         if _session_has_live_subagents(session_key):
             print(f"[live-client] {session_key}: the client {_foreign} and sub-agents are live — "
-                  f"leaving it, this turn runs on its own client")
-            return None
+                  f"refusing the turn")
+            raise _LiveClientPinned(
+                "This chat cannot start yet: the live Claude client is running background tasks "
+                "of another chat. Send the message again when they finish.")
         print(f"[live-client] {session_key}: the client {_foreign} — evicting and reconnecting")
+        _left = existing.chat_id
         await _evict_live_client(session_key, ctx)
         existing = None
+        if _client_replaced_cb is not None:      # its background shells went with it
+            try:
+                _client_replaced_cb(session_key, _left or None, chat_id)
+            except Exception as exc:
+                print(f"[live-client] {session_key}: could not report the replaced client: {exc!r}")
     if existing is not None:
         if existing.fingerprint != fingerprint and not _session_has_live_subagents(session_key):
             print(f"[live-client] fingerprint changed for {session_key} — evicting and reconnecting")
@@ -3151,7 +3162,6 @@ def _gone_agent_deltas(session_key: str, msg, now: "float | None" = None) -> lis
                 if tid:
                     live.add(str(tid))
         running = _running_stream_agents_cb(session_key) or {}
-        live |= _off_client_tasks.get(session_key, set())  # never on this client's list
         _now = time.time() if now is None else now
         out = []
         for mid, started in sorted(running.items()):
@@ -3507,20 +3517,30 @@ def _board_turn_context(session_key: str, cwd: str, fresh: bool, track: bool = T
 # live client outlives the run that created it, so it reads from this dict instead of closing
 # over a run's values.
 _turn_context: "dict[str, list[str]]" = {}   # session_key → blocks for the next prompt
-_ultracode_told: "set[str]" = set()          # session keys that have the ultracode complement
+_ultracode_told: "set[str]" = set()          # _told_key of each chat that has the ultracode complement
 # session_key → what to record once the queued blocks have been handed over. "Told" is only
 # true after the hook ran: a prompt the hook never fires for (a turn that died before the CLI
 # took it) must leave the board delta and the ultracode complement owed, not silently spent.
 _turn_commit: "dict[str, list]" = {}
 
 
+def _told_key(session_key: str, chat_id: "str | None") -> str:
+    """Key of what a conversation was told (board, ultracode): a project's chats share one
+    session_key and are separate conversations."""
+    return f"{session_key}\x1f{chat_id}" if chat_id else session_key
+
+
 def reset_turn_context(session_key: str) -> None:
-    """Forget what this session's model has been told with its turns. Called when the
+    """Forget what this project's chats have been told with their turns. Called when the
     conversation it was told in is cut — a compaction (the summary may drop the card list), a
     rewind, a forget-from-here — so the next turn gets the full board and, if the toggle is on,
     the ultracode complement again instead of a diff against something it no longer has."""
-    _board_told.pop(session_key, None)
-    _ultracode_told.discard(session_key)
+    def _ours(key: str) -> bool:
+        return key == session_key or key.startswith(f"{session_key}\x1f")
+
+    for key in [key for key in _board_told if _ours(key)]:
+        del _board_told[key]
+    _ultracode_told.difference_update({key for key in _ultracode_told if _ours(key)})
 
 
 def _make_user_prompt_hook(session_key: str):
@@ -4648,19 +4668,22 @@ async def run_engine(  # type: ignore[return]
         _blocks: "list[str]" = []
         _commits: list = []     # run by the hook once the blocks are delivered (_turn_commit)
         _fresh = resume_session_id is None
-        _board_ctx, _board_now = _board_turn_plan(session_key, cwd, fresh=_fresh,
+        # Recorded per chat; the slot the hook reads stays the session's (the hook is bound
+        # when the client connects, which may be before it is known which chat it serves).
+        _told = _told_key(session_key, chat_id)
+        _board_ctx, _board_now = _board_turn_plan(_told, cwd, fresh=_fresh,
                                                   track=not ephemeral)
         if _board_ctx:
             _blocks.append(_board_ctx)
             if _board_now is not None:
-                _commits.append(lambda: _board_told.__setitem__(session_key, _board_now))
+                _commits.append(lambda: _board_told.__setitem__(_told, _board_now))
         if ultracode:
-            if ephemeral or _fresh or session_key not in _ultracode_told:
+            if ephemeral or _fresh or _told not in _ultracode_told:
                 _blocks.append(ULTRACODE_PROMPT + "\n" + _ultracode_roster_note(effective_agents))
                 if not ephemeral:
-                    _commits.append(lambda: _ultracode_told.add(session_key))
+                    _commits.append(lambda: _ultracode_told.add(_told))
         elif not ephemeral:
-            _ultracode_told.discard(session_key)
+            _ultracode_told.discard(_told)
         if _blocks:
             _turn_context[_ctx_key] = _blocks
             _turn_commit[_ctx_key] = _commits
@@ -4921,9 +4944,6 @@ async def run_engine(  # type: ignore[return]
                         _sub_tool_to_task[msg.tool_use_id] = msg.task_id
                     _sub_task_types[msg.task_id] = getattr(msg, "task_type", None) or ""
                     _sub_rows[msg.task_id] = {"description": msg.description}
-                    _persistent = ((ctx or {}).get("live_clients", _live_clients)).get(session_key)
-                    if _persistent is not None and _persistent.client is not client:
-                        _off_client_tasks.setdefault(session_key, set()).add(str(msg.task_id))
                     # spec-088: the durable per-agent row (monitors registry) — the chat lane
                     # below is client state and is wiped on run_end.
                     _ld = _task_lifecycle_monitor_delta(msg)
@@ -5136,6 +5156,10 @@ async def run_engine(  # type: ignore[return]
             memory_mode=_memory_mode, account=_account_id, backend=_backend_key,
             chat_id=chat_id,
         )
+    except _LiveClientPinned as _pinned:
+        yield {"type": "error", "exc": _pinned}
+        _running.pop(session_key, None)
+        return
     except Exception as _lc_exc:
         # Live-client setup failure must never silently swallow the turn — degrade gracefully.
         print(f"[live-client] setup failed for {session_key} ({_lc_exc!r}), falling back to fresh client")
@@ -5338,7 +5362,8 @@ def _build_ctx(*, web_port: int = None, web_password: str = None) -> dict:
                                resolve_plan=_webapp.resolve_decision,
                                pending_plan_id=_webapp._pending_plan_id,
                                create_pending_tool=_webapp.create_pending_tool_decision,
-                               running_stream_agents=_webapp._running_stream_agents)
+                               running_stream_agents=_webapp._running_stream_agents,
+                               client_replaced=_webapp._client_replaced)
 
     _web_port = web_port if web_port is not None else int(os.getenv("WEB_PORT", "8787"))
     _web_password = web_password if web_password is not None else _rs.get("WEB_PASSWORD", "")

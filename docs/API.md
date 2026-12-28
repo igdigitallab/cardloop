@@ -306,6 +306,19 @@ in front of the command (no context pack, no handoff; a pending one stays for th
 While a compaction runs (a `/compact` turn, or an automatic one inside a turn) nothing is steered into
 the turn: `POST /chat` and `/chat/steer` queue the message, and it gets a turn of its own.
 
+### Chats of one project and the live client
+
+With `PERSISTENT_CLIENT=1` a project has one live Claude client, and it is in one chat's conversation at a
+time. While that chat's background agents, workflows or monitors are alive, a message of another Claude
+chat (and a deferred run resuming another session) waits: `POST /chat` answers
+`{"type":"queued","item","reason"}`, and `GET /chat/queue` returns such items with `blocked_reason`. The
+owning chat's own messages and wake-ups go past them, and they run when the last task ends. With no such
+task alive the client is replaced, which ends the previous chat's background shells: their rows turn
+`stopped` and a notification names them.
+
+A `run_start` of a chat send carries the sender's `msg_id`. `/live` carries `pending_handoff_chat_id`, the
+chat the pending summary was made for (null if unknown).
+
 ### Early compaction
 
 Off by default. It is on when the chat has `early_compact: true` (`PATCH` on the chat) or the send carries
