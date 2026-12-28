@@ -87,6 +87,8 @@ SEARCH_MAX_SESSIONS = 50
 SEARCH_DOC_CHARS = 200_000
 PREVIEW_CHARS = 200
 SNIPPET_CHARS = 300
+MAX_PENDING_SEARCHES = 32          # web searches waiting for their query while updates.jsonl is read
+_MAX_INT = 2 ** 53                 # no count or time in a session file is larger; bigger is junk
 
 SESSION_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 SUBAGENT_KINDS = frozenset({"subagent", "subagent_resume", "subagent_fork"})  # not chats of their own
@@ -463,7 +465,7 @@ def _dict(value) -> dict:
 
 
 def _int(value) -> "int | None":
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < _MAX_INT else None
 
 
 def _row_ms(row: dict, meta: dict) -> "int | None":
@@ -550,6 +552,8 @@ def _update_messages(path: Path, session_id: str, limit: int, format_tool: Calla
                 answer["tools"].append(tool)
                 if name == "web_search" and call_id:
                     searches[call_id] = (answer["tools"], len(answer["tools"]) - 1)
+                    if len(searches) > MAX_PENDING_SEARCHES:     # each one is looked for in every line
+                        searches.pop(next(iter(searches)))
         elif kind == "tool_call_update":
             call_id = str(update.get("toolCallId") or "")
             if call_id in searches and update.get("status") in ("completed", "failed"):

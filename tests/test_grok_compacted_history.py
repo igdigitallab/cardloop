@@ -316,8 +316,18 @@ def test_updates_of_another_session_are_not_read(home):
 
 def test_a_giant_line_is_skipped(home, monkeypatch):
     monkeypatch.setattr(gh, "MAX_LINE_BYTES", 2000)
-    put_compacted(home, Log().user("before").user("x" * 5000).user("after"))
+    sdir = put_compacted(home, Log().user("before").user("x" * 5000).user("after"))
     assert [r["text"] for r in read(home)[0]] == ["before", "after"]
+    # ... also when the part that fits is complete JSON on its own
+    padded = Log().user("padded").bytes().rstrip(b"\n") + b" " * 5000 + b"\n"
+    (sdir / "updates.jsonl").write_bytes(padded + Log().user("after").bytes())
+    assert [r["text"] for r in read(home)[0]] == ["after"]
+
+
+def test_a_repeated_tool_call_is_shown_once(home):
+    log = Log().user("a").tool("c1", "read_file", {"target_file": "f"}).tool("c1", "read_file", {"target_file": "f"})
+    put_compacted(home, log)
+    assert [t["name"] for t in read(home)[0][-1]["tools"]] == ["Read"]
 
 
 def test_a_file_over_the_cap_keeps_the_newest_part(home):
@@ -342,6 +352,28 @@ def test_bulky_lines_are_not_parsed(home, monkeypatch):
     monkeypatch.setattr(gh, "_loads", lambda raw: parsed.append(raw) or real(raw))
     assert len(read(home)[0]) == 2
     assert len(parsed) == 2          # the message and the call
+
+
+def test_searches_that_never_finish_do_not_pile_up(home, monkeypatch):
+    monkeypatch.setattr(gh, "MAX_PENDING_SEARCHES", 2)
+    log = Log().user("a")
+    for i in range(3):
+        log.tool(f"ws-{i}", "web_search", {"variant": "WebSearch"})
+    for i in range(3):
+        log.add("tool_call_update", {"toolCallId": f"ws-{i}", "status": "completed",
+                                     "rawOutput": {"action": {"query": f"query-{i}"}}})
+    put_compacted(home, log)
+    queries = [t["summary"] for t in read(home)[0][-1]["tools"]]
+    assert queries == ["", "query-1", "query-2"]          # the oldest one is given up
+
+
+def test_an_absurd_number_is_junk_not_a_crash(home):
+    log = Log().user("a").completed(10 ** 40, 5)
+    log.rows[-1]["params"]["_meta"]["agentTimestampMs"] = 10 ** 400
+    log.rows[-1]["timestamp"] = 10 ** 400
+    put_compacted(home, log)
+    row = read(home)[0][-1]
+    assert row["ts"] is None and row["pre_tokens"] is None and row["post_tokens"] == 5
 
 
 def test_an_unvouched_session_is_not_rebuilt(home):

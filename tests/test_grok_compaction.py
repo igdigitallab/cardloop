@@ -325,6 +325,26 @@ async def test_stopped_automatic_compaction(env, switches):
     assert types(events)[-1] == "result" and events[-1]["context_tokens"] == 205989
 
 
+def test_a_compaction_that_fails_after_stop_is_a_stopped_one():
+    """The CLI may report the aborted summarizer request as a failure."""
+    mapper = grok_engine._Mapper("s", tokens=100, compact_command=True, stopping=lambda: True)
+    mapper.start_compaction()
+    out = mapper.feed({"method": "_x.ai/session_notification", "params": {"sessionId": "s", "update": {
+        "sessionUpdate": "auto_compact_failed", "error": "request was aborted"}}})
+    assert out == [{"type": "compact_failed", "trigger": "manual", "cancelled": True, "error": None}]
+
+
+async def test_the_store_is_written_before_the_cockpit_hears_of_a_compaction_or_a_result(env):
+    """`note_compaction` and the `result` consumer read it (early compaction needs `after_compact`)."""
+    seen = []
+    env.ctx["note_compaction"] = lambda *_: seen.append(("note", stored(env).get("after_compact")))
+    env.fake("synthetic_compact_auto")
+    async for ev in run_grok_engine(**env.kwargs(prompt="keep going", resume_session_id=RESUMED)):
+        if ev["type"] == "result":
+            seen.append(("result", stored(env).get("tokens")))
+    assert seen == [("note", 16152), ("result", 31000)]
+
+
 def test_compaction_id_survives_missing_parts():
     assert grok_engine.compaction_id({"eventId": "s-6", "agentTimestampMs": 5}) == "s-6@5"
     assert grok_engine.compaction_id({"eventId": "s-6"}) == "s-6"

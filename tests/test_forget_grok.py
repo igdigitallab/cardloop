@@ -408,3 +408,12 @@ def test_a_long_answer_is_handed_over_in_pieces(env, monkeypatch):
     pieces = [i.text for i in ad.read_content(ad.locate(env["ctx"], env["project"], S1))
               if i.kind == "assistant" and i.text.startswith("z")]
     assert [len(p) for p in pieces] == [120, 120, 60]
+
+
+def test_an_absurd_timestamp_does_not_break_the_read(env):
+    row = _update("user_message_chunk", _text("LOST-ODD"), n=1)
+    row["params"]["_meta"]["agentTimestampMs"] = row["timestamp"] = 10 ** 400
+    _write_updates(env, [row])
+    ad = GrokAdapter()
+    items = list(ad.read_content(ad.locate(env["ctx"], env["project"], S1)))
+    assert next(i for i in items if i.text == "LOST-ODD").ts is None
