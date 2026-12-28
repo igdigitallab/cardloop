@@ -828,6 +828,36 @@ _bg_run_buffered: "dict[str, bool]" = {}  # session_key → whether this bg run 
 _bg_run_preview: "dict[str, str]" = {}    # session_key → first text chunk (push preview)
 # session_key → (last `context` event, session id, model, local) of the active bg run (spec-102)
 _bg_run_reading: "dict[str, tuple]" = {}
+# Chats of a project share a session_key, so a bg run has to say whose it is, or another chat's
+# meter would move on screen. session_key → (project id, chat id) of the chat whose turn last ran on
+# the persistent Claude client, and of the active bg run (fixed at its start: the next turn claims
+# the client before the drain has closed the run).
+_live_chat: "dict[str, tuple]" = {}
+_bg_run_chat: "dict[str, tuple]" = {}
+
+
+def _claim_live_client(session_key: str, project_id: "str | None", chat_id: "str | None") -> None:
+    """A Claude turn of this chat is running on the session's persistent client."""
+    if chat_id:
+        _live_chat[session_key] = (project_id, chat_id)
+    else:
+        _live_chat.pop(session_key, None)
+
+
+def _chat_holding(ctx: dict, session_id: "str | None") -> "tuple[str | None, str | None]":
+    """(project id, chat id) of the chat that continues this Claude session, else (None, None)."""
+    if session_id:
+        for project_id, entry in _load_chats(ctx).items():
+            for chat in entry.get("chats", []):
+                if chat.get("session_id") == session_id:
+                    return project_id, chat.get("id")
+    return None, None
+
+
+def _owner_session(ctx: dict, owner: tuple) -> "str | None":
+    project_id, chat_id = owner
+    chats = (_load_chats(ctx).get(project_id) or {}).get("chats", [])
+    return next((c.get("session_id") for c in chats if c.get("id") == chat_id), None)
 
 
 def _live_client_context(session_key: str) -> "tuple[str | None, str | None, bool]":
@@ -843,10 +873,15 @@ def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
                   note: bool = False, event: "dict | None" = None) -> None:
     """Engine-drain callback (sync, never raises): phase ∈ start|text|event|end. `note` marks a
     progress note (engine.PROGRESS_NOTES) — shown like any text, never used as the preview.
-    `event` (spec-102) is a `context` or compaction event of the autonomous turn."""
+    `event` (spec-102) is a `context` or compaction event of the autonomous turn. Every event of
+    the run carries the owning chat's id."""
     try:
         if phase == "start":
             _bg_run_reading.pop(session_key, None)
+            if session_key in _live_chat:
+                _bg_run_chat[session_key] = _live_chat[session_key]
+            else:
+                _bg_run_chat.pop(session_key, None)
             run_id = _uuid.uuid4().hex[:12]   # spec-098: a short id repeats inside a long session
             _bg_run_ids[session_key] = run_id
             _stamp_run(session_key, run_id)
@@ -863,12 +898,19 @@ def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
             if buffered:
                 turn = _live_turn_create(session_key, "bg", "")
                 turn["bg"] = True
+                owner = _bg_run_chat.get(session_key)
+                if owner:
+                    turn["chat_id"] = owner[1]      # /live names the owner: peer tabs leave it alone
             # spec-088: seq-tagged like the chat lane, so a client that reconnects mid-run
             # replays the bracket instead of waiting for the 5 s /live poll to notice.
+            owner = _bg_run_chat.get(session_key)
             _bus_publish(session_key, _live_turn_append(session_key, {
-                "kind": "run_start", "source": "bg", "prompt": "", "run_id": run_id}))
-        elif phase == "text" and text:
-            _flag = {"note": True} if note else {}
+                "kind": "run_start", "source": "bg", "prompt": "", "run_id": run_id,
+                **({"chat_id": owner[1]} if owner else {})}))
+        owner = _bg_run_chat.get(session_key)
+        _cid = {"chat_id": owner[1]} if owner else {}
+        if phase == "text" and text:
+            _flag = {"note": True, **_cid} if note else dict(_cid)
             if not note:
                 _bg_run_preview.setdefault(session_key, text)
             if _bg_run_buffered.get(session_key):
@@ -878,7 +920,7 @@ def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
                 _bus_publish(session_key, {"type": "text", "text": text, "bg": True, **_flag}, persist=False)
             _timeline_append(session_key, {"kind": "text", "text": text, "bg": True, **_flag})
         elif phase == "event" and event:
-            _bg_ev = {**event, "bg": True}
+            _bg_ev = {**event, "bg": True, **_cid}
             if _bg_run_buffered.get(session_key):
                 _bg_ev = _live_turn_append(session_key, _bg_ev)
             _bus_publish(session_key, _bg_ev, persist=False)
@@ -889,21 +931,26 @@ def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
             _bg_run_started.pop(session_key, None)
             preview = _bg_run_preview.pop(session_key, "")
             _last = _bg_run_reading.pop(session_key, None)
+            _bg_run_chat.pop(session_key, None)
+            _owned_sid = _owner_session(_WEBAPP_CTX, owner) if owner and _WEBAPP_CTX else None
             if _last and _WEBAPP_CTX:
                 _reading, _sid, _model, _local = _last
+                _sid = _sid or _owned_sid
                 # An estimate is not stored as a measurement: the engine keeps a compaction's itself.
                 if not _reading.get("context_approx"):
                     _store_reading(_WEBAPP_CTX.get("DATA"), "claude", _sid, _reading,
                                    model=_model, local=_local)
             # spec-088: tag BEFORE finishing so the run_end carries the turn's next seq.
             try:
-                _bg_sid = ((_WEBAPP_CTX or {}).get("sessions") or {}).get(session_key)
+                # with an owner, only its session: the flat map may hold another chat's
+                _bg_sid = ((_last and _last[1]) or _owned_sid if owner
+                           else ((_WEBAPP_CTX or {}).get("sessions") or {}).get(session_key))
             except Exception:
                 _bg_sid = None
             _end_ev = _live_turn_append(session_key, {
                 "kind": "run_end", "source": "bg", "outcome": "ok",
                 "run_id": run_id, "preview": preview[:200],
-                "session_id": _bg_sid, "provider": "claude"})
+                "session_id": _bg_sid, "provider": "claude", **_cid})
             if _bg_run_buffered.pop(session_key, False):
                 _live_turn_finish(session_key, "done")
             _bus_publish(session_key, _end_ev)
@@ -10454,6 +10501,7 @@ async def _execute_deferred(ctx: dict, record: dict) -> None:
         _def_run_sid = resume_sid
 
         answer_parts: list = []
+        _def_owner = _chat_holding(ctx, resume_sid)   # whose chat the persistent client will serve
         # ephemeral=False: deferred runs share the project's session (same as the chat path).
         async for event in run_engine(
             project_name=project_name,
@@ -10470,6 +10518,8 @@ async def _execute_deferred(ctx: dict, record: dict) -> None:
             entrypoint="deferred",
         ):
             etype = event["type"]
+            if etype != "error":
+                _claim_live_client(session_key, *_def_owner)
             if etype == "text":
                 _ev = {"kind": "text", "text": event["text"], "run_id": record["id"]}
                 if event.get("note"):
@@ -12498,7 +12548,6 @@ def _chat_response(chat: dict) -> dict:
         # A pin on a subscription that is off is no pin; the record keeps it for when it is on again.
         **({"account": _accounts.live_pin(chat["account"])} if chat.get("account") else {}),
         "codex_thread_id": chat.get("codex_thread_id"),
-        "early_compact": chat.get("early_compact") is True,
         # spec-095: every further adapter's own continuity id is always present (null when unset)
         **{a.continuity_field: chat.get(a.continuity_field) for a in providers.adapters()
            if a.continuity_field != "codex_thread_id"},
@@ -14910,9 +14959,16 @@ async def api_project_session_history(req: web.Request) -> web.Response:
     explicit_claude = req.rel_url.query.get("session_id", "")
     reader = ("grok" if explicit_grok_session else "codex" if explicit_codex_thread else
               "claude" if explicit_claude else _chat_provider(active_chat))
+    # spec-102: the window belongs to the chat that holds the session asked about (it need not be
+    # the active one)
+    asked = explicit_grok_session or explicit_codex_thread or explicit_claude
+    meter_chat = next(
+        (c for c in chats_entry.get("chats", [])
+         if asked and _chat_provider(c) == reader and providers.get(reader).resume_id(c) == asked),
+        active_chat)
     if reader == "grok":
         grok_sid = explicit_grok_session or providers.get("grok").resume_id(active_chat)
-        model, _ = await _meter_runtime(ctx, project, active_chat, "grok")
+        model, _ = await _meter_runtime(ctx, project, meter_chat, "grok")
         if not grok_sid:
             reading = await asyncio.to_thread(
                 _history_reading, ctx.get("DATA"), "grok", None, model, False)
@@ -14975,7 +15031,7 @@ async def api_project_session_history(req: web.Request) -> web.Response:
     sid = (explicit_claude or _active_chat_session_id(ctx, project["id"])
            or (None if _mark else ctx["sessions"].get(session_key)))
     data_dir = ctx.get("DATA")
-    model, local = await _meter_runtime(ctx, project, active_chat, "claude")
+    model, local = await _meter_runtime(ctx, project, meter_chat, "claude")
     if not sid:
         # A chat just reset has no session yet; the one the reset ended is still above it.
         prev_session = (_prev_session_payload(ctx, _sdk_sessions_dir(project["cwd"]), _mark, None)
@@ -16239,6 +16295,8 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             )
         async for event in _queue_gen:
             etype = event["type"]
+            if spec.is_default and etype != "error":
+                _claim_live_client(session_key, _project_id, _resolved_chat_id)
             if (_q_early and etype in ("compact_start", "compact", "compact_failed")
                     and event.get("trigger") == "manual"):
                 event = {**event, "trigger": "early"}   # the engine saw a plain /compact
@@ -17527,6 +17585,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
             except StopAsyncIteration:
                 break
             etype = event.get("type")
+            if _spec.is_default and etype != "error":
+                _claim_live_client(session_key, project["id"], _active_chat_id_for_run)
             # Spec-035 + bug-A fix: buffer every event in the live turn ring.
             # For tool events, buffer the already-formatted rich event (same shape as the SSE
             # payload) so that cold-open replay via GET /live produces identical rendering to
@@ -17696,6 +17756,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
                     "prompt_tokens": event.get("prompt_tokens"),
                     "cache_hit_pct": event.get("cache_hit_pct"),
                     "duration_ms": event.get("duration_ms"),
+                    "cache_ttl_sec": event.get("cache_ttl_sec"),
                     "utilization": _utilization,
                     **({"context_warn": True} if _ctx_warn else {}),
                 })

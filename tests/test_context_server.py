@@ -55,6 +55,8 @@ def _world(monkeypatch, tmp_path):
     monkeypatch.setattr(_webapp, "_early_runs", set())
     monkeypatch.setattr(_webapp, "_last_turn_options", {})
     monkeypatch.setattr(_webapp, "_bg_run_reading", {})
+    monkeypatch.setattr(_webapp, "_live_chat", {})
+    monkeypatch.setattr(_webapp, "_bg_run_chat", {})
     (tmp_path / "sdk").mkdir()
     history_index._CACHE.clear()
 
@@ -314,6 +316,18 @@ async def test_the_window_follows_the_chats_current_model(aiohttp_client, fake_c
     client = await aiohttp_client(app)
     body = await _history(client, fake_ctx)
     assert (body["context_window"], body["context_compact_at"]) == (200_000, 167_000)
+
+
+async def test_a_history_read_takes_the_window_of_the_chat_holding_that_session(
+        aiohttp_client, fake_ctx, app, tmp_path):
+    _seed(fake_ctx, _chat(session_id="the-active-one", model="sonnet"),
+          _chat(OTHER_CHAT, session_id=SID, model="opus"))
+    _transcript(tmp_path, _assistant(90_000, _iso(-60)))
+    context_meter.remember(fake_ctx["DATA"], "claude", "x1", tokens=5, window=200_000, model="opus")
+    context_meter.remember(fake_ctx["DATA"], "claude", "x2", tokens=5, window=1_000_000, model="sonnet")
+    client = await aiohttp_client(app)
+    body = await _history(client, fake_ctx, f"?session_id={SID}")
+    assert (body["context_tokens"], body["context_window"]) == (90_000, 200_000)
 
 
 async def test_a_chat_moved_to_the_local_backend_gets_its_window_and_no_cost_limits(
@@ -672,10 +686,12 @@ async def test_the_direct_stream_forwards_compaction_and_sub_agent_sizes(aiohttp
         {"type": "subagent", "subtype": "progress", "task_id": "t1", "context_tokens": 45_000,
          "context_window": 200_000},
         {"type": "subagent", "subtype": "progress", "task_id": "t2"},
-        _result())
+        _result(cache_ttl_sec=3600))
     _seed(fake_ctx, _chat(session_id=SID))
     client = await aiohttp_client(app)
     events = await _turn(client, fake_ctx, "hello", chat_id=CHAT_ID)
+    (frame,) = [e for e in events if e.get("type") == "result"]
+    assert (frame["cache_ttl_sec"], frame["provider"], frame["session_id"]) == (3600, "claude", SID)
     compaction = [e for e in events if e.get("type", "").startswith("compact")]
     assert [e["type"] for e in compaction] == ["compact_start", "compact", "compact_failed"]
     assert all(isinstance(e.get("seq"), int) for e in compaction)
@@ -746,6 +762,85 @@ async def test_a_background_compaction_is_shown_and_its_estimate_is_not_stored(
     assert _stored(fake_ctx) is None
 
 
+def _bg_events(bus):
+    return [e for e in bus if e.get("source") == "bg" or e.get("bg")]
+
+
+@pytest.mark.parametrize("lane", ["direct", "queue"])
+async def test_a_background_run_belongs_to_the_chat_whose_turn_last_ran(
+        aiohttp_client, fake_ctx, app, bus, monkeypatch, lane):
+    monkeypatch.setattr(_webapp, "_WEBAPP_CTX", fake_ctx)
+    fake_ctx["run_engine"] = _engine([], _result(sid="sid-b"))
+    _seed(fake_ctx, _chat(session_id=SID), _chat(OTHER_CHAT, session_id="sid-b"), active=CHAT_ID)
+    client = await aiohttp_client(app)
+    if lane == "direct":
+        await _turn(client, fake_ctx, "hello", chat_id=OTHER_CHAT)
+    else:
+        await _drain(fake_ctx, "hello", chat_id=OTHER_CHAT)
+    fake_ctx["live_clients"] = {SESSION_KEY: _live_client(sid="sid-b")}
+    fake_ctx["sessions"][SESSION_KEY] = SID                 # the active tab's session, not the client's
+    bus.clear()
+    reading = context_meter.reading("claude", 123_000, 1_000_000)
+    _webapp._bg_run_event(SESSION_KEY, "start")
+    _webapp._bg_run_event(SESSION_KEY, "text", "woke up")
+    _webapp._bg_run_event(SESSION_KEY, "event", event={"type": "context", **reading})
+    assert _webapp._live_turns[SESSION_KEY]["chat_id"] == OTHER_CHAT
+    _webapp._bg_run_event(SESSION_KEY, "end")
+    events = _bg_events(bus)
+    assert [e.get("kind") or e.get("type") for e in events] == ["run_start", "text", "context", "run_end"]
+    assert [e["chat_id"] for e in events] == [OTHER_CHAT] * 4
+    assert events[-1]["session_id"] == "sid-b"
+    assert _stored(fake_ctx, sid="sid-b")["tokens"] == 123_000 and _stored(fake_ctx) is None
+
+
+async def test_a_run_keeps_its_owner_when_the_next_turn_claims_the_client(fake_ctx, bus, monkeypatch):
+    monkeypatch.setattr(_webapp, "_WEBAPP_CTX", fake_ctx)
+    _seed(fake_ctx, _chat(session_id=SID), _chat(OTHER_CHAT, session_id="sid-b"))
+    _webapp._claim_live_client(SESSION_KEY, PROJECT_ID, CHAT_ID)
+    fake_ctx["live_clients"] = {SESSION_KEY: _live_client(sid=None)}      # a client that cannot say
+    _webapp._bg_run_event(SESSION_KEY, "start")
+    _webapp._bg_run_event(SESSION_KEY, "event",
+                          event={"type": "context", **context_meter.reading("claude", 5_000, 1_000_000)})
+    _webapp._claim_live_client(SESSION_KEY, PROJECT_ID, OTHER_CHAT)     # the next turn, before the close
+    _webapp._bg_run_event(SESSION_KEY, "end")
+    assert {e["chat_id"] for e in _bg_events(bus)} == {CHAT_ID}
+    assert _stored(fake_ctx)["tokens"] == 5_000, "the owner's session when the client names none"
+    assert _stored(fake_ctx, sid="sid-b") is None
+
+
+async def test_a_deferred_run_claims_the_client_for_the_chat_of_the_session_it_resumes(
+        fake_ctx, monkeypatch):
+    monkeypatch.setattr(_webapp, "_notify_operator", AsyncMock())
+    monkeypatch.setattr(_webapp, "_load_deferred", lambda: [])
+    fake_ctx["run_engine"] = _engine([], _result(sid="sid-b"))
+    _seed(fake_ctx, _chat(session_id=SID), _chat(OTHER_CHAT, session_id="sid-b"))
+    _webapp._claim_live_client(SESSION_KEY, PROJECT_ID, CHAT_ID)
+    await _webapp._execute_deferred(fake_ctx, {"id": "d1", "session_key": SESSION_KEY, "project": PROJECT_ID,
+                                              "prompt": "later", "resume_session_id": "sid-b"})
+    assert _webapp._live_chat[SESSION_KEY] == (PROJECT_ID, OTHER_CHAT)
+
+
+async def test_a_turn_that_only_failed_does_not_take_the_client_over(aiohttp_client, fake_ctx, app):
+    _webapp._claim_live_client(SESSION_KEY, PROJECT_ID, CHAT_ID)
+    fake_ctx["run_engine"] = _engine([], {"type": "error", "exc": RuntimeError("could not connect")})
+    _seed(fake_ctx, _chat(session_id=SID), _chat(OTHER_CHAT, session_id="sid-b"))
+    client = await aiohttp_client(app)
+    await _turn(client, fake_ctx, "hello", chat_id=OTHER_CHAT)
+    assert _webapp._live_chat[SESSION_KEY] == (PROJECT_ID, CHAT_ID)
+
+
+async def test_an_adapter_turn_leaves_the_claude_client_with_its_chat(
+        aiohttp_client, fake_ctx, app, codex_on):
+    _webapp._claim_live_client(SESSION_KEY, PROJECT_ID, CHAT_ID)
+    fake_ctx["run_codex_engine"] = _engine([], {"type": "result", "thread_id": "thread-other123"})
+    _seed(fake_ctx, _chat(session_id=SID),
+          _chat(OTHER_CHAT, provider="codex", codex_thread_id="thread-other123"))
+    client = await aiohttp_client(app)
+    await _turn(client, fake_ctx, "hello", chat_id=OTHER_CHAT)
+    await _drain(fake_ctx, "queued", chat_id=OTHER_CHAT)
+    assert _webapp._live_chat[SESSION_KEY] == (PROJECT_ID, CHAT_ID)
+
+
 # ═════════════════════════ what gets stored ═════════════════════════
 
 
@@ -792,7 +887,7 @@ async def test_grok_is_stored_under_its_model_and_codex_not_at_all(
 # ═════════════════════════ the chat's switch ═════════════════════════
 
 
-async def test_early_compact_is_a_chat_setting_every_chat_response_returns(aiohttp_client, fake_ctx, app):
+async def test_early_compact_is_a_chat_setting_returned_once_it_was_set(aiohttp_client, fake_ctx, app):
     _seed(fake_ctx, _chat(session_id=SID))
     client = await aiohttp_client(app)
 
@@ -803,18 +898,20 @@ async def test_early_compact_is_a_chat_setting_every_chat_response_returns(aioht
 
     async def listed():
         resp = await client.get(f"{URL}/chats", headers=_auth(fake_ctx))
-        return (await resp.json())["chats"][0]["early_compact"]
+        return (await resp.json())["chats"][0]
 
-    assert await listed() is False
+    # no value until somebody sets one: the UI migrates its old browser flag only then
+    assert "early_compact" not in await listed()
     for bad in ("true", 1, None):
         assert (await patch(bad))[0] == 400, bad
     fake_ctx["running"][SESSION_KEY] = True         # accepted while a turn runs
     status, body = await patch(True)
     assert status == 200 and body["chat"]["early_compact"] is True
-    assert await listed() is True and _record(fake_ctx)["early_compact"] is True
+    assert (await listed())["early_compact"] is True and _record(fake_ctx)["early_compact"] is True
     created = await client.post(f"{URL}/chats", json={"name": "n"}, headers=_auth(fake_ctx))
-    assert (await created.json())["early_compact"] is False
+    assert "early_compact" not in await created.json()
     assert (await patch(False))[1]["chat"]["early_compact"] is False
+    assert (await listed())["early_compact"] is False, "switched off is a value, not an absence"
 
 
 # ═════════════════════════ early compaction ═════════════════════════
