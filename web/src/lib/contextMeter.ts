@@ -141,12 +141,13 @@ export function durationText(ms: number | null | undefined): string | null {
 }
 
 /** The one warning banner (§7.3), or null when there is nothing to warn about. `local` chats show
- *  colour only (spec-099). */
+ *  colour only (spec-099); while a compaction runs there is nothing left to advise. */
 export function bannerText(
-  reading: ContextReading | null | undefined, engine: string, opts: { local?: boolean } = {},
+  reading: ContextReading | null | undefined, engine: string,
+  opts: { local?: boolean; compacting?: boolean } = {},
 ): string | null {
   const view = meterView(reading)
-  if (opts.local || view.tokens == null || view.level === 'ok') return null
+  if (opts.local || opts.compacting || view.tokens == null || view.level === 'ok') return null
   const mark = tilde(reading?.context_approx)
   const size = mark + formatTokens(view.tokens)
   const red = view.level === 'red'

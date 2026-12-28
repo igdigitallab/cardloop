@@ -4381,7 +4381,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const meterLevel = meterView(chatContext.reading).level
   const cacheTtlMs = chatContext.cacheTtlSec ? chatContext.cacheTtlSec * 1000 : null
   const banner = bannerDismissed(chatContext.reading, chatContext.dismissedAt)
-    ? null : bannerText(chatContext.reading, engineName, { local: isLocalChat })
+    ? null : bannerText(chatContext.reading, engineName, { local: isLocalChat, compacting: compaction != null })
   // One meter: in the session bar on a desktop, in the composer on a phone.
   const meter = (
     <ContextMeter

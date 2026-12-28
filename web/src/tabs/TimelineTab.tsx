@@ -12,6 +12,7 @@ import { Spinner } from '../components/Spinner'
 import { useProjectActivity } from '../hooks/useProjectActivity'
 import { timelineCompactionText } from '../lib/compaction'
 import { providerLabel } from '../lib/providers'
+import { isTimelineEvent } from '../lib/timelineEvents'
 import { t } from '../i18n'
 
 interface Props {
@@ -204,6 +205,7 @@ export function TimelineTab({ projectId }: Props) {
   // ── Live events via existing SSE ──────────────────────────────────────────
 
   useProjectActivity(evt => {
+    if (!isTimelineEvent(evt)) return
     // Compose a TimelineEvent from the ActivityEvent.
     // ActivityEventSubagent.run_id may be null (not undefined) — normalize to avoid TS error.
     const evtNormalized = { ...evt, run_id: (evt as { run_id?: string | null }).run_id ?? undefined }

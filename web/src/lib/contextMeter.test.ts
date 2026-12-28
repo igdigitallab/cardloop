@@ -207,3 +207,9 @@ test('a dismissed banner returns after 20K more, or on turning red', () => {
   assert.equal(bannerDismissed(at(31_000), 30_000), true)    // dismissed in red stays
   assert.equal(bannerDismissed({ context_tokens: null }, 1_000), false)
 })
+
+test('no banner while a compaction is running', () => {
+  const full = reading({ context_tokens: 612_000, context_warn_at: 500_000, context_warn_basis: 'cost' })
+  assert.notEqual(bannerText(full, 'Engine'), null)
+  assert.equal(bannerText(full, 'Engine', { compacting: true }), null)
+})
