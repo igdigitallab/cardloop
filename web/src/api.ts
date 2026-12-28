@@ -567,13 +567,14 @@ export const api = {
   // spec-042: rotate with optional handoff flag.
   // handoff=true → backend builds a cheap summary and seeds the next session.
   // handoff=false (or omitted) → blank reset (prior behaviour).
-  rotate: (id: string, handoff: boolean) =>
+  // chatId = the chat on screen; without it the server resets whichever chat it calls active.
+  rotate: (id: string, handoff: boolean, chatId?: string) =>
     apiFetch<{ ok: boolean; reset: boolean; handoff: boolean }>(
       `/api/projects/${id}/rotate`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ handoff }),
+        body: JSON.stringify({ handoff, chat_id: chatId || undefined }),
       }
     ),
 
@@ -643,8 +644,11 @@ export const api = {
   // messages just above that one (scrolling back), `since` = that message to the end.
   sessionHistory: (id: string, sessionId?: string, anchor?: { uuid?: string; ts?: number },
                    continuity?: { provider?: string; id?: string | null },
-                   page?: { before?: number; since?: number; limit?: number }) => {
+                   page?: { before?: number; since?: number; limit?: number },
+                   chatId?: string) => {
     const p = new URLSearchParams()
+    // The chat on screen: without it an id-less read answers for the server's active chat.
+    if (chatId) p.set('chat_id', chatId)
     if (sessionId) p.set('session_id', sessionId)
     if (anchor?.uuid) p.set('around_uuid', anchor.uuid)
     if (anchor?.ts) p.set('around_ts', String(Math.round(anchor.ts)))

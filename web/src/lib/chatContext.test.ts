@@ -31,8 +31,25 @@ test('the history read after an answer keeps a context event newer than the resp
   // The response was made at cursor 30, before that event.
   assert.equal(run(live, history(100_000, { cursor: 30 })).reading.context_tokens, 150_000)
   assert.equal(run(live, history(100_000, { cursor: 40 })).reading.context_tokens, 100_000)
-  // No live buffer (expired, or /live failed): history is all there is.
-  assert.equal(run(live, history(100_000, { cursor: -1 })).reading.context_tokens, 100_000)
+  // /live failed (its fallback says cursor -1; a real cursor never is): nothing tells whether the
+  // response is newer than that event, so the event stays.
+  assert.equal(run(live, history(100_000, { cursor: -1 })).reading.context_tokens, 150_000)
+  // With no event yet, history is all there is.
+  assert.equal(run(EMPTY_CHAT_CONTEXT, history(100_000, { cursor: -1 })).reading.context_tokens, 100_000)
+})
+
+test('a failed /live ends no running compaction', () => {
+  const s = run(EMPTY_CHAT_CONTEXT, ev(start(10)), history(1_000, { running: false, cursor: -1 }))
+  assert.ok(s.compaction.active)
+})
+
+test('a hydrate moves the context cursor to what /live had seen: a replay cannot move the meter back', () => {
+  const s = run(EMPTY_CHAT_CONTEXT, history(100_000, { cursor: 30 }))
+  assert.equal(s.seq, 30)
+  assert.equal(run(s, ctx(90_000, 29)).reading.context_tokens, 100_000)
+  assert.equal(run(s, ctx(110_000, 31)).reading.context_tokens, 110_000)
+  // ... and it never goes down
+  assert.equal(run(run(s, ctx(120_000, 50)), history(100_000, { cursor: 40 })).seq, 50)
 })
 
 test('a running turn: its newest context event wins over the history response', () => {

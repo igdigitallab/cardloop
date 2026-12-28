@@ -139,6 +139,28 @@ export function continuityId(
   return typeof v === 'string' && v ? v : null
 }
 
+/** What a history read of `chat` must name: an adapter chat's own thread, else the server reads
+ *  whichever chat it calls active. Claude's id travels as `session_id`. */
+export function historyContinuity(
+  chat: object | null | undefined,
+): { provider: string; id: string } | undefined {
+  const rec = chat as Readonly<Record<string, unknown>> | null | undefined
+  if (!rec || !isAdapterProvider(rec.provider)) return undefined
+  const id = continuityId(rec)
+  return id ? { provider: rec.provider as string, id } : undefined
+}
+
+/** The chats with `chatId`'s own thread forgotten (it was reset, possibly from another window). */
+export function withoutContinuity<T extends { id: string; provider?: unknown }>(
+  chats: T[], chatId: string,
+): T[] {
+  return chats.map(chat => {
+    if (chat.id !== chatId) return chat
+    const field = continuityField(chat.provider ?? DEFAULT_PROVIDER)
+    return field ? { ...chat, [field]: null } : chat
+  })
+}
+
 /** Which thread a search hit opens. `sessionId` is what the peek feeds the history endpoint as
  *  `session_id` (the old rule: the hit's `session_id`, else its provider's own id); `continuityId`
  *  is set only for an adapter provider and names that provider's thread — its own field when

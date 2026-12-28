@@ -8,7 +8,7 @@ import { test, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   compactingLabel, compactionElapsedSec, compactionFromEvent, compactionFromHistory, IDLE_COMPACTION,
-  inCompactTurn, isCompactCommand, isCompactionEvent, mergeCompactRows, placeCompactRow, timelineCompactionText, reduceCompaction, replayCompaction, type CompactFeedRow, type CompactionState,
+  inCompactTurn, isCompactCommand, isCompactionEvent, lastAnswerIndex, mergeCompactRows, placeCompactRow, windowStartTs, timelineCompactionText, reduceCompaction, replayCompaction, type CompactFeedRow, type CompactionState,
 } from './compaction'
 
 const STARTED = 1_800_000_000   // epoch seconds
@@ -196,4 +196,81 @@ test('the timeline line: how, both sizes, the engine; unknown sizes are dashes',
   assert.equal(timelineCompactionText({ trigger: 'early', pre_tokens: null }, 'Grok'),
     'Context compacted early — — → — · Grok · same session')
   assert.match(timelineCompactionText({}, 'Claude Code'), /^Context compacted automatically /)
+})
+
+// ── Where an unmatched row goes on a hydrate ──────────────────────────────────
+
+const T = STARTED * 1000
+const at = (id: string, ts: number, role = 'assistant') => ({ ...msg(id, role), ts })
+/** A finished compaction that history does not have; it ended 94 s after STARTED. */
+const unmatched = [start(1), done(2, { item_id: null })]
+const ids = (rows: readonly { id?: string }[]) => rows.map(r => r.id)
+
+test('merge: a row older than the loaded window is dropped, not appended under the last answer', () => {
+  const rows = [at('m101', T + 500_000), at('m102', T + 600_000)]
+  assert.deepEqual(ids(mergeCompactRows(rows, unmatched)), ['m101', 'm102'])
+})
+
+test('merge: a row with a known time goes where it happened, and stays there', () => {
+  const rows = [at('m1', T - 10_000, 'user'), at('m2', T + 50_000), at('m3', T + 200_000, 'user')]
+  const once = mergeCompactRows(rows, unmatched)
+  assert.deepEqual(ids(once), ['m1', 'm2', 'compact-live:2', 'm3'])
+  assert.deepEqual(mergeCompactRows(once, unmatched), once)
+  // without its start event the time is unknown: at the end, as before
+  assert.deepEqual(ids(mergeCompactRows(rows, [done(2, { item_id: null })])), ['m1', 'm2', 'm3', 'compact-live:2'])
+})
+
+test('merge: the buffer of another session of the same chat is not merged', () => {
+  const rows = [at('m1', T - 10_000)]
+  const events = [{ kind: 'run_start', source: 'chat' }, ...unmatched,
+    { kind: 'run_end', source: 'chat', session_id: 'old-session' }]
+  assert.deepEqual(ids(mergeCompactRows(rows, events, 'new-session')), ['m1'])
+  assert.deepEqual(ids(mergeCompactRows(rows, events, 'old-session')), ['m1', 'compact-live:2'])
+  assert.deepEqual(ids(mergeCompactRows(rows, events, null)), ['m1', 'compact-live:2'])
+  // an ownerless background run that ended beside this turn does not name the buffer's session
+  const beside = [{ kind: 'run_start', source: 'chat' }, ...unmatched,
+    { kind: 'run_end', source: 'bg', session_id: 'someone-else' }]
+  assert.deepEqual(ids(mergeCompactRows(rows, beside, 'new-session')), ['m1', 'compact-live:2'])
+})
+
+test('a running turn keeps its rows in place, but not one from above the window', () => {
+  const rows: (Row & { ts?: number })[] = [
+    { id: 'm101', role: 'assistant', ts: T + 500_000, text: 'earlier', tools: [], streaming: false },
+    { id: 'a', role: 'assistant', text: 'so far', tools: [], streaming: true }]
+  const opts = { reopen: (r: Row) => ({ ...r, id: 'b', text: '' }), start: start(1) }
+  const older = placeCompactRow(rows, done(2, { item_id: null }), { ...opts, since: windowStartTs(rows) })
+  assert.deepEqual(ids(older), ['m101', 'a'])
+  const inTurn = placeCompactRow(rows, done(2, { item_id: null }), { ...opts, since: T })
+  assert.deepEqual(ids(inTurn), ['m101', 'a', 'compact-live:2', 'b'])
+})
+
+test('the live option picker: an empty answer row does not take it from the last real one', () => {
+  const a = (over: object = {}) => ({ role: 'assistant', text: '', tools: [] as unknown[], ...over })
+  const real = a({ text: 'pick one' })
+  assert.equal(lastAnswerIndex([real, { role: 'compact', text: '' }, a({ compactTurn: true })]), 0)
+  assert.equal(lastAnswerIndex([real, a({ compactTurn: true, streaming: true })]), 0)
+  assert.equal(lastAnswerIndex([real, a()]), 0)
+  assert.equal(lastAnswerIndex([real, a({ tools: [{}] })]), 1)
+  assert.equal(lastAnswerIndex([real, a({ error: 'boom' })]), 1)
+  // the placeholder of an ordinary turn just sent: the question before it is answered
+  assert.equal(lastAnswerIndex([real, { role: 'user', text: 'x' }, a({ streaming: true })]), 2)
+  assert.equal(lastAnswerIndex([]), -1)
+})
+
+test('merge: Codex rows have no times, so a later compaction row does not date the window', () => {
+  const rows = [msg('m1', 'user'), msg('m2', 'assistant'), { ...msg('c', 'compact'), uuid: 'later', ts: T + 900_000 }]
+  const events = [start(1), failed(2)]
+  assert.deepEqual(ids(mergeCompactRows(rows, events)), ['m1', 'm2', 'compact-live:2', 'c'])
+  assert.equal(windowStartTs(rows), null)
+})
+
+test('merge: with no time to go by, a finished one a cut window lacks is on a page above', () => {
+  const rows = [msg('m101', 'assistant', { idx: 101 }), msg('m102', 'assistant', { idx: 102 })]
+  const ran = [start(1), done(2), { kind: 'run_end', source: 'chat' }]
+  assert.deepEqual(ids(mergeCompactRows(rows, ran)), ['m101', 'm102'])
+  // the window holds the session's start, or the turn still runs: history is just not there yet
+  assert.equal(mergeCompactRows([msg('m1', 'assistant', { idx: 0 })], ran).length, 2)
+  assert.equal(mergeCompactRows(rows, [start(1), done(2)]).length, 3)
+  // a failed one is in no history at all
+  assert.equal(mergeCompactRows(rows, [start(1), failed(2), { kind: 'run_end', source: 'chat' }]).length, 3)
 })

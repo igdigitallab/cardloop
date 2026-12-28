@@ -11,7 +11,7 @@ import {
   PROVIDERS, PROVIDER_IDS, boardModelProviders, contextCapability, continuityField, continuityId, continuityQuery,
   hitThread, isAdapterProvider, isKnownProvider, normalizeProvider,
   projectModelField, providerLabel, providerReportsLimits, providerShort, providerSubscription,
-  providerTag, providerUnavailableReason, selectableProviders, usageSectionVisible,
+  providerTag, providerUnavailableReason, selectableProviders, usageSectionVisible, historyContinuity, withoutContinuity
 } from './providers'
 
 test('table: Claude first and the only native harness; every other column is unique', () => {
@@ -188,4 +188,23 @@ test('context capabilities: the registry row decides; without one only the own h
   }
   // A row that does not name the capability is a no, Claude included.
   assert.equal(contextCapability([{ provider: 'claude' }], 'claude', 'compact'), false)
+})
+
+test('a hydrate names the thread of an adapter chat, and only of an adapter chat', () => {
+  assert.deepEqual(historyContinuity({ provider: 'codex', codex_thread_id: 't1', session_id: 's' }),
+    { provider: 'codex', id: 't1' })
+  assert.deepEqual(historyContinuity({ provider: 'grok', grok_session_id: 'g1' }), { provider: 'grok', id: 'g1' })
+  assert.equal(historyContinuity({ provider: 'claude', session_id: 's' }), undefined)
+  assert.equal(historyContinuity({ provider: 'codex', codex_thread_id: null }), undefined)
+  assert.equal(historyContinuity(undefined), undefined)
+})
+
+test('a reset of another chat forgets only that chat\'s thread', () => {
+  const chats = [
+    { id: 'a', provider: 'claude', session_id: 's1' },
+    { id: 'b', provider: 'codex', codex_thread_id: 't1', session_id: 'kept' },
+  ]
+  const out = withoutContinuity(chats, 'b')
+  assert.equal(out[0], chats[0])
+  assert.deepEqual(out[1], { id: 'b', provider: 'codex', codex_thread_id: null, session_id: 'kept' })
 })
