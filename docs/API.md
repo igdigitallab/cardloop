@@ -318,8 +318,13 @@ answers `{"type":"queued","item","reason"}`, and `GET /chat/queue` returns such 
 client is replaced, which ends the previous chat's background shells: their rows turn `stopped` and a
 notification names them.
 
-A queued turn the client could not take after all ends in a `run_end` with `outcome: "requeued"`: nothing
-was sent and the message is back in the queue. A plan or ask turn behind the chat's own tasks is one.
+A turn the client could not take after all ends in a `run_end` with `outcome: "requeued"`: nothing was sent
+and the message is back in the queue. A plan or ask turn behind the chat's own tasks is one.
+
+A finished background task wakes the model, and Claude starts a turn by itself (`run_start` with
+`source: "bg"`). A message to that chat goes into it (`{"type":"steered"}`), except a plan, an ask or a
+`/compact`, which are queued. Until it ends, `rotate`, `session` and `rewind-conversation` of that chat
+answer `409` (`rotate` takes `force: true`).
 
 A `run_start` of a chat send carries the sender's `msg_id`. `/live` carries `pending_handoff_chat_id`, the
 chat the pending summary was made for (null if unknown).

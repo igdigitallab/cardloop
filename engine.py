@@ -954,6 +954,9 @@ class _LiveEntry:
     own_turn: bool = False
     turn_due: float = 0.0
     last_message: float = 0.0
+    # A task has ended and no request has told the model yet: when this turn is over the CLI starts
+    # one on it, however long ago that was.
+    unheard: bool = False
 
     def on_own_turn(self, due: bool = True) -> bool:
         """The CLI is on a turn it started itself or, with `due`, about to start one for a task that
@@ -962,6 +965,10 @@ class _LiveEntry:
         if self.own_turn:
             return now - self.last_message < OWN_TURN_SILENT_SEC
         return due and now < self.turn_due
+
+    def expect_turn(self) -> None:
+        """Something that wakes the model has just reached the CLI."""
+        self.turn_due = time.monotonic() + OWN_TURN_DUE_SEC
 
 
 # Measured on CLI 2.1.358: ~30 ms after the notification of a finished task come `init` and a
@@ -973,10 +980,17 @@ OWN_TURN_SILENT_SEC = float(os.getenv("BG_RUN_STALE_SEC", "1800"))
 
 
 def _note_task_end(entry: "_LiveEntry | None", delta: "dict | None") -> None:
-    """A finished task wakes the model: unless a running turn takes it in, the CLI starts one on it
-    in a moment. A task that was stopped wakes nobody."""
+    """A finished task wakes the model, a stopped one does not. A running turn takes it in with its
+    next request; without one the CLI starts a turn on it when this one is over, or right now."""
     if entry is not None and delta and delta.get("status") != "stopped":
-        entry.turn_due = time.monotonic() + OWN_TURN_DUE_SEC
+        entry.unheard = True
+
+
+def _asks_model(msg) -> bool:
+    """The main conversation sends a request: whatever was waiting to be told is in it."""
+    return (isinstance(msg, SystemMessage) and getattr(msg, "subtype", None) == "status"
+            and isinstance(msg.data, dict) and msg.data.get("status") == "requesting"
+            and not _of_subagent(msg))
 
 _live_clients: "dict[str, _LiveEntry]" = {}  # session_key -> _LiveEntry
 
@@ -2831,6 +2845,11 @@ class TurnMustWait(RuntimeError):
     Nothing was sent: the chat queue puts such a message back instead of losing it."""
 
 
+class _GatedTurnPinned(TurnMustWait):
+    """A plan or ask turn needs a client connected with its approval hook, and background tasks keep
+    the one there is."""
+
+
 class _LiveClientPinned(TurnMustWait):
     """The live client is working for another conversation. The cockpit keeps such a turn in the
     chat queue (webapp._live_client_wait); this is the race behind it."""
@@ -2898,9 +2917,13 @@ async def _get_or_create_live_client(
                 _client_replaced_cb(session_key, _left or None, chat_id)
             except Exception as exc:
                 print(f"[live-client] {session_key}: could not report the replaced client: {exc!r}")
+    if existing is not None and existing.on_own_turn(due=False):
+        # Began since the cockpit looked. Its result would end the operator's turn with its own tail.
+        raise TurnMustWait("Claude has just started to answer a background task of this chat. "
+                           "Send the message again in a moment.")
     if existing is not None:
-        if (existing.fingerprint != fingerprint and not existing.on_own_turn(due=False)
-                and not _session_has_live_subagents(session_key)):
+        if (existing.fingerprint != fingerprint
+                and not _session_has_live_subagents(session_key, existing)):
             print(f"[live-client] fingerprint changed for {session_key} — evicting and reconnecting")
             await _evict_live_client(session_key, ctx)
             # Fall through to create a new entry.
@@ -3264,14 +3287,21 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
             _emit(meter.event())
         if bg_open and _bg_run_cb:
             try:
-                entry.own_turn = False      # before "end": it lets the next message go
+                _over()                     # before "end": it lets the next message go
                 _bg_run_cb(session_key, "end")
             except Exception:
                 pass
-        entry.own_turn = bg_open = moved = False
+        _over()
+        bg_open = moved = False
+
+    def _over() -> None:
+        if entry.own_turn and entry.unheard:
+            entry.expect_turn()
+        entry.own_turn = False
 
     def _own_turn_began() -> None:
-        entry.own_turn, entry.turn_due = True, 0.0
+        if not entry.own_turn:      # events of a turn that is being closed come through here too
+            entry.own_turn, entry.turn_due = True, 0.0
 
     entry.own_turn = False
     try:
@@ -3280,6 +3310,8 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
             if isinstance(msg, (TaskNotificationMessage, TaskUpdatedMessage)):
                 delta = _notification_monitor_delta(msg)
                 _note_task_end(entry, delta)
+                if entry.unheard and not entry.own_turn:
+                    entry.expect_turn()
                 if delta and _monitor_update_cb:
                     print(f"[live-drain] {session_key}: task-notification id={delta['id']} → {delta['status']}")
                     try:
@@ -3301,7 +3333,7 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                 continue
             if isinstance(msg, SystemMessage) and getattr(msg, "subtype", None) == "init":
                 # A turn opens with it; that one has begun is certain once the model is asked.
-                entry.turn_due = entry.last_message + OWN_TURN_DUE_SEC
+                entry.expect_turn()
                 continue
             if isinstance(msg, SystemMessage) and getattr(msg, "subtype", None) == "background_tasks_changed":
                 # spec-089 §6: rows the CLI no longer lists are dead — flip them now instead of
@@ -3321,8 +3353,12 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
             # the monitors panel is fed by the PostToolUse hook + transcript sweeper instead.
             if getattr(msg, "parent_tool_use_id", None):
                 continue
+            if _asks_model(msg):
+                entry.unheard = False
+                _open_run()     # the model is thinking; it may not say anything for a while
+                continue
             if isinstance(msg, StreamEvent):
-                _own_turn_began()
+                _open_run()
                 continue
             if isinstance(msg, UserMessage):
                 # A peer/channel delivery that landed while NO turn was running. The mid-turn
@@ -3382,8 +3418,6 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                 # spec-102: a compaction the CLI runs between turns. It opens the background run
                 # itself, so the cockpit reads the CLI as busy and queues what is sent meanwhile.
                 if msg.subtype == "status":
-                    if (msg.data or {}).get("status") == "requesting":
-                        _own_turn_began()       # the model is thinking, nothing said yet
                     _kind, _err = _compaction_status(msg)
                     if _kind == "compacting":
                         _emit(meter.compaction_started("auto"))
@@ -3407,8 +3441,7 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                 if _st not in _UNKNOWN_SUBTYPES_SEEN:
                     _UNKNOWN_SUBTYPES_SEEN.add(_st)
                     print(f"[live-drain] {session_key}: unhandled {_st} between turns — logged once")
-        if meter.compacting:   # the CLI closed its stream in the middle of a compaction
-            _close_run(error="the CLI stream ended")
+        _close_run(error="the CLI stream ended")    # nobody will report the end of what was open
     except asyncio.CancelledError:
         # Normal pause path (turn starting / eviction) — close a half-open background run
         # so the cockpit strip doesn't dangle, and end a compaction nobody will report now.
@@ -4704,6 +4737,8 @@ async def run_engine(  # type: ignore[return]
         _own_entry = (ctx or {}).get("live_clients", _live_clients).get(session_key)
         if getattr(_own_entry, "client", None) is not client:
             _own_entry = None       # a card runs on a client of its own
+        else:
+            _own_entry.unheard = False      # the prompt goes with whatever ended before it
         _turn_start_ms = __import__("time").monotonic() * 1000
         served_model: "str | None" = None  # FIX 1: populated from SDK init SystemMessage
         _mark_pending_new = False
@@ -4790,6 +4825,8 @@ async def run_engine(  # type: ignore[return]
         # mismatch once per turn, not once per init.
         _mismatch_told = False
         async for msg in _turn_messages(client, session_key):
+            if _own_entry is not None and _asks_model(msg):
+                _own_entry.unheard = False
             # spec-102: without a preserved segment (a `/compact` that kept no messages) the
             # history row is the summary line, and that is the message after the boundary.
             if _held and not getattr(msg, "parent_tool_use_id", None):
@@ -5233,7 +5270,7 @@ async def run_engine(  # type: ignore[return]
             memory_mode=_memory_mode, account=_account_id, backend=_backend_key,
             chat_id=chat_id,
         )
-    except _LiveClientPinned as _pinned:
+    except TurnMustWait as _pinned:
         yield {"type": "error", "exc": _pinned}
         _running.pop(session_key, None)
         return
@@ -5253,7 +5290,7 @@ async def run_engine(  # type: ignore[return]
         _mode_name = "Plan mode" if plan_mode else "Ask mode"
         print(f"[{'plan' if plan_mode else 'ask'}-gate] {session_key}: live client pinned by "
               f"running background tasks — aborting gated turn instead of running ungated")
-        yield {"type": "error", "exc": TurnMustWait(
+        yield {"type": "error", "exc": _GatedTurnPinned(
             f"{_mode_name} could not activate: this session's client is pinned by still-running "
             f"background tasks and cannot be reconnected. Wait for them to finish "
             "(or stop them) and resend the message.")}
@@ -5326,6 +5363,8 @@ async def run_engine(  # type: ignore[return]
             # spec-071: resume the between-turns drain (skip if the entry was evicted mid-turn).
             _lc_entry = _lc_registry.get(session_key)
             if _lc_entry is not None and _lc_entry.client is live:
+                if _lc_entry.unheard:
+                    _lc_entry.expect_turn()
                 _start_drain(_lc_entry, ctx)
     else:
         # ── Standard fresh-client path (pre-028 behaviour, unchanged) ────────────────────────────

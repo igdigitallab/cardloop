@@ -37,6 +37,9 @@ Versions follow semver-like conventions (0.x while the project is under active d
 - Fixed: a turn Claude starts by itself when a background agent finishes could be cut off in the middle by
   the idle timer (`LIVE_CLIENT_TTL_SEC` after your last message), the client limit or the memory guard, and
   a deploy did not see such a turn past its first 30 minutes.
+- A message sent while Claude works on its own after a background agent finished now reaches that turn, as
+  it does in a turn you started. It used to wait for the end, and such a turn can last for hours.
+- "New session", a session switch or a conversation rewind no longer cuts such a turn off without a word.
 - Fixed: a plan or ask message sent while the chat's own agents ran was accepted and then lost. It waits.
 - Fixed: "continue" sent in one chat was dropped as a double of the same word waiting in another.
 - Fixed: a message queued while an answer was being written could appear twice.

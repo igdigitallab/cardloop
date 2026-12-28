@@ -766,8 +766,8 @@ def _monitor_update(session_key: str, delta: dict, only_existing: bool = False) 
             rec["chat_id"] = _work_owner(session_key, delta.get("session_id"))
         if new_row and delta.get("session_id"):
             rec["session_id"] = delta["session_id"]
-        if new_row or (not _was_running and rec.get("status") in ("running", "stopping")):
-            rec["alive_since"] = now    # a resumed agent runs on the client of now: _client_tasks
+        if new_row or (delta.get("status") == "running" and (delta.get("stream") or not _was_running)):
+            rec["alive_since"] = now    # an agent (re)started runs on the client of now: _client_tasks
         rec["ts"] = now
         # spec-069 P2 v2 (spec-071): the running→terminal transition IS the completion event.
         # Every detection path (in-turn notification, the between-turns drain, the sweeper,
@@ -838,6 +838,9 @@ def _own_turn(session_key: str) -> bool:
     true from the turn's start, before the model has said anything the cockpit could show."""
     on = getattr(((_WEBAPP_CTX or {}).get("live_clients") or {}).get(session_key), "on_own_turn", None)
     return bool(on and on(due=False))
+
+
+_AT_WORK = "Claude is working in this chat on its own, after a background task finished — press Stop first"
 
 
 def _cli_taken(session_key: str) -> bool:
@@ -8866,7 +8869,7 @@ async def api_project_agents_stop(req: web.Request) -> web.Response:
                 f"of these task ids, then stop and answer in one line: {', '.join(group)}")
         steered = False
         if ctx["running"].get(session_key) is not None or _bg_turn_active(session_key):
-            steered = await _try_steer_mid_turn(ctx, session_key, text, chat_id)
+            steered = await _try_steer_mid_turn(ctx, session_key, text, chat_id, own_turn=False)
             if (not steered and ctx["running"].get(session_key) is None and _bg_turn_active(session_key)
                     and not _compaction_running(session_key)):
                 # A drain-surfaced autonomous turn (completion wake / Stop-hook loop) owns the CLI
@@ -14153,6 +14156,9 @@ async def api_project_set_session(req: web.Request) -> web.Response:
             {"error": "project busy, session change unavailable"},
             status=409,
         )
+    if _cli_taken(_sk) and _rotation_evicts(
+            ctx, project["id"], _sk, _load_chats(ctx).get(project["id"]) or {}, None):
+        return web.json_response({"error": _AT_WORK}, status=409)
 
     try:
         body = await req.json()
@@ -15500,7 +15506,7 @@ def _queued_wait(ctx: dict, session_key: str, item: dict) -> "str | None":
     `_live_client_wait`, or the tasks the engine has refused this very turn for (`needs_client`: a
     plan or ask turn cannot run on a client connected without its approval hook)."""
     entry = (ctx.get("live_clients") or {}).get(session_key)
-    tasks = len(_client_tasks(session_key))
+    tasks = len(_client_tasks(session_key, entry)) if entry is not None else 0
     if entry is None or not (tasks or _on_own_turn(entry)):
         return None
     entry = _load_chats(ctx).get(item.get("project_id")) or {}
@@ -15540,7 +15546,10 @@ def _chat_queue_pop_ready(session_key: str, ctx: "dict | None" = None) -> "dict 
     deferred_chats: set = set()
     for idx, it in enumerate(lst):
         if float(it.get("not_before") or 0) > now or (ctx is not None and _queued_wait(ctx, session_key, it)):
-            deferred_chats.add(it.get("chat_id"))
+            # A plan message behind its chat's own tasks is overtaken, as it is by a direct send:
+            # holding the chat would keep the wake about those very tasks from it.
+            if not it.get("needs_client"):
+                deferred_chats.add(it.get("chat_id"))
             continue
         if it.get("chat_id") in deferred_chats:
             continue
@@ -15874,7 +15883,7 @@ def _compaction_running(session_key: str) -> bool:
 
 
 async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str | None",
-                              msg_id: str = "") -> bool:
+                              msg_id: str = "", own_turn: bool = True) -> bool:
     """spec-086: inject `prompt` into the in-flight turn (CLI steering). Returns True on inject.
 
     The bundled CLI queues stdin user messages and weaves them into the running turn between
@@ -15890,6 +15899,9 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
     Boundary race is benign by design: if the turn ends before the CLI reads the line, the
     message starts an autonomous turn that the between-turns drain surfaces as a background
     run (spec-063 'bg' lane) — visible and in the transcript, never lost.
+
+    `own_turn`: also into a turn the CLI started itself (a finished background task woke the
+    model). Such a turn can last for hours, and the operator would talk to nobody until its end.
     """
     if not STEER_MID_TURN:
         _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id, why="disabled")
@@ -15904,6 +15916,9 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
         return False
     run_client = ctx["running"].get(session_key)
     entry = (ctx.get("live_clients") or {}).get(session_key)
+    into_own = own_turn and run_client is None and entry is not None and _bg_turn_active(session_key)
+    if into_own:
+        run_client = getattr(entry, "client", None)
     if entry is None or run_client is None or run_client is not getattr(entry, "client", None):
         # The single most common refusal, and previously the most opaque: the turn is not on
         # this session's live client (True placeholder / plan-ask fresh client / codex /
@@ -15925,6 +15940,8 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
         _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id,
                     why="inject_failed", error=repr(exc)[:200])
         return False
+    if into_own and hasattr(entry, "expect_turn"):
+        entry.expect_turn()     # read too late, it opens the next such turn: nobody takes the client
     # Single-writer canvas (spec-063): publish the steered message as a seq-tagged bus event
     # so every tab renders the user bubble at its true in-turn position. persist=True — a
     # steer is a turn-level control event like run_start, worth a timeline record.
@@ -16133,6 +16150,27 @@ def _must_wait(exc) -> bool:
     return isinstance(exc, _eng.TurnMustWait)
 
 
+def _requeue(ctx: dict, session_key: str, item: dict, exc, summary: "str | None") -> None:
+    """The message of a turn that could not start, back at the head of the queue, and with it the
+    handoff `summary` its prompt carried. It is not tried again while what holds the client lives
+    (_queued_wait), nor in a tight loop should the engine and the queue ever disagree."""
+    import engine as _eng
+    item.update(not_before=time.time() + _MUST_WAIT_RETRY_SEC,
+                needs_client=isinstance(exc, _eng._GatedTurnPinned))
+    items = _CHAT_QUEUE.setdefault(session_key, [])
+    if item not in items:
+        items.insert(0, item)
+    _chat_queue_flush()
+    if summary is not None:
+        ctx.setdefault("pending_handoff", {})[session_key] = summary
+        ctx.get("save_handoff", lambda: None)()
+        data = _load_chats(ctx)
+        chat = _find_chat(data.get(item.get("project_id")) or {}, item.get("chat_id"))
+        if chat is not None:
+            chat["handoff_pending"] = True
+            _save_chats(ctx, data)
+
+
 async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
     """Dispatch one queued chat message through run_engine.
 
@@ -16156,6 +16194,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
     _q_refusal = ""
     resume_id: "str | None" = None
     _q_run_sid: "str | None" = None   # spec-098: session the run used/minted (run_end stamp)
+    _carried: "str | None" = None     # the pending handoff summary this turn took along
     outcome = "fail"
     _q_result: "dict | None" = None   # the result event, for post-turn early compaction
     # spec-102: a `/compact` is a command; `early` marks one the cockpit queued itself
@@ -16521,9 +16560,11 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             # used to count only the default provider's id, which let ANY adapter chat — resumed
             # or fresh — take (and delete) a summary written for the Claude session.
             if spec.is_default:
+                _summary = (ctx.get("pending_handoff") or {}).get(session_key)
                 effective_prompt, _injected = _inject_pending_handoff(
                     ctx, session_key, prompt, resume_id, _project_id, _resolved_chat_id)
                 if _injected:
+                    _carried = _summary
                     print(f"[rotation] injected handoff into queued post-rotation turn for {session_key}")
         except Exception as _q_inj_exc:
             print(f"[rotation] handoff injection failed for queued turn (continuing): {_q_inj_exc}")
@@ -16706,13 +16747,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
     except Exception as e:
         print(f"[chat_queue] execute error for {session_key} item {item['id']}: {e}")
         if _must_wait(e):
-            # Not tried again while what holds the client lives (_queued_wait), nor in a tight loop
-            # should the two ever disagree.
-            import engine as _eng
-            item.update(not_before=time.time() + _MUST_WAIT_RETRY_SEC,
-                        needs_client=not isinstance(e, _eng._LiveClientPinned))
-            _CHAT_QUEUE.setdefault(session_key, []).insert(0, item)
-            _chat_queue_flush()
+            _requeue(ctx, session_key, item, e, _carried)
         if isinstance(e, _QueueRunRefused):
             # The engine never ran, so no engine `error` event exists: put the reason on the
             # turn's own ring, or the operator sees a message that silently produced nothing.
@@ -17608,7 +17643,9 @@ async def api_project_chat(req: web.Request) -> web.Response:
             return resp
         # spec-086: try steering first — inject into the running turn's CLI stdin instead of
         # parking until turn end. Falls through to the queue on any non-steerable lane.
-        if await _try_steer_mid_turn(ctx, session_key, prompt, _req_chat_id, msg_id=_msg_id):
+        # A plan or ask message needs a turn with its approval hook, not one that runs already.
+        if await _try_steer_mid_turn(ctx, session_key, prompt, _req_chat_id, msg_id=_msg_id,
+                                     own_turn=not (_plan_mode or _ask_mode)):
             payload = json.dumps({"type": "steered"}, ensure_ascii=False)
             await resp.write(f"data: {payload}\n\n".encode())
             return resp
@@ -17640,13 +17677,9 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # background children defers reconnect and would service the turn UNGATED in
     # bypassPermissions. Queue the message instead — the queue drains automatically when the
     # children finish and the client can reconnect.
-    if (_plan_mode or _ask_mode) and _has_live_agent_monitors(session_key):
-        # spec-089 §1: count matches _has_live_agent_monitors' definition ('stopping' is
-        # still-working) so this message never says "0 background task(s)".
-        _n_children = sum(
-            1 for r in _monitors.get(session_key, {}).values()
-            if r.get("kind") in ("agent", "workflow", "monitor")
-            and r.get("status") in ("running", "stopping"))
+    _live_entry = (ctx.get("live_clients") or {}).get(session_key)
+    _n_children = len(_client_tasks(session_key, _live_entry)) if _live_entry is not None else 0
+    if (_plan_mode or _ask_mode) and _n_children:
         resp = web.StreamResponse(
             status=200,
             headers={"Content-Type": "text/event-stream",
@@ -17785,6 +17818,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # The result event of this turn (for post-turn early compaction).
     _chat_result: "dict | None" = None
     _refused: "_CompactRefused | None" = None   # a `/compact` that found no session to work on
+    _requeued: "dict | None" = None   # the turn could not start and its message is in the queue
+    _carried: "str | None" = None     # the pending handoff summary this turn took along
     # Spec-037: the resolved chat_id for this run (used to write session_id back)
     _active_chat_id_for_run: "str | None" = None
 
@@ -17854,10 +17889,12 @@ async def api_project_chat(req: web.Request) -> web.Response:
             # chat-scoped block instead), so only a Claude run may consume it.
             # spec-102 §6.2: nothing is put in front of `/compact`, and nothing is consumed by it.
             if _spec.is_default and not _is_compact and not _chat_gone:
+                _summary = (ctx.get("pending_handoff") or {}).get(session_key)
                 effective_prompt, _injected = _inject_pending_handoff(
                     ctx, session_key, prompt, resume_sid, project["id"], _active_chat_id_for_run,
                 )
                 if _injected:
+                    _carried = _summary
                     print(f"[rotation] injected handoff into first post-rotation turn for {session_key}")
         except Exception as _inj_exc:
             print(f"[rotation] handoff injection failed (continuing without it): {_inj_exc}")
@@ -17987,6 +18024,21 @@ async def api_project_chat(req: web.Request) -> web.Response:
             except StopAsyncIteration:
                 break
             etype = event.get("type")
+            if etype == "error" and _must_wait(event.get("exc")):
+                # The live client was taken since the check above. Nothing was sent.
+                _requeued = _chat_queue_enqueue(
+                    session_key, prompt, _active_chat_id_for_run or _req_chat_id, project["id"],
+                    effort=_effort_override, ultracode=_ultracode, auto_rotate=_auto_rotate,
+                    plan_mode=_plan_mode, ask_mode=_ask_mode, msg_id=_msg_id, front=True,
+                    pinned_runtime=_runtime_pin(_provider_for_run, model, _run_account,
+                                                _run_backend, _run_codex_account))
+                if _requeued is not None:
+                    _requeue(ctx, session_key, _requeued, event["exc"], _carried)
+                    _chat_trace(session_key, "queue", msg_id=_msg_id, chat_id=_active_chat_id_for_run,
+                                text=prompt, item_id=_requeued["id"], reason="must_wait")
+                    await _send({"type": "queued", "item": _requeued})
+                    _refused = event["exc"]
+                    break
             if _spec.is_default and etype != "error":
                 _claim_live_client(session_key, project["id"], _active_chat_id_for_run)
             # Spec-035 + bug-A fix: buffer every event in the live turn ring.
@@ -18264,7 +18316,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
         _run_end_ev = _live_turn_append(session_key, {
             "kind": "run_end",
             "source": "chat",
-            "outcome": "ok" if _chat_run_ok else "fail",
+            "outcome": "ok" if _chat_run_ok else "requeued" if _requeued else "fail",
             "run_id": _chat_run_id,
             "provider": _provider_for_run,
             "session_id": _chat_run_sid,
@@ -18425,6 +18477,9 @@ async def api_project_rewind_conversation(req: web.Request) -> web.Response:
     if ctx["running"].get(session_key) is not None:
         return web.json_response(
             {"error": "a turn is running — stop it before rewinding the conversation"}, status=409)
+    if _cli_taken(session_key) and _rotation_evicts(
+            ctx, project["id"], session_key, _load_chats(ctx).get(project["id"]) or {}, None):
+        return web.json_response({"error": _AT_WORK}, status=409)
 
     chats_entry = _load_chats(ctx).get(project["id"], {})
     active_chat = _find_chat(chats_entry)
@@ -18670,6 +18725,9 @@ async def api_project_rotate(req: web.Request) -> web.Response:
             {"error": f"{n} background task(s) still running — wait for them to finish or stop "
                       "them first (pass force:true to reset anyway and abandon them)"},
             status=409)
+    if (not bool(body.get("force")) and _cli_taken(session_key)
+            and _rotation_evicts(ctx, project["id"], session_key, chats_entry, chat_id)):
+        return web.json_response({"error": f"{_AT_WORK} (pass force:true to reset anyway)"}, status=409)
     # spec-080: same guard for a plan awaiting approval — rotate would wipe the session under
     # the parked decision (approve/reject it first, or force).
     if not bool(body.get("force")) and _plan_pending_by_session.get(session_key):

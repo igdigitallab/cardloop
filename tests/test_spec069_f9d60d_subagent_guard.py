@@ -119,7 +119,7 @@ async def test_fingerprint_change_deferred_while_subagents_live(monkeypatch):
     monkeypatch.setattr(engine, "LIVE_CLIENT_MAX", 10)
     monkeypatch.setattr(engine, "LIVE_CLIENT_TTL_SEC", 999)
     monkeypatch.setattr(engine, "_compute_fingerprint", lambda *a, **k: "new")  # request wants "new"
-    monkeypatch.setattr(engine, "_has_live_subagents_cb", lambda k: True)       # sub-agents live
+    monkeypatch.setattr(engine, "_has_live_subagents_cb", lambda k, entry=None: True)       # sub-agents live
 
     e = _entry("s", fingerprint="old")  # existing client on the OLD fingerprint
     live = {"s": e}
