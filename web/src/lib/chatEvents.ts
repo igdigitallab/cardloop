@@ -15,3 +15,55 @@ export function isDroppedCatchUp(evt: object, streaming: boolean): boolean {
 export function addQueueItem<T extends { id: string }>(items: T[], item: T): T[] {
   return items.some(other => other.id === item.id) ? items : [...items, item]
 }
+
+/** What `openQueuedTurn` reads of a feed row. */
+export interface BubbleRow {
+  id: string
+  role: string
+  text: string
+  /** The id the client gave this send (`msg_id` on the wire). */
+  msgId?: string
+  runId?: string
+  queued?: boolean
+  streaming?: boolean
+  tools?: readonly unknown[]
+}
+
+/** `run_start` of a message this tab already shows as a bubble, found by its id wherever it is and
+ *  whatever its mark: the bubble goes right above its answer. A direct send's own pair only learns
+ *  its run; a queued one that the running answer has flowed past moves to the end. Null = no id or
+ *  no such bubble (the caller falls back to matching by text). */
+export function openQueuedTurn<T extends BubbleRow>(
+  rows: T[], run: { msgId?: string | null; prompt?: string; runId?: string },
+  opts: { ownPlaceholderId: string | null; close: (rows: T[]) => T[]; answer: () => T },
+): T[] | null {
+  if (!run.msgId) return null
+  const at = rows.findIndex(r => r.role === 'user' && r.msgId === run.msgId)
+  if (at < 0) return null
+  const bubble = rows[at]
+  if (run.runId && bubble.runId === run.runId) return rows
+  const tag = run.runId ? { runId: run.runId } : {}
+  // an edited queued message runs with the edited text
+  const opened: T = { ...bubble, ...tag, queued: false, text: run.prompt || bubble.text }
+  const next = rows[at + 1]
+  const own = next && at + 2 === rows.length && next.role === 'assistant'
+    && (next.id === opts.ownPlaceholderId || (!!next.streaming && !next.text && !next.tools?.length))
+  if (own) return [...rows.slice(0, at), opened, { ...next, ...tag }]
+  return [...opts.close([...rows.slice(0, at), ...rows.slice(at + 1)]), opened, { ...opts.answer(), ...tag }]
+}
+
+/** Is this user bubble still waiting in the queue? By its id where both sides have one. */
+export function isStillQueued(
+  row: { text: string; msgId?: string }, items: readonly { text: string; msg_id?: string }[],
+): boolean {
+  return items.some(item => (row.msgId && item.msg_id ? item.msg_id === row.msgId : item.text === row.text))
+}
+
+/** The "carried over from previous session" summary to show in `chatId`: the project has one slot
+ *  and it belongs to one chat. An owner nobody recorded is shown everywhere, as before. */
+export function handoffCard(
+  live: { pending_handoff?: string | null; pending_handoff_chat_id?: string | null }, chatId: string,
+): string | null {
+  const owner = live.pending_handoff_chat_id
+  return owner && chatId && owner !== chatId ? null : live.pending_handoff ?? null
+}

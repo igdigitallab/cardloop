@@ -25,7 +25,7 @@ import { SessionDialog } from '../components/SessionDialog'
 import {
   EMPTY_CHAT_CONTEXT, chatContextReducer, earlyCompactKey, earlyCompactToMigrate, pickReading, sinceLastAnswer,
 } from '../lib/chatContext'
-import { addQueueItem, isDroppedCatchUp } from '../lib/chatEvents'
+import { addQueueItem, handoffCard, isDroppedCatchUp, isStillQueued, openQueuedTurn } from '../lib/chatEvents'
 import {
   compactingLabel, compactionElapsedSec, inCompactTurn, isCompactCommand, isCompactionEvent, lastAnswerIndex,
   mergeCompactRows, placeCompactRow, windowStartTs, type ActiveCompaction,
@@ -639,8 +639,8 @@ const DIRECT_STREAM_FALLBACK_MS = 8_000
 let _msgCounter = 0
 function nextId() { return `msg-${++_msgCounter}` }
 
-function makeUserMsg(text: string): ChatMessage {
-  return { id: nextId(), role: 'user', text, tools: [], streaming: false, ts: Date.now() }
+function makeUserMsg(text: string, msgId?: string): ChatMessage {
+  return { id: nextId(), role: 'user', text, tools: [], streaming: false, ts: Date.now(), ...(msgId ? { msgId } : {}) }
 }
 
 function makeAssistantMsg(): ChatMessage {
@@ -1707,7 +1707,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const wasServerRunningRef = useRef<boolean>(false)
   // Server-backed message queue: replaces the old client-only queueRef.
   // Survives page reload via GET /api/projects/{id}/chat/queue on mount.
-  interface QueueItem { id: string; text: string; created_at: number }
+  interface QueueItem { id: string; text: string; created_at: number; msg_id?: string; blocked_reason?: string }
   const [queueItems, setQueueItems] = useState<QueueItem[]>([])
   const [queueEditId, setQueueEditId] = useState<string | null>(null)
   const [queueEditText, setQueueEditText] = useState<string>('')
@@ -1717,12 +1717,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   // item drains into a real turn, when Stop empties the queue, or when a row is deleted from
   // the panel — without it, a bubble could sit "queued" forever, which is the next bug report.
   useEffect(() => {
-    const pending = new Set(queueItems.map(i => i.text))
     setMessages(prev => {
       let changed = false
       const next = prev.map(m => {
         if (m.role !== 'user') return m
-        const shouldBeQueued = pending.has(m.text)
+        const shouldBeQueued = isStillQueued(m, queueItems)
         if (!!m.queued === shouldBeQueued) return m
         changed = true
         return { ...m, queued: shouldBeQueued }
@@ -2274,7 +2273,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         live: { ours: liveIsOurs, running: liveRes.running, cursor: liveRes.cursor, events: liveRes.events },
       })
 
-      setPendingHandoff(liveRes.pending_handoff ?? null)
+      setPendingHandoff(handoffCard(liveRes, effectiveChatId))
 
       // spec-052 Phase 7: re-inject recent board strips so they survive reload / tab
       // switch / mid-stream. Reset the live-dedup set to exactly these keys — a later
@@ -2710,6 +2709,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   // Subscribe to project activity bus (card/TG runs)
   useProjectActivity(evt => {
     if (isDroppedCatchUp(evt, streamingRef.current)) return
+    // A row that waits for background tasks says how many: a task event may change that.
+    if (evt.kind === 'monitor' && queueItems.some(i => i.blocked_reason)) drainQueue()
     // Liveness stamp for the stream-death repair in the /live poll. Stamped before every
     // filter below, so even an event this tab discards still proves the stream is alive.
     lastBusEventAtRef.current = Date.now()
@@ -2861,6 +2862,15 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           ownPlaceholderIdRef.current = null
           return rid ? [...prev.slice(0, -1), { ...mine, runId: rid }] : prev
         }
+        // A bubble this tab already shows, found by the send's id wherever the running answer
+        // has pushed it and whether or not the queue refresh took its mark off.
+        const opened = hideUserBubble ? null : openQueuedTurn(prev, { msgId: evt.msg_id, prompt: evt.prompt, runId: rid }, {
+          ownPlaceholderId: ownPlaceholderIdRef.current, close: rows => finalizeStreaming(rows), answer: makeAssistantMsg,
+        })
+        if (opened) {
+          if (mine && mine.id === ownPlaceholderIdRef.current) ownPlaceholderIdRef.current = null
+          return opened
+        }
         if (isOptimisticOwn) {
           ownPlaceholderIdRef.current = null
           if (!rid) return prev
@@ -2888,6 +2898,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         return [...fin, { ...makeUserMsg(prefix + evt.prompt), ...(rid ? { runId: rid } : {}) }, assistantMsg]
       })
       setRun({ startedAt: now, lastEventAt: now, currentTool: null, source: isBg ? 'bg' : 'card' })
+      drainQueue()  // a queued message that starts leaves the strip now, not at its end
 
     } else if (evt.kind === 'steer') {
       // spec-086: an operator message was injected into the running turn (CLI steering).
@@ -3234,7 +3245,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
               const fin = finalizeStreaming(prev)
               const last = fin[fin.length - 1]
               if (last && last.role === 'user' && last.text === fullText) return fin
-              return [...fin, { ...makeUserMsg(fullText), queued: true }]
+              return [...fin, { ...makeUserMsg(fullText, msgId), queued: true }]
             })
             return
           }
@@ -3249,7 +3260,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             const fin = finalizeStreaming(prev)
             const last = fin[fin.length - 1]
             if (last && last.role === 'user' && last.text === fullText) return fin
-            return [...fin, makeUserMsg(fullText)]
+            return [...fin, makeUserMsg(fullText, msgId)]
           })
         })
         .catch(() => { setError(t['chat.send_failed']) })
@@ -3277,7 +3288,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     const startTs = Date.now()
     setRun({ startedAt: startTs, lastEventAt: startTs, currentTool: null, source: 'chat' })
 
-    const userMsg = compactSend ? null : makeUserMsg(fullPrompt)
+    const userMsg = compactSend ? null : makeUserMsg(fullPrompt, msgId)
     const assistantMsg: ChatMessage = { ...makeAssistantMsg(), ...(compactSend ? { compactTurn: true } : {}) }
     ownPlaceholderIdRef.current = assistantMsg.id
     dispatchContext({ type: 'run_started' })
@@ -4046,7 +4057,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         const fin = finalizeStreaming(prev)
         const last = fin[fin.length - 1]
         if (last && last.role === 'user' && last.text === fullText) return fin
-        return [...fin, { ...makeUserMsg(fullText), queued: true }]
+        return [...fin, { ...makeUserMsg(fullText, msgId), queued: true }]
       })
     } catch {
       setError(t['chat.send_failed'])
@@ -5112,8 +5123,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                   </>
                 ) : (
                   <>
-                    <span className="chat-queue-text" aria-label={t['chat.queue_item_aria']}>
-                      {item.text}
+                    <span className="chat-queue-body">
+                      <span className="chat-queue-text" aria-label={t['chat.queue_item_aria']}>
+                        {item.text}
+                      </span>
+                      {item.blocked_reason && <span className="chat-queue-blocked">{item.blocked_reason}</span>}
                     </span>
                     <button
                       className="chat-queue-icon-btn"
