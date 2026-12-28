@@ -15494,11 +15494,15 @@ def _on_own_turn(entry) -> bool:
     return bool(on and on())
 
 
-def _chat_name(ctx: dict, chat_id: "str | None") -> "str | None":
+def _chat_record(ctx: dict, chat_id: "str | None") -> "dict | None":
     if not chat_id:
         return None
-    return next((c.get("name") for entry in _load_chats(ctx).values()
+    return next((c for entry in _load_chats(ctx).values()
                  for c in entry.get("chats", []) if c.get("id") == chat_id), None)
+
+
+def _chat_name(ctx: dict, chat_id: "str | None") -> "str | None":
+    return (_chat_record(ctx, chat_id) or {}).get("name")
 
 
 def _queued_wait(ctx: dict, session_key: str, item: dict) -> "str | None":
@@ -15622,6 +15626,10 @@ async def api_chat_queue_list(req: web.Request) -> web.Response:
     items = []
     for item in _chat_queue_get(session_key):
         reason = _queued_wait(ctx, session_key, item)
+        if not reason and _cli_taken(session_key):      # one turn at a time, whatever the engine
+            held = getattr((ctx.get("live_clients") or {}).get(session_key), "chat_id", "")
+            if held and item.get("chat_id") and item["chat_id"] != held:
+                reason = f"Waiting for chat «{_chat_name(ctx, held) or held}» to finish its answer"
         items.append({**item, "blocked_reason": reason} if reason else item)
     return web.json_response({"items": items})
 
@@ -15882,6 +15890,20 @@ def _compaction_running(session_key: str) -> bool:
     return False
 
 
+def _not_for_own_turn(ctx, session_key: str, entry, chat_id: "str | None") -> "str | None":
+    """Why this chat's message may not go into the turn the live Claude client started itself, or
+    None. The client is asked, not the live buffer: such a turn may begin while another chat's turn
+    (on any engine) runs, and the buffer then stays that chat's."""
+    chat = _chat_record(ctx, chat_id)
+    if chat is None or getattr(entry, "chat_id", "") != chat_id or _chat_provider(chat) != "claude":
+        return "chat_mismatch"
+    if getattr(getattr(getattr(entry, "client", None), "_cardloop_context", None), "compacting", None):
+        return "compacting"
+    if any(it.get("chat_id") == chat_id and not it.get("needs_client") for it in _chat_queue_get(session_key)):
+        return "queued_before"      # an earlier message of this chat waits: this one goes behind it
+    return None
+
+
 async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str | None",
                               msg_id: str = "", own_turn: bool = True) -> bool:
     """spec-086: inject `prompt` into the in-flight turn (CLI steering). Returns True on inject.
@@ -15918,6 +15940,10 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
     entry = (ctx.get("live_clients") or {}).get(session_key)
     into_own = own_turn and run_client is None and entry is not None and _bg_turn_active(session_key)
     if into_own:
+        why = _not_for_own_turn(ctx, session_key, entry, chat_id)
+        if why:
+            _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id, why=why)
+            return False
         run_client = getattr(entry, "client", None)
     if entry is None or run_client is None or run_client is not getattr(entry, "client", None):
         # The single most common refusal, and previously the most opaque: the turn is not on
@@ -15940,8 +15966,10 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
         _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id,
                     why="inject_failed", error=repr(exc)[:200])
         return False
-    if into_own and hasattr(entry, "expect_turn"):
-        entry.expect_turn()     # read too late, it opens the next such turn: nobody takes the client
+    if into_own:
+        if hasattr(entry, "expect_turn"):
+            entry.expect_turn()     # read too late, it opens the next such turn: nobody takes the client
+        _bg_continue_reset(session_key)     # the operator has spoken: a new auto-continue episode
     # Single-writer canvas (spec-063): publish the steered message as a seq-tagged bus event
     # so every tab renders the user bubble at its true in-turn position. persist=True — a
     # steer is a turn-level control event like run_start, worth a timeline record.
@@ -16157,9 +16185,11 @@ def _requeue(ctx: dict, session_key: str, item: dict, exc, summary: "str | None"
     import engine as _eng
     item.update(not_before=time.time() + _MUST_WAIT_RETRY_SEC,
                 needs_client=isinstance(exc, _eng._GatedTurnPinned))
-    items = _CHAT_QUEUE.setdefault(session_key, [])
-    if item not in items:
-        items.insert(0, item)
+    items = [it for it in _CHAT_QUEUE.get(session_key, []) if it is not item]
+    # the head of the queue, but behind what its chat has said before
+    at = max((i + 1 for i, it in enumerate(items) if it.get("chat_id") == item.get("chat_id")
+              and it.get("created_at", 0) < item.get("created_at", 0)), default=0)
+    _CHAT_QUEUE[session_key] = [*items[:at], item, *items[at:]]
     _chat_queue_flush()
     if summary is not None:
         ctx.setdefault("pending_handoff", {})[session_key] = summary

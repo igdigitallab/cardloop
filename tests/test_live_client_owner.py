@@ -366,10 +366,12 @@ async def test_the_operator_can_talk_to_a_turn_the_cli_started_itself(aiohttp_cl
     monkeypatch.setattr(_webapp, "_bus_publish",
                         lambda sk, ev, persist=True: (said.append(ev), real(sk, ev, persist=persist))[1])
     client, first = await _busy_a(aiohttp_client, world)
+    _webapp._bg_continue_count[SESSION_KEY] = 12        # a spent budget
     speaks, ends = first.answers("looking into it")
     await first.arrives(first.ended("a1"), *first.wakes(), speaks)
     assert await _send(client, world.ctx, "cherry", CHAT_A) == [{"type": "steered"}]
     assert first.queries == ["apple", "cherry"] and _queued() == []
+    assert SESSION_KEY not in _webapp._bg_continue_count, "the operator has spoken: a new episode"
     (steer,) = [e for e in said if e.get("kind") == "steer"]
     assert (steer["text"], steer["chat_id"]) == ("cherry", CHAT_A) and steer.get("seq")
 
@@ -384,6 +386,58 @@ async def test_the_operator_can_talk_to_a_turn_the_cli_started_itself(aiohttp_cl
     await first.arrives(ends)
     await asyncio.sleep(0.5)
     assert (CHAT_B, "banana") in _queued() and not first.gone
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+async def test_no_message_goes_into_another_chats_own_turn(aiohttp_client, world, no_wake, engines, provider):
+    """Chat A's turn begins while chat B is being answered, so the live buffer still names B: B's next
+    message was written into A's Claude session, and B never answered."""
+    client, first = await _busy_a(aiohttp_client, world)
+    data = _webapp._load_chats(world.ctx)
+    data[PROJECT_ID]["chats"][1]["provider"] = provider
+    _webapp._save_chats(world.ctx, data)
+    _webapp._live_turn_create(SESSION_KEY, "m", "b's turn")["chat_id"] = CHAT_B
+    world.ctx["running"][SESSION_KEY] = True
+    await first.arrives(first.ended("a1"), *first.wakes())
+    world.ctx["running"].clear()
+    _webapp._live_turn_finish(SESSION_KEY, "done")
+
+    (ack,) = await _send(client, world.ctx, "for b only", CHAT_B)
+    resp = await client.post(f"{URL}/chat/steer", json={"text": "b again", "chat_id": CHAT_B},
+                             headers=_auth(world.ctx))
+    assert ack["type"] == "queued" and (await resp.json())["steered"] is False
+    assert first.queries == ["apple"] and [t for _, t in _queued()] == ["for b only", "b again"]
+    assert {i["blocked_reason"] for i in await _listed(client, world.ctx)} == {
+        f"Waiting for chat «{CHAT_A}» to finish its answer"}
+
+
+async def test_no_message_goes_into_an_own_turn_that_compacts(aiohttp_client, world, no_wake):
+    client, first = await _busy_a(aiohttp_client, world)
+    world.ctx["running"][SESSION_KEY] = True        # so the turn has no buffer of its own to look into
+    await first.arrives(first.ended("a1"), *first.wakes(),
+                        SystemMessage(subtype="status", data={"status": "compacting"}))
+    world.ctx["running"].clear()
+    assert (await _send(client, world.ctx, "cherry", CHAT_A))[0]["type"] == "queued"
+    assert first.queries == ["apple"]
+
+
+async def test_a_later_message_does_not_overtake_one_that_was_put_back(aiohttp_client, world, no_wake):
+    client, first = await _busy_a(aiohttp_client, world)
+    _webapp._chat_queue_enqueue(SESSION_KEY, "one", CHAT_A, PROJECT_ID)
+    await first.arrives(first.ended("a1"), *first.wakes())
+    assert (await _send(client, world.ctx, "two", CHAT_A))[0]["type"] == "queued"
+    assert first.queries == ["apple"] and [t for _, t in _queued()] == ["one", "two"]
+
+
+async def test_two_waiting_plan_messages_keep_their_order(aiohttp_client, world, no_wake, monkeypatch):
+    monkeypatch.setattr(_webapp, "_MUST_WAIT_RETRY_SEC", 0)
+    client, first = await _busy_a(aiohttp_client, world)
+    _webapp._chat_queue_enqueue(SESSION_KEY, "banana", CHAT_B, PROJECT_ID)
+    for text in ("plan one", "plan two"):
+        await _send(client, world.ctx, text, CHAT_A, plan_mode=True)
+        await _webapp._chat_queue_drain_one(world.ctx, SESSION_KEY)
+        await _until(lambda: not world.ctx["running"])
+    assert _queued() == [(CHAT_A, "plan one"), (CHAT_A, "plan two"), (CHAT_B, "banana")]
 
 
 async def test_a_task_that_ends_with_the_turn_gets_its_answer_too(aiohttp_client, world, no_wake):
