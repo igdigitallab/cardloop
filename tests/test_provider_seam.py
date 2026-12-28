@@ -676,25 +676,22 @@ async def test_chat_post_codex_without_chat_model_uses_the_project_codex_model(
 
 
 @pytest.mark.asyncio
-async def test_chat_post_claude_unknown_chat_id_resumes_the_flat_session_map(
+async def test_chat_post_unknown_chat_id_is_refused_and_touches_nothing(
     aiohttp_client, fake_ctx, app
 ):
-    """Legacy path: a request naming a chat the entry does not contain still resumes whatever
-    the flat per-project session map holds — for Claude only."""
+    """A request naming a chat the entry does not contain: the flat session map holds another
+    chat's conversation, so nothing runs on it and nothing is written to it (spec-102 review)."""
     case = CASES["claude"]
     _seed_chat(fake_ctx, provider="claude", model="opus", field=None, value=None)
     fake_ctx["sessions"][SESSION_KEY] = "FLAT-SID"
     calls: list = []
     _install_engines(fake_ctx, case, calls)
     client = await aiohttp_client(app)
-    with patch.object(_webapp, "_build_agents_kwargs", return_value={}), \
-         patch.object(_webapp, "_secrets_read", return_value={}):
-        resp = await client.post(f"/api/projects/{PROJECT_ID}/chat",
-                                 json={"prompt": "x", "chat_id": "bbbbbb"},
-                                 headers=_auth(fake_ctx))
-        await _sse_events(resp)
-    assert calls, await resp.text()
-    assert calls[0]["resume_session_id"] == "FLAT-SID"
+    resp = await client.post(f"/api/projects/{PROJECT_ID}/chat",
+                             json={"prompt": "x", "chat_id": "bbbbbb"}, headers=_auth(fake_ctx))
+    assert resp.status == 404 and "no longer exists" in (await resp.json())["error"]
+    assert not calls and not fake_ctx["running"]
+    assert fake_ctx["sessions"][SESSION_KEY] == "FLAT-SID"
 
 
 @pytest.mark.parametrize("provider,expect_provider,sid,thread", [
@@ -846,25 +843,6 @@ async def test_chat_post_context_pack_only_on_a_fresh_conversation(
     assert calls, await resp.text()
     assert bool(packs) is pack_expected
     assert ("THE-PACK" in calls[0]["prompt"]) is pack_expected
-
-
-@pytest.mark.asyncio
-async def test_chat_post_unknown_chat_id_writes_the_new_session_to_the_flat_map(
-    aiohttp_client, fake_ctx, app
-):
-    case = CASES["claude"]
-    _seed_chat(fake_ctx, provider="claude", model="opus", field=None, value=None)
-    calls: list = []
-    _install_engines(fake_ctx, case, calls)
-    client = await aiohttp_client(app)
-    with patch.object(_webapp, "_build_agents_kwargs", return_value={}), \
-         patch.object(_webapp, "_secrets_read", return_value={}):
-        resp = await client.post(f"/api/projects/{PROJECT_ID}/chat",
-                                 json={"prompt": "x", "chat_id": "bbbbbb"},
-                                 headers=_auth(fake_ctx))
-        await _sse_events(resp)
-    assert calls, await resp.text()
-    assert fake_ctx["sessions"][SESSION_KEY] == "NEW-ID"
 
 
 @pytest.mark.asyncio

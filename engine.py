@@ -942,6 +942,9 @@ class _LiveEntry:
     # The inference backend this CLI talks to ("" = Claude). The between-turns drain needs it
     # for the one thing it decides by backend: whether a thinking block is a progress note.
     backend: str = ""
+    # The chat whose turn last ran on this client ("" = not said). A client is one conversation:
+    # see _other_conversation.
+    chat_id: str = ""
 
 
 _live_clients: "dict[str, _LiveEntry]" = {}  # session_key -> _LiveEntry
@@ -2192,7 +2195,9 @@ def _make_post_tool_use_hook(project_name: str, session_key: str, agent_model_lo
                     delta = _monitor_delta(tool_name, tool_input, tool_response, agent_type, tool_use_id,
                                             agent_model_lookup=agent_model_lookup)
                     if delta:
-                        _monitor_update_cb(session_key, delta)
+                        # the session says whose work this is: the hook outlives its turn
+                        _sid = hook_input.get("session_id") if isinstance(hook_input, dict) else None
+                        _monitor_update_cb(session_key, _owned(delta, None, _sid))
             except Exception:
                 pass  # monitor tracking is best-effort — never break a turn
 
@@ -2754,6 +2759,34 @@ async def _enforce_memory_headroom(registry: dict, ctx: "dict | None", running_d
         frac = new_frac
 
 
+def _other_conversation(entry: "_LiveEntry", chat_id: "str | None",
+                        resume: "str | None") -> "str | None":
+    """Why this client's conversation is not the one a turn asks for, or None when it may be.
+
+    A project's chats share one session_key and so one entry, but a connected CLI goes on from the
+    session it is on: `resume` is read only at connect. So the chats must match, and the sessions,
+    wherever both sides are known. An unknown one (a deferred run has no chat; a first turn whose
+    session id was never written back asks for none) does not count against the client."""
+    if chat_id and entry.chat_id and chat_id != entry.chat_id:
+        return f"holds chat {entry.chat_id}, not {chat_id}"
+    state = _client_context(entry.client)
+    held = state.session_id if state else None
+    if resume and held and resume != held:
+        return f"holds session {held[:8]}, not {resume[:8]}"
+    return None
+
+
+def _owned(delta: dict, chat_id: "str | None", session_id: "str | None") -> dict:
+    """A monitor delta that says whose work it is, as far as that is known."""
+    known = {"chat_id": chat_id, "session_id": session_id}
+    return {**delta, **{name: value for name, value in known.items() if value}}
+
+
+# session_key -> ids of tasks started on a client that runs beside the persistent one (this turn
+# could not use it, or a card). The persistent client's task list never names them.
+_off_client_tasks: "dict[str, set]" = {}
+
+
 async def _get_or_create_live_client(
     ctx: "dict | None",
     session_key: str,
@@ -2765,6 +2798,7 @@ async def _get_or_create_live_client(
     memory_mode: str = "",
     account: str = "",
     backend: str = "",
+    chat_id: "str | None" = None,
 ) -> "object | None":
     """Return a reusable connected ClaudeSDKClient for session_key, or None.
 
@@ -2772,6 +2806,8 @@ async def _get_or_create_live_client(
     - Feature flag is OFF (PERSISTENT_CLIENT=False)
     - The call site explicitly requests ephemeral isolation (_run_card)
     - ctx is None (ctx-less test/legacy callers; they use the standard `async with` path)
+    - The entry holds another conversation whose sub-agents are alive: it is neither killed nor
+      written to, and this one turn runs on a client of its own
 
     On flag-ON + non-ephemeral:
     - Existing matching entry → cancel idle timer, bump last_used, return client.
@@ -2793,6 +2829,16 @@ async def _get_or_create_live_client(
         print(f"[live-client] {session_key}: {_gone} — evicting and reconnecting")
         await _evict_live_client(session_key, ctx)
         existing = None
+    _foreign = (_other_conversation(existing, chat_id, getattr(opts, "resume", None))
+                if existing is not None else None)
+    if _foreign:
+        if _session_has_live_subagents(session_key):
+            print(f"[live-client] {session_key}: the client {_foreign} and sub-agents are live — "
+                  f"leaving it, this turn runs on its own client")
+            return None
+        print(f"[live-client] {session_key}: the client {_foreign} — evicting and reconnecting")
+        await _evict_live_client(session_key, ctx)
+        existing = None
     if existing is not None:
         if existing.fingerprint != fingerprint and not _session_has_live_subagents(session_key):
             print(f"[live-client] fingerprint changed for {session_key} — evicting and reconnecting")
@@ -2811,6 +2857,7 @@ async def _get_or_create_live_client(
                 existing.idle_task.cancel()
             existing.last_used = time.monotonic()
             existing.idle_task = _schedule_idle_eviction(session_key, ctx)
+            existing.chat_id = chat_id or existing.chat_id
             return existing.client
 
     # ── Enforce LIVE_CLIENT_MAX via LRU ──────────────────────────────────────────────────────────
@@ -2847,6 +2894,7 @@ async def _get_or_create_live_client(
         session_key=session_key,
         account=account or "",
         backend=backend or "",
+        chat_id=chat_id or "",
     )
     registry[session_key] = entry
     entry.idle_task = _schedule_idle_eviction(session_key, ctx)
@@ -3103,6 +3151,7 @@ def _gone_agent_deltas(session_key: str, msg, now: "float | None" = None) -> lis
                 if tid:
                     live.add(str(tid))
         running = _running_stream_agents_cb(session_key) or {}
+        live |= _off_client_tasks.get(session_key, set())  # never on this client's list
         _now = time.time() if now is None else now
         out = []
         for mid, started in sorted(running.items()):
@@ -3171,6 +3220,8 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                 # spec-088: per-agent rows for work that outlives the turn that launched it.
                 delta = _task_lifecycle_monitor_delta(msg)
                 if delta and _monitor_update_cb:
+                    if isinstance(msg, TaskStartedMessage):
+                        delta = _owned(delta, entry.chat_id, meter.session_id)
                     try:
                         _monitor_update_cb(session_key, delta,
                                            only_existing=not isinstance(msg, TaskStartedMessage))
@@ -4870,12 +4921,15 @@ async def run_engine(  # type: ignore[return]
                         _sub_tool_to_task[msg.tool_use_id] = msg.task_id
                     _sub_task_types[msg.task_id] = getattr(msg, "task_type", None) or ""
                     _sub_rows[msg.task_id] = {"description": msg.description}
+                    _persistent = ((ctx or {}).get("live_clients", _live_clients)).get(session_key)
+                    if _persistent is not None and _persistent.client is not client:
+                        _off_client_tasks.setdefault(session_key, set()).add(str(msg.task_id))
                     # spec-088: the durable per-agent row (monitors registry) — the chat lane
                     # below is client state and is wiped on run_end.
                     _ld = _task_lifecycle_monitor_delta(msg)
                     if _ld and _monitor_update_cb:
                         try:
-                            _monitor_update_cb(session_key, _ld)
+                            _monitor_update_cb(session_key, _owned(_ld, chat_id, _meter.session_id))
                         except Exception:
                             pass
                     yield {
@@ -5080,6 +5134,7 @@ async def run_engine(  # type: ignore[return]
             ctx, session_key, opts, ephemeral=ephemeral,
             stable_append_hash=_stable_append_hash, effort=_eff_effort,
             memory_mode=_memory_mode, account=_account_id, backend=_backend_key,
+            chat_id=chat_id,
         )
     except Exception as _lc_exc:
         # Live-client setup failure must never silently swallow the turn — degrade gracefully.

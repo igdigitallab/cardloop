@@ -119,7 +119,7 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 | `POST` | `/api/projects/{id}/cards/run-batch` | cookie | `api_run_batch` | Queues multiple cards. |
 | `GET` | `/api/projects/{id}/cards/{card}/spec` | cookie | `api_card_spec_get` | Read card spec sidecar. |
 | `PUT` | `/api/projects/{id}/cards/{card}/spec` | cookie | `api_card_spec_put` | Write (or delete) card spec sidecar. |
-| `POST` | `/api/projects/{id}/chat` | cookie | `api_project_chat` | Start agent task — returns `text/event-stream` SSE stream of `{type:"tool\|text\|result\|error", ...}`. Shared session + lock with board auto-runs. 409… |
+| `POST` | `/api/projects/{id}/chat` | cookie | `api_project_chat` | Start agent task — returns `text/event-stream` SSE stream of `{type:"tool\|text\|result\|error", ...}`. Shared session + lock with board auto-runs. `404…` |
 | `GET` | `/api/projects/{id}/chat/queue` | cookie | `api_chat_queue_list` | Return pending queued messages. |
 | `POST` | `/api/projects/{id}/chat/queue` | cookie | `api_chat_queue_add` | Enqueue a message (called when project is busy). |
 | `PATCH` | `/api/projects/{id}/chat/queue/{msg_id}` | cookie | `api_chat_queue_edit` | Edit queued message text. |

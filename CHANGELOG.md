@@ -29,6 +29,10 @@ Versions follow semver-like conventions (0.x while the project is under active d
 - Fixed: a message queued for a chat that was deleted while it waited ran in another chat's session. It is
   now refused.
 - Fixed: "Stop & send" could list the command twice in the queue.
+- Fixed: with long-lived clients on (`PERSISTENT_CLIENT=1`), a message in one Claude chat of a project
+  could be answered inside another chat's conversation. A finished background task now reports to the chat
+  that started it.
+- Fixed: a message sent to a chat that had been deleted ran in another chat's session. It is now refused.
 
 ### Added — a local model that can do what a subscription does
 - **Its real context window.** A chat on the local backend was drawn against the cloud window ("60K / 1M"),

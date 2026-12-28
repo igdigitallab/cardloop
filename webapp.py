@@ -716,6 +716,7 @@ def _monitor_update(session_key: str, delta: dict, only_existing: bool = False) 
             return
         bucket = _monitors.setdefault(session_key, {})
         rec = bucket.get(mid)
+        new_row = False
         # spec-069 P3 (RC#3): a Workflow/Monitor task's completion notification carries a task_id
         # that DIFFERS from the id the monitor was registered under (the tool's taskId). Fall back to
         # matching by tool_use_id — the stable key shared between the tool result and the notification —
@@ -744,6 +745,7 @@ def _monitor_update(session_key: str, delta: dict, only_existing: bool = False) 
             rec = {"id": mid, "kind": delta.get("kind", "task"), "label": delta.get("label", ""),
                    "status": "running", "started": now, "tail": "", "agent": None}
             bucket[mid] = rec
+            new_row = True
         # spec-089 §1: 'stopping' is a live state too — a running→stopping flip must NOT wake
         # (the operator just asked for this), and it must not fall out of the "was alive"
         # bookkeeping other liveness checks below rely on being consistent with.
@@ -755,6 +757,11 @@ def _monitor_update(session_key: str, delta: dict, only_existing: bool = False) 
                   "crash_recovery", "stale", "stream", "output_file", "summary"):
             if delta.get(k) not in (None, ""):
                 rec[k] = delta[k]
+        # whose work it is: the completion wake and Stop agents go to that chat
+        if delta.get("chat_id"):
+            rec["chat_id"] = delta["chat_id"]
+        elif new_row:
+            rec["chat_id"] = _work_owner(session_key, delta.get("session_id"))
         rec["ts"] = now
         # spec-069 P2 v2 (spec-071): the running→terminal transition IS the completion event.
         # Every detection path (in-turn notification, the between-turns drain, the sweeper,
@@ -836,8 +843,16 @@ _live_chat: "dict[str, tuple]" = {}
 _bg_run_chat: "dict[str, tuple]" = {}
 
 
-def _claim_live_client(session_key: str, project_id: "str | None", chat_id: "str | None") -> None:
-    """A Claude turn of this chat is running on the session's persistent client."""
+def _claim_live_client(session_key: str, project_id: "str | None", chat_id: "str | None",
+                       ctx: "dict | None" = None) -> None:
+    """A Claude turn of this chat is running on the session's persistent client. With `ctx`: not
+    when the turn holds a client of its own beside it (engine._other_conversation)."""
+    if ctx is not None:
+        persistent = (ctx.get("live_clients") or {}).get(session_key)
+        running = ctx["running"].get(session_key)
+        if (persistent is not None and running is not None and running is not True
+                and running is not getattr(persistent, "client", None)):
+            return
     if chat_id:
         _live_chat[session_key] = (project_id, chat_id)
     else:
@@ -856,6 +871,24 @@ def _chat_holding(ctx: dict, session_id: "str | None") -> "tuple[str | None, str
     except Exception as exc:  # noqa: BLE001
         print(f"[chats] could not look up a session's chat: {exc!r}")
     return None, None
+
+
+def _work_owner(session_key: str, session_id: "str | None") -> "str | None":
+    """The chat a new background task belongs to: the one that holds its session, else the one
+    whose turn is running, else the persistent client's. Never raises."""
+    try:
+        ctx = _WEBAPP_CTX
+        if ctx and session_id:
+            chat_id = _chat_holding(ctx, session_id)[1]
+            if chat_id:
+                return chat_id
+        turn = _live_turns.get(session_key)
+        if (ctx and ctx.get("running", {}).get(session_key) is not None and turn
+                and turn.get("status") == "running" and not turn.get("bg")):
+            return turn.get("chat_id")
+        return (_live_chat.get(session_key) or (None, None))[1]
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _owner_session(ctx: dict, owner: tuple) -> "str | None":
@@ -8746,40 +8779,47 @@ async def api_project_agents_stop(req: web.Request) -> web.Response:
     _via_prefix = "sdk+" if len(pending) < len(ids) else ""
 
     # Bounded to 40 ids in the instruction text only — every targeted row still gets flipped
-    # and returned above/below regardless of list length.
-    bounded_ids = pending[:40]
-    text = (f"{_AGENT_STOP_PREFIX} The operator pressed Stop agents. Call TaskStop for each "
-            f"of these task ids, then stop and answer in one line: {', '.join(bounded_ids)}")
+    # and returned above/below regardless of list length. One instruction per chat: TaskStop only
+    # knows the tasks of the conversation it is called in.
+    by_chat: "dict[str | None, list]" = {}
+    for mid in pending[:40]:
+        by_chat.setdefault((bucket.get(mid) or {}).get("chat_id"), []).append(mid)
 
-    steered = False
     via = "steer"
-    if ctx["running"].get(session_key) is not None or _bg_turn_active(session_key):
-        steered = await _try_steer_mid_turn(ctx, session_key, text, None)
-        if (not steered and ctx["running"].get(session_key) is None and _bg_turn_active(session_key)
-                and not _compaction_running(session_key)):
-            # A drain-surfaced autonomous turn (completion wake / Stop-hook loop) owns the CLI
-            # without holding ctx["running"], so _try_steer_mid_turn's identity check refuses
-            # it — and the queue path below would wait for that turn to END, the opposite of
-            # a stop. Feed the live client directly: the CLI weaves stdin between tool calls.
-            _entry = (ctx.get("live_clients") or {}).get(session_key)
-            _cli = getattr(_entry, "client", None)
-            if _cli is not None and hasattr(_cli, "query"):
-                try:
-                    await _cli.query(text)
-                    steered = True
-                    via = "steer-bg"
-                except Exception as exc:
-                    print(f"[agents-stop] {session_key}: bg-turn inject failed ({exc!r}) — queueing")
-
-    if steered:
-        print(f"[agents-stop] {session_key}: steered into the running turn ({via})")
-    else:
-        # Idle path — same lane _completion_wake_fire uses so the drained turn reproduces the
-        # live-client fingerprint (a different effort would evict+rebuild the client, which is
-        # a crash, not a stop).
-        opts = _last_turn_options.get(session_key) or {}
-        _chat_queue_enqueue(session_key, text, None, project["id"],
-                            effort=opts.get("effort"), ultracode=opts.get("ultracode"))
+    queued = False
+    for chat_id, group in by_chat.items():
+        text = (f"{_AGENT_STOP_PREFIX} The operator pressed Stop agents. Call TaskStop for each "
+                f"of these task ids, then stop and answer in one line: {', '.join(group)}")
+        steered = False
+        if ctx["running"].get(session_key) is not None or _bg_turn_active(session_key):
+            steered = await _try_steer_mid_turn(ctx, session_key, text, chat_id)
+            if (not steered and ctx["running"].get(session_key) is None and _bg_turn_active(session_key)
+                    and not _compaction_running(session_key)):
+                # A drain-surfaced autonomous turn (completion wake / Stop-hook loop) owns the CLI
+                # without holding ctx["running"], so _try_steer_mid_turn's identity check refuses
+                # it — and the queue path below would wait for that turn to END, the opposite of
+                # a stop. Feed the live client directly: the CLI weaves stdin between tool calls.
+                _entry = (ctx.get("live_clients") or {}).get(session_key)
+                _cli = getattr(_entry, "client", None)
+                _on = getattr(_entry, "chat_id", "")
+                if _cli is not None and hasattr(_cli, "query") and (not chat_id or not _on or _on == chat_id):
+                    try:
+                        await _cli.query(text)
+                        steered = True
+                        via = "steer-bg"
+                    except Exception as exc:
+                        print(f"[agents-stop] {session_key}: bg-turn inject failed ({exc!r}) — queueing")
+        if steered:
+            print(f"[agents-stop] {session_key}: steered into the running turn ({via})")
+        else:
+            # Idle path — same lane _completion_wake_fire uses so the drained turn reproduces the
+            # live-client fingerprint (a different effort would evict+rebuild the client, which is
+            # a crash, not a stop).
+            opts = _last_turn_options.get(session_key) or {}
+            _chat_queue_enqueue(session_key, text, chat_id, project["id"],
+                                effort=opts.get("effort"), ultracode=opts.get("ultracode"))
+            queued = True
+    if queued:
         await _chat_queue_drain_one(ctx, session_key)
         via = "queue"
         print(f"[agents-stop] {session_key}: enqueued via the idle queue path")
@@ -10538,10 +10578,11 @@ async def _execute_deferred(ctx: dict, record: dict) -> None:
             ctx=ctx,
             ephemeral=False,
             entrypoint="deferred",
+            chat_id=_def_owner[1],   # the live client is checked against it
         ):
             etype = event["type"]
             if etype != "error":
-                _claim_live_client(session_key, *_def_owner)
+                _claim_live_client(session_key, *_def_owner, ctx=ctx)
             if etype == "text":
                 _ev = {"kind": "text", "text": event["text"], "run_id": record["id"]}
                 if event.get("note"):
@@ -14042,10 +14083,13 @@ async def api_project_set_session(req: web.Request) -> web.Response:
     if action == "new":
         # Spec-037: reset the ACTIVE chat's session_id (not all sessions).
         # Also mirror into ctx["sessions"] as derived cache.
+        _ss_evicts = True
         async with _chats_lock():
             _ss_data = _load_chats(ctx)
             _ss_active = _find_chat(_ss_data.get(project["id"]) or {})
             if _ss_active is not None:
+                _ss_evicts = _rotation_evicts(ctx, project["id"], _sk, _ss_data[project["id"]],
+                                              _ss_active.get("id"))
                 _session_provider = _chat_provider(_ss_active)
                 ended = providers.get(_session_provider).resume_id(_ss_active)
                 if ended:
@@ -14070,7 +14114,7 @@ async def api_project_set_session(req: web.Request) -> web.Response:
         # spec-039: evict the live client so PERSISTENT_CLIENT=1 truly starts fresh.
         try:
             _evict_fn = ctx.get("evict_live_client")
-            if _evict_fn is not None:
+            if _evict_fn is not None and _ss_evicts:   # another chat's client is left alone
                 await _evict_fn(_sk, ctx)
         except Exception as _exc:
             print(f"[api_project_set_session] live-client eviction error for {_sk}: {_exc!r}")
@@ -15678,7 +15722,8 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
                     why="not_live_client", has_entry=entry is not None,
                     running=type(run_client).__name__ if run_client is not None else None)
         return False
-    turn_chat = (_live_turns.get(session_key) or {}).get("chat_id")
+    # a turn that names no chat (a deferred run) is in the conversation the client is on
+    turn_chat = (_live_turns.get(session_key) or {}).get("chat_id") or getattr(entry, "chat_id", "")
     if turn_chat and chat_id and turn_chat != chat_id:
         _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id,
                     why="chat_mismatch", turn_chat=turn_chat)
@@ -16361,7 +16406,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         async for event in _queue_gen:
             etype = event["type"]
             if spec.is_default and etype != "error":
-                _claim_live_client(session_key, _project_id, _resolved_chat_id)
+                _claim_live_client(session_key, _project_id, _resolved_chat_id, ctx=ctx)
             if (_q_early and etype in ("compact_start", "compact", "compact_failed")
                     and event.get("trigger") == "manual"):
                 event = {**event, "trigger": "early"}   # the engine saw a plain /compact
@@ -16825,8 +16870,8 @@ def _wake_rec_delivered(rec: dict, delivered: "dict[str, float]",
 
 
 async def _split_wake_recs(ctx: dict, session_key: str, project_id: "str | None",
-                           project_cwd: "str | None",
-                           recs: "list[dict]") -> "tuple[list[dict], list[dict], int]":
+                           project_cwd: "str | None", recs: "list[dict]",
+                           chat_id: "str | None" = None) -> "tuple[list[dict], list[dict], int]":
     """(completions to wake for now, completions handed over but not answered yet, how many
     were delivered and answered). The first list is `recs` unchanged whenever the transcript
     cannot answer (unknown project or session, unreadable file). An unanswered hand-over older
@@ -16834,7 +16879,8 @@ async def _split_wake_recs(ctx: dict, session_key: str, project_id: "str | None"
     try:
         if not recs or not project_id or not project_cwd:
             return recs, [], 0
-        session_id = _active_chat_session_id(ctx, project_id) or ctx.get("sessions", {}).get(session_key)
+        session_id = (_owner_session(ctx, (project_id, chat_id)) if chat_id else
+                      _active_chat_session_id(ctx, project_id) or ctx.get("sessions", {}).get(session_key))
         if not session_id:
             return recs, [], 0
         jsonl = _sdk_sessions_dir(project_cwd) / f"{session_id}.jsonl"
@@ -16888,6 +16934,109 @@ def _completion_wake_records_block(recs: "list[dict]", cwd: "str | None",
         except Exception:
             continue
     return "\n".join(lines)
+
+
+async def _wake_chat(ctx: dict, session_key: str, project_id: "str | None",
+                     project_cwd: "str | None", chat_id: "str | None", recs: "list[dict]") -> bool:
+    """`_completion_wake_fire` for one chat's finished work (None = no known chat: the active one).
+    True when a continuation was queued."""
+    # Only what the model has not been told (see _delivered_task_notifications). Checked
+    # before the budget: a completion that needs no wake must not spend one.
+    _all = len(recs)
+    if chat_id and project_id:
+        entry = _load_chats(ctx).get(project_id)
+        if entry and not any(c.get("id") == chat_id for c in entry.get("chats", [])):
+            _notify_wake_suppressed(
+                session_key, ", ".join(str(r.get("label") or r.get("id") or "?")[:80] for r in recs[:5]),
+                "the chat that started the work was deleted")
+            return False
+    recs, _waiting, _done = await _split_wake_recs(
+        ctx, session_key, project_id, project_cwd, recs, chat_id)
+    if _waiting:
+        # Handed to the model, no reply to it yet (a native wake still thinking — or a turn
+        # that died right after the hand-over). Keep them pending and look again.
+        _pend = _completion_wake_pending.get(session_key)
+        if _pend is None:
+            _completion_wake_pending[session_key] = list(_waiting)
+            _spawn_bg(_completion_wake_fire(ctx, session_key))
+        else:
+            _pend.extend(_waiting)  # a newer completion already opened a window
+        _crash_state_mark_dirty()
+    if _done or _waiting:
+        print(f"[auto-continue] {session_key}: of {_all} completion(s) — {_done} already "
+              f"reached the model (transcript), {len(_waiting)} handed over and not answered "
+              f"yet (checking again), {len(recs)} to wake for")
+    if not recs:
+        return False
+    labels = ", ".join(
+        f"\"{str(r.get('label') or r.get('id') or '?')[:80]}\" → {r.get('status')}"
+        for r in recs[:5]
+    )
+    n = _bg_continue_count.get(session_key, 0)
+    if n >= _AUTO_CONTINUE_MAX:
+        print(f"[auto-continue] {session_key}: budget exhausted ({n}/{_AUTO_CONTINUE_MAX}) — not re-waking")
+        # Suppression used to be silent, which the operator experiences as the orchestrator
+        # simply never coming back. Surface it: the work IS done and waiting to be collected,
+        # it just needs one nudge. Raise AUTO_CONTINUE_MAX to trade tokens for fewer nudges.
+        _notify_wake_suppressed(session_key, labels,
+                                f"auto-continue budget spent ({n}/{_AUTO_CONTINUE_MAX})")
+        return False
+    # Don't stack: skip when a continuation is already queued for this session.
+    if any((it.get("text") or "").startswith(_BG_CONTINUE_PREFIX) and it.get("chat_id") == chat_id
+           for it in _chat_queue_get(session_key)):
+        return False
+    # spec-089 §2: the prompt used to name only the labels, forcing the orchestrator to
+    # spend 3-5 Bash calls grepping journal.jsonl / agent-*.jsonl to find out WHAT
+    # finished. Now it carries the paths and a tail straight off the monitor records, so
+    # the model's first tool call is a targeted Read (or nothing) instead of a journal
+    # grep. Bounded to _WAKE_PROMPT_BYTE_CAP: tails are dropped first, then summaries.
+    def _build_prompt(include_tails: bool, include_summaries: bool) -> str:
+        block = _completion_wake_records_block(recs, project_cwd, include_tails, include_summaries)
+        text = (
+            f"{_BG_CONTINUE_PREFIX} Background task(s) finished and their results have "
+            f"not reached you yet:\n"
+            f"{block}\n\n"
+            "The paths above are where the results are; the summary and last lines may "
+            "already be enough, and the output file has the rest. Pick the work up from "
+            "here. If nothing can move until other background tasks finish, a one-line "
+            "status is the whole reply."
+        )
+        # Root-fix B1: a crash-recovery flip is a transcript-derived verdict, not a live
+        # completion — the model must verify, not confidently report second-hand state.
+        if any(r.get("crash_recovery") for r in recs):
+            text += (
+                " NOTE: the service restarted while these task(s) were running — the "
+                "statuses above come from post-restart transcript reconciliation, NOT "
+                "from a live completion. Verify what actually finished (transcripts, "
+                "files on disk, git log) before reporting, and relaunch whatever died "
+                "mid-work."
+            )
+        return text
+
+    prompt = _build_prompt(include_tails=True, include_summaries=True)
+    if len(prompt.encode("utf-8")) > _WAKE_PROMPT_BYTE_CAP:
+        prompt = _build_prompt(include_tails=False, include_summaries=True)
+    if len(prompt.encode("utf-8")) > _WAKE_PROMPT_BYTE_CAP:
+        prompt = _build_prompt(include_tails=False, include_summaries=False)
+    if len(prompt.encode("utf-8")) > _WAKE_PROMPT_BYTE_CAP:
+        prompt = prompt.encode("utf-8")[:_WAKE_PROMPT_BYTE_CAP].decode("utf-8", "ignore")
+    # spec-071: the synthetic turn REUSES the operator's last effort/ultracode on purpose —
+    # a different effort would mismatch the live-client fingerprint (engine.py:_compute_fingerprint
+    # includes effort), evicting + rebuilding the persistent client (full floor re-paid) and
+    # risking a SIGTERM of still-running children. So we keep inheritance for fingerprint
+    # stability and bound the COST instead via AUTO_CONTINUE_MAX. ⚠️ That default is 12,
+    # NOT 1: spec-078 lowered it to 1 to bound tokens, and c63fc15 (2026-08-01) raised it
+    # again on purpose — a cap of 1 bounds WAVES, not runaway, and real orchestration is
+    # multi-wave (launch → audit → implement → test), so wave 2 onward was being dropped
+    # silently. It is an unattended-blow-up breaker now, reset on every operator turn.
+    opts = _last_turn_options.get(session_key) or {}
+    item = _chat_queue_enqueue(session_key, prompt, chat_id, project_id,
+                               effort=opts.get("effort"), ultracode=opts.get("ultracode"))
+    if item is None:
+        return False
+    _bg_continue_count[session_key] = n + 1
+    print(f"[auto-continue] {session_key}: completion wake enqueued (attempt {n + 1}/{_AUTO_CONTINUE_MAX})")
+    return True
 
 
 async def _completion_wake_fire(ctx: dict, session_key: str) -> None:
@@ -16954,94 +17103,15 @@ async def _completion_wake_fire(ctx: dict, session_key: str) -> None:
                     break
         except Exception:
             pass  # best-effort — enqueue falls back to the legacy flat-session path
-        # Only what the model has not been told (see _delivered_task_notifications). Checked
-        # before the budget: a completion that needs no wake must not spend one.
-        _all = len(recs)
-        recs, _waiting, _done = await _split_wake_recs(ctx, session_key, project_id, project_cwd, recs)
-        if _waiting:
-            # Handed to the model, no reply to it yet (a native wake still thinking — or a turn
-            # that died right after the hand-over). Keep them pending and look again.
-            _pend = _completion_wake_pending.get(session_key)
-            if _pend is None:
-                _completion_wake_pending[session_key] = list(_waiting)
-                _spawn_bg(_completion_wake_fire(ctx, session_key))
-            else:
-                _pend.extend(_waiting)  # a newer completion already opened a window
-            _crash_state_mark_dirty()
-        if _done or _waiting:
-            print(f"[auto-continue] {session_key}: of {_all} completion(s) — {_done} already "
-                  f"reached the model (transcript), {len(_waiting)} handed over and not answered "
-                  f"yet (checking again), {len(recs)} to wake for")
-        if not recs:
-            return
-        labels = ", ".join(
-            f"\"{str(r.get('label') or r.get('id') or '?')[:80]}\" → {r.get('status')}"
-            for r in recs[:5]
-        )
-        n = _bg_continue_count.get(session_key, 0)
-        if n >= _AUTO_CONTINUE_MAX:
-            print(f"[auto-continue] {session_key}: budget exhausted ({n}/{_AUTO_CONTINUE_MAX}) — not re-waking")
-            # Suppression used to be silent, which the operator experiences as the orchestrator
-            # simply never coming back. Surface it: the work IS done and waiting to be collected,
-            # it just needs one nudge. Raise AUTO_CONTINUE_MAX to trade tokens for fewer nudges.
-            _notify_wake_suppressed(session_key, labels,
-                                    f"auto-continue budget spent ({n}/{_AUTO_CONTINUE_MAX})")
-            return
-        # Don't stack: skip when a continuation is already queued for this session.
-        if any((it.get("text") or "").startswith(_BG_CONTINUE_PREFIX) for it in _chat_queue_get(session_key)):
-            return
-        # spec-089 §2: the prompt used to name only the labels, forcing the orchestrator to
-        # spend 3-5 Bash calls grepping journal.jsonl / agent-*.jsonl to find out WHAT
-        # finished. Now it carries the paths and a tail straight off the monitor records, so
-        # the model's first tool call is a targeted Read (or nothing) instead of a journal
-        # grep. Bounded to _WAKE_PROMPT_BYTE_CAP: tails are dropped first, then summaries.
-        def _build_prompt(include_tails: bool, include_summaries: bool) -> str:
-            block = _completion_wake_records_block(recs, project_cwd, include_tails, include_summaries)
-            text = (
-                f"{_BG_CONTINUE_PREFIX} Background task(s) finished and their results have "
-                f"not reached you yet:\n"
-                f"{block}\n\n"
-                "The paths above are where the results are; the summary and last lines may "
-                "already be enough, and the output file has the rest. Pick the work up from "
-                "here. If nothing can move until other background tasks finish, a one-line "
-                "status is the whole reply."
-            )
-            # Root-fix B1: a crash-recovery flip is a transcript-derived verdict, not a live
-            # completion — the model must verify, not confidently report second-hand state.
-            if any(r.get("crash_recovery") for r in recs):
-                text += (
-                    " NOTE: the service restarted while these task(s) were running — the "
-                    "statuses above come from post-restart transcript reconciliation, NOT "
-                    "from a live completion. Verify what actually finished (transcripts, "
-                    "files on disk, git log) before reporting, and relaunch whatever died "
-                    "mid-work."
-                )
-            return text
-
-        prompt = _build_prompt(include_tails=True, include_summaries=True)
-        if len(prompt.encode("utf-8")) > _WAKE_PROMPT_BYTE_CAP:
-            prompt = _build_prompt(include_tails=False, include_summaries=True)
-        if len(prompt.encode("utf-8")) > _WAKE_PROMPT_BYTE_CAP:
-            prompt = _build_prompt(include_tails=False, include_summaries=False)
-        if len(prompt.encode("utf-8")) > _WAKE_PROMPT_BYTE_CAP:
-            prompt = prompt.encode("utf-8")[:_WAKE_PROMPT_BYTE_CAP].decode("utf-8", "ignore")
-        # spec-071: the synthetic turn REUSES the operator's last effort/ultracode on purpose —
-        # a different effort would mismatch the live-client fingerprint (engine.py:_compute_fingerprint
-        # includes effort), evicting + rebuilding the persistent client (full floor re-paid) and
-        # risking a SIGTERM of still-running children. So we keep inheritance for fingerprint
-        # stability and bound the COST instead via AUTO_CONTINUE_MAX. ⚠️ That default is 12,
-        # NOT 1: spec-078 lowered it to 1 to bound tokens, and c63fc15 (2026-08-01) raised it
-        # again on purpose — a cap of 1 bounds WAVES, not runaway, and real orchestration is
-        # multi-wave (launch → audit → implement → test), so wave 2 onward was being dropped
-        # silently. It is an unattended-blow-up breaker now, reset on every operator turn.
-        opts = _last_turn_options.get(session_key) or {}
-        item = _chat_queue_enqueue(session_key, prompt, None, project_id,
-                                   effort=opts.get("effort"), ultracode=opts.get("ultracode"))
-        if item is None:
-            return
-        _bg_continue_count[session_key] = n + 1
-        print(f"[auto-continue] {session_key}: completion wake enqueued (attempt {n + 1}/{_AUTO_CONTINUE_MAX})")
-        await _chat_queue_drain_one(ctx, session_key)
+        # One wake per chat that has finished work: each is told in its own conversation.
+        groups: "dict[str | None, list]" = {}
+        for r in recs:
+            groups.setdefault(r.get("chat_id") or None, []).append(r)
+        queued = False
+        for chat_id, batch in groups.items():
+            queued = await _wake_chat(ctx, session_key, project_id, project_cwd, chat_id, batch) or queued
+        if queued:
+            await _chat_queue_drain_one(ctx, session_key)
     except Exception as exc:
         print(f"[auto-continue] wake error for {session_key}: {exc!r}")
 
@@ -17071,6 +17141,8 @@ def _maybe_schedule_bg_continuation(ctx: dict, session_key: str, chat_id: "str |
 # Lock SHARED with TG and F1 cards (session_key = (project.get("session_key") or project.get("tg_thread", ""))).
 # Disconnect-resilient: if client closed the tab (ConnectionResetError on write),
 # the run_engine generator continues to completion, session_id is saved, lock is released.
+
+_CHAT_GONE = "This chat no longer exists — your message was not sent."
 
 # spec-071: heartbeat cadence for the direct chat stream (see the pump loop in api_project_chat).
 _CHAT_SSE_PING_SEC = float(os.getenv("CHAT_SSE_PING_SEC", "20"))
@@ -17172,6 +17244,10 @@ async def api_project_chat(req: web.Request) -> web.Response:
         _run_chat = _find_chat(_entry, _req_chat_id)
     except Exception:
         _run_chat = None
+    if _req_chat_id and _run_chat is None:
+        # never on the flat map's session: that is another chat's conversation
+        _chat_trace(session_key, "chat_gone", msg_id=_msg_id, chat_id=_req_chat_id)
+        return web.json_response({"error": _CHAT_GONE}, status=404)
     _provider_lookup = _chat_provider_lookup(_run_chat)
     if _provider_lookup.status is runtime.ProviderStatus.UNAVAILABLE:
         return web.json_response({"error": _chat_provider_refusal(_provider_lookup)}, status=409)
@@ -17491,6 +17567,10 @@ async def api_project_chat(req: web.Request) -> web.Response:
                       else (ctx["sessions"].get(session_key) if _spec.is_default else None))
         if _is_compact and _req_chat_id and _active_chat_id_for_run != _req_chat_id:
             resume_sid = None   # the chat went away meanwhile: never compact another one's session
+        # deleted while this was being accepted (`/compact` has its own refusal below)
+        _chat_gone = bool(_req_chat_id) and _target_chat is None and not _is_compact
+        if _chat_gone:
+            resume_sid = None
         resume_sid = await _live_resume_id(_spec, ctx, session_key, cwd, resume_sid)
         _chat_run_sid = resume_sid
         # Project secrets are injected into the agent's env (values only in-process, not in the API).
@@ -17519,7 +17599,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
             # A pending rotation summary is Claude's (an adapter chat's /rotate arms its own
             # chat-scoped block instead), so only a Claude run may consume it.
             # spec-102 §6.2: nothing is put in front of `/compact`, and nothing is consumed by it.
-            if _spec.is_default and not _is_compact:
+            if _spec.is_default and not _is_compact and not _chat_gone:
                 effective_prompt, _injected = _inject_pending_handoff(
                     ctx, session_key, prompt, resume_sid, project["id"], _active_chat_id_for_run,
                 )
@@ -17531,7 +17611,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # spec-075 Phase A: inject context pack on first turn of a fresh session.
         # Prepended BEFORE the handoff block (order: pack → handoff summary → user prompt).
         # Gated: the selected runtime has no continuity id AND both settings are enabled.
-        if resume_sid is None and not _is_compact:
+        if resume_sid is None and not _is_compact and not _chat_gone:
             try:
                 if (_get_global_setting("context_pack_enabled", True)
                         and _project_context_pack_enabled(project)):
@@ -17580,7 +17660,9 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # ephemeral=False: chat sessions share state with the project (resumable, context-tracked).
         # effort: None when think_mode is absent/unknown (preserves _DEFAULT_EFFORT); otherwise the
         # exact ladder value low|medium|high|xhigh|max passed straight through to the SDK.
-        if _is_compact and resume_sid is None:
+        if _chat_gone:
+            _refused = _QueueRunRefused(_CHAT_GONE, "chat_not_found")
+        elif _is_compact and resume_sid is None:
             _refused = _no_compaction_session()     # gone since the check above: the engine is not called
         elif run_engine is None:
             raise RuntimeError(f"{_provider_for_run} engine unavailable")
@@ -17652,7 +17734,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
                 break
             etype = event.get("type")
             if _spec.is_default and etype != "error":
-                _claim_live_client(session_key, project["id"], _active_chat_id_for_run)
+                _claim_live_client(session_key, project["id"], _active_chat_id_for_run, ctx=ctx)
             # Spec-035 + bug-A fix: buffer every event in the live turn ring.
             # For tool events, buffer the already-formatted rich event (same shape as the SSE
             # payload) so that cold-open replay via GET /live produces identical rendering to
@@ -17890,7 +17972,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
 
         # spec-034 L2: board reconciler — schedule as background task (never blocks the response).
         _reconcile_fn = ctx.get("reconcile_board")
-        if _provider_for_run == "claude" and _reconcile_fn is not None and not _is_compact:
+        if (_provider_for_run == "claude" and _reconcile_fn is not None and not _is_compact
+                and _refused is None):
             _agent_reply = "\n".join(_chat_answer_parts).strip()
             asyncio.ensure_future(
                 _reconcile_fn(cwd=cwd, name=name, user_msg=prompt, agent_summary=_agent_reply,
@@ -18125,13 +18208,13 @@ async def api_project_rewind_conversation(req: web.Request) -> web.Response:
 
         # resume_session_at/resume_drops_turn/fork_session only take effect at CONNECT time,
         # and `resume` is deliberately excluded from the live-client fingerprint — an existing
-        # PERSISTENT_CLIENT=1 live client for this session_key would otherwise ignore the
-        # rewind entirely and keep talking on the old, unforked transcript. Evict unconditionally
-        # (a cheap no-op under the shipped PERSISTENT_CLIENT=0 default, where every turn already
-        # reconnects fresh).
+        # PERSISTENT_CLIENT=1 live client on this chat would otherwise keep the old, unforked
+        # transcript open. Another chat's client is left alone. (A cheap no-op under the shipped
+        # PERSISTENT_CLIENT=0 default, where every turn already reconnects fresh.)
         try:
             evict_fn = ctx.get("evict_live_client")
-            if evict_fn is not None:
+            if evict_fn is not None and _rotation_evicts(
+                    ctx, project["id"], session_key, chats_entry, (active_chat or {}).get("id")):
                 await evict_fn(session_key, ctx)
         except Exception as exc:
             print(f"[rewind-conversation] {session_key}: live-client eviction error: {exc!r}")
@@ -18367,7 +18450,8 @@ async def _adapter_rotation_source(ctx: dict, project: dict, spec: "providers.Pr
 
 async def _rotate_adapter_chat(ctx: dict, project: dict, session_key: str, do_handoff: bool,
                                chat: dict, spec: "providers.ProviderSpec", trigger: str,
-                               context_tokens: "int | None", other: bool = False) -> dict:
+                               context_tokens: "int | None", other: bool = False,
+                               evicts: bool = True) -> dict:
     """`_rotate_session_core` for a chat on an adapter provider. The caller holds the
     running sentinel and releases it. Returns the same result shapes as the Claude path.
 
@@ -18417,11 +18501,12 @@ async def _rotate_adapter_chat(ctx: dict, project: dict, session_key: str, do_ha
     stored = bool(text)
     print(f"[{spec.name}] rotate-done {session_key}: session {session_id[:8]} cleared, handoff={stored}")
 
-    if not other:   # project-wide state: a reset of a chat that is not the active one leaves it
+    if evicts and not other:   # the live client's work, when it is not another chat's
         _monitors_clear(session_key)
         _bg_continue_reset(session_key)
         _completion_wake_pending.pop(session_key, None)
         _completion_wake_deferred_since.pop(session_key, None)
+    if not other:
         _board_events_clear(session_key)
     try:
         _cw = ctx.get("context_warned")
@@ -18444,16 +18529,22 @@ async def _rotate_adapter_chat(ctx: dict, project: dict, session_key: str, do_ha
 
 def _rotation_evicts(ctx: dict, project_id: str, session_key: str, entry: dict,
                      chat_id: "str | None") -> bool:
-    """Whether resetting this chat ends the project's persistent Claude client. The active chat:
-    always. Another one: only if its turn is the one that last ran on that client."""
-    if not chat_id or chat_id == entry.get("active"):
+    """Whether resetting this chat (no id = the active one) ends the project's persistent Claude
+    client: yes when the client is on this chat, never when it is on another. A client of no known
+    chat ends with a reset of the active chat, or of the chat whose session it holds."""
+    target = chat_id or entry.get("active")
+    if target is None:
         return True
-    owner = _live_chat.get(session_key)
-    if owner:
-        return owner == (project_id, chat_id)
     live = (ctx.get("live_clients") or {}).get(session_key)
+    if live is None:
+        return target == entry.get("active")
+    owner = getattr(live, "chat_id", "") or (_live_chat.get(session_key) or (None, None))[1]
+    if owner:
+        return owner == target
+    if target == entry.get("active"):
+        return True
     meter = getattr(getattr(live, "client", None), "_cardloop_context", None)
-    chat = next((c for c in entry.get("chats", []) if c.get("id") == chat_id), {})
+    chat = next((c for c in entry.get("chats", []) if c.get("id") == target), {})
     return bool(chat.get("session_id")) and chat["session_id"] == getattr(meter, "session_id", None)
 
 
@@ -18553,7 +18644,8 @@ async def _rotate_session_core(ctx: dict, project: dict, session_key: str, do_ha
         if _rot_chat is not None and providers.is_adapter(_chat_provider(_rot_chat)):
             return await _rotate_adapter_chat(
                 ctx, project, session_key, do_handoff, _rot_chat,
-                providers.get(_chat_provider(_rot_chat)), trigger, context_tokens, other=_other)
+                providers.get(_chat_provider(_rot_chat)), trigger, context_tokens,
+                other=_other, evicts=_evicts)
 
         # spec-099 A4: the summarizer below is a cloud model. A chat (or project) pinned to the
         # local backend must not be shipped there by a button that says "wrap up"; a plain reset
@@ -18570,7 +18662,8 @@ async def _rotate_session_core(ctx: dict, project: dict, session_key: str, do_ha
             effective_sid = _layer1_sid or _active_chat_sid
 
         # Nothing to do when no active session exists in either layer
-        if effective_sid is None and (_other or session_key not in ctx.get("live_clients", {})):
+        if effective_sid is None and (_other or not _evicts
+                                      or session_key not in ctx.get("live_clients", {})):
             return {"ok": True, "reset": False, "reason": "no active session"}
 
         # spec-042: build handoff summary BEFORE clearing so we still have the session_id.

@@ -486,9 +486,10 @@ async def test_the_flat_session_answers_for_the_active_chat_only(aiohttp_client,
     fake_ctx["sessions"][SESSION_KEY] = "active-chats-session"
     _seed(fake_ctx, _chat(session_id="active-chats-session"), _chat(OTHER_CHAT))
     client = await aiohttp_client(app)
-    for chat_id in (OTHER_CHAT, "cccccc"):          # another tab, and a chat that does not exist
+    # another tab, and a chat that does not exist (404 before any provider's own refusal)
+    for chat_id, status in ((OTHER_CHAT, 409), ("cccccc", 404)):
         resp = await _send(client, fake_ctx, "/compact", chat_id=chat_id)
-        assert resp.status == 409, chat_id
+        assert resp.status == status, chat_id
     _nothing_started(fake_ctx, log)
 
 
