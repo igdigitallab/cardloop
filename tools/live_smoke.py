@@ -24,11 +24,15 @@ dir) and checks, against what the CLI wrote to its own transcript:
                     measured (not the CLI's `postTokens`, which leaves out instructions, tools
                     and memory); the reloaded divider shows the live numbers; and the next
                     request is within 15 % of the size reported (spec-102 A4)
-  7. codex          only with --codex: one short real Codex thread the same way (turn,
+  7. chats          two chats of one project share one live client: while the first one's
+                    sub-agent works, the second one's message waits and says why; the first
+                    chat answers its sub-agent before the client is taken; the second is
+                    answered in its own conversation
+  8. codex          only with --codex: one short real Codex thread the same way (turn,
                     `/compact`, a question that needs the summary)
 
 It never touches the real cockpit's data or service. What it shares with it is the
-subscription login the CLI uses, so it spends a few model turns (six requests of ~40K
+subscription login the CLI uses, so it spends a few model turns (nine requests of ~40K
 context, one compaction and one small turn after it, about 6 minutes). --codex adds two small
 turns and a compaction on the Codex subscription; its thread stays in the operator's Codex
 home. The scratch session's own Claude transcripts are removed at the end.
@@ -37,6 +41,7 @@ Exit codes: 0 all checks passed (a check the run could not exercise is reported 
             1 a check failed, 2 the private cockpit did not start.
 
 Run:  venv/bin/python tools/live_smoke.py [--model opus] [--effort high] [--codex] [--keep]
+      [--only main|chats|codex] runs one part (main = 1-6).
       The private cockpit runs on the interpreter that runs this script when that is a
       virtualenv (so a candidate venv can be smoked before it replaces venv/), else on venv/.
       Opus 5.6 writes its progress notes as plain text, so check 2 is a SKIP on it; pass
@@ -299,6 +304,49 @@ async def _divider(c: Cockpit, chat_query: str = "") -> "tuple[dict, dict | None
     return hist, next((m for m in reversed(hist.get("messages") or []) if m.get("role") == "compact"), None)
 
 
+async def _two_chat_checks(c: Cockpit) -> "list[tuple[str, str, str]]":
+    out: "list[tuple[str, str, str]]" = []
+
+    def add(name: str, ok: bool, detail: str = "") -> None:
+        out.append(("chats: " + name, "PASS" if ok else "FAIL", detail))
+
+    def says(history: dict) -> "list[dict]":
+        return [m for m in history.get("messages") or [] if m.get("role") == "assistant" and (m.get("text") or "").strip()]
+
+    api = f"/api/projects/{PROJECT_ID}"
+    first = (await c.get(f"{api}/chats")).get("active")
+    async with c.http.post(f"{c.base}{api}/chats", json={"name": "second"}) as r:
+        second = (await r.json()).get("id")
+    ev = await c.turn(
+        "Start ONE sub-agent of type quick in the background (run_in_background: true) with exactly this prompt: "
+        "'Run the Bash command `sleep 15` once, then reply with the single word pong.' Do not wait for it. End your "
+        "turn right away with the single word WAITING. When it finishes, reply with the single word HERON.",
+        chat_id=first)
+    why = _failed(ev)
+    add("the first one leaves a sub-agent running", not why, why)
+    ev = await c.turn("Which bird has been named in this conversation so far, by you or by me? If none, reply with "
+                      "the single word NONE.", chat_id=second)
+    ack = next((e for e in ev if e.get("type") == "queued"), {})
+    add("the second one waits and says why", "background task" in (ack.get("reason") or ""), f"got {str(ev)[:200]}")
+    theirs: dict = {}
+    deadline = time.time() + 150
+    while time.time() < deadline and not says(theirs):
+        await asyncio.sleep(2)
+        theirs = await c.get(f"{api}/session-history?chat_id={second}&limit=20")
+    ours = await c.get(f"{api}/session-history?chat_id={first}&limit=20")
+    heron = next((m for m in reversed(says(ours)) if "HERON" in m["text"].upper()), None)
+    asked = next((m for m in theirs.get("messages") or [] if m.get("role") == "user"), None)
+    add("the first one's answer to its sub-agent was not cut off", heron is not None,
+        f"it said {[m['text'][:40] for m in says(ours)[-3:]]}")
+    add("that answer came before the second one took the client",
+        bool(heron and asked and heron.get("ts") and asked.get("ts") and heron["ts"] <= asked["ts"]),
+        f"answered at {(heron or {}).get('ts')}, taken at {(asked or {}).get('ts')}")
+    said = " ".join(m["text"] for m in says(theirs))
+    add("the second one is answered in its own conversation", "NONE" in said.upper() and "HERON" not in said.upper(),
+        f"text {said[:80]!r}")
+    return out
+
+
 async def _codex_checks(c: Cockpit) -> "list[tuple[str, str, str]]":
     out: "list[tuple[str, str, str]]" = []
 
@@ -499,7 +547,7 @@ async def _run(args) -> int:
 
     def start() -> None:
         procs.append(subprocess.Popen([str(py if py.exists() else sys.executable), str(app / "bot.py")],
-                                      cwd=str(app), env=_child_env(port, password, work, codex=args.codex),
+                                      cwd=str(app), env=_child_env(port, password, work, codex=args.codex or args.only == "codex"),
                                       stdout=log_f, stderr=subprocess.STDOUT))
 
     def stop() -> None:
@@ -543,8 +591,11 @@ async def _run(args) -> int:
                 print(why)
                 return 2
             cockpit = Cockpit(http, base, log_path, args.effort)
-            results = await _checks(cockpit, proj, restart)
-            if args.codex:
+            if args.only in (None, "main"):
+                results = await _checks(cockpit, proj, restart)
+            if args.only in (None, "chats"):
+                results += await _two_chat_checks(cockpit)
+            if args.codex or args.only == "codex":
                 results += await _codex_checks(cockpit)
     finally:
         stop()
@@ -576,6 +627,7 @@ def main() -> int:
     ap.add_argument("--model", default="opus", help="model alias of the main agent (default: opus)")
     ap.add_argument("--effort", default="high", help="effort of every turn (default: high)")
     ap.add_argument("--codex", action="store_true", help="also compact one short real Codex thread")
+    ap.add_argument("--only", choices=("main", "chats", "codex"), help="run one part (main = the checks 1-6)")
     ap.add_argument("--keep", action="store_true", help="keep the temp dir and the scratch transcripts")
     return asyncio.run(_run(ap.parse_args()))
 

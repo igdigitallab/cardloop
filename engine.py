@@ -3260,15 +3260,15 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
     def _close_run(error: "str | None" = None, cancelled: bool = False) -> None:
         nonlocal bg_open, moved
         _emit(meter.compaction_failed(error, cancelled))
-        entry.own_turn = False
         if moved and bg_open:
             _emit(meter.event())
         if bg_open and _bg_run_cb:
             try:
+                entry.own_turn = False      # before "end": it lets the next message go
                 _bg_run_cb(session_key, "end")
             except Exception:
                 pass
-        bg_open = moved = False
+        entry.own_turn = bg_open = moved = False
 
     def _own_turn_began() -> None:
         entry.own_turn, entry.turn_due = True, 0.0

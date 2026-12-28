@@ -139,8 +139,9 @@ class _Client:
                 SystemMessage(subtype="status", data={"status": "requesting"}))
 
     def answers(self, text):
+        # a grown context: the meter's last event goes out as the run is being closed
         return (AssistantMessage(content=[TextBlock(text=text)], model="claude-opus-5-5",
-                                 usage={"input_tokens": 1000}, parent_tool_use_id=None),
+                                 usage={"input_tokens": 2000}, parent_tool_use_id=None),
                 ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
                               num_turns=1, session_id=self.session))
 
