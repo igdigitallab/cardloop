@@ -7,6 +7,10 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Added — local MCP servers in Codex chats
+- `CODEX_MCP_SERVERS=mail,phone` gives Codex chats and cards the named local MCP servers of your Claude config.
+  Until now a Codex chat had none and nothing said so. Unset = none, as before.
+
 ### Changed — one context meter and one compaction for every engine
 - Claude, Codex, Grok and local chats show the same meter (`221K / 258K · 86%`), with a notch where the
   engine compacts by itself. Press it for what is free, the part compaction cannot remove, the prompt cache,

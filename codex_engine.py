@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import AsyncGenerator, Iterable
 
+import accounts
 import adapter_env
 import codex_accounts
 import context_meter
@@ -39,6 +40,8 @@ _COMPACT_START_TIMEOUT_SEC = 60.0          # for the turn to open; the compactio
 _CHILD_FLUSH_SEC = 3.0                     # how often a silent parent turn still reports its sub-agents
 _CHILD_STEP_TOKENS = 1000                  # a sub-agent row is updated when its size moved by more
 _LEDGER_MAX_LINE = 64 * 1024               # one turn's row, its compactions included
+_MCP_START_TIMEOUT_SEC = 30
+_MCP_TOOL_TIMEOUT_SEC = 180                # Codex's own limit is a minute, and a tool may be waiting for a person
 
 
 def _configured_extra_models() -> list[str]:
@@ -116,6 +119,35 @@ def _codex_config(env: "dict | None", account: "str | None" = None):
     merged = {k: v for k, v in adapter_env.with_tools_on_path(env).items()
               if isinstance(v, str) and k not in _ENV_DROP_NAMES}
     return CodexConfig(env={**merged, **home}, config_overrides=_SHELL_ENV_OVERRIDES)
+
+
+def _mcp_servers() -> "dict[str, dict]":
+    """The MCP servers a Codex chat gets: those CODEX_MCP_SERVERS names, taken from the operator's Claude config.
+    Handed over per thread on purpose: every `codex exec` on this host reads ~/.codex/config.toml, and a background
+    script must not inherit a phone or a mailbox. Local servers only: the remote ones sign in with the Claude CLI's
+    own tokens, which Codex cannot use."""
+    names = [name.strip() for name in os.getenv("CODEX_MCP_SERVERS", "").split(",") if name.strip()]
+    if not names:
+        return {}
+    try:
+        known = json.loads(accounts._main_state_file().read_text(encoding="utf-8"))["mcpServers"]
+    except Exception as exc:
+        print(f"[codex] CODEX_MCP_SERVERS is set, but the Claude config lists no MCP servers: {exc!r}")
+        return {}
+    out: "dict[str, dict]" = {}
+    for name in names:
+        server = known.get(name) if isinstance(known, dict) else None
+        if not isinstance(server, dict) or not isinstance(server.get("command"), str):
+            print(f"[codex] MCP server {name!r} is not a local server of the Claude config: skipped")
+            continue
+        out[name] = {
+            "command": server["command"], "args": [str(a) for a in server.get("args") or []],
+            "env": {str(k): str(v) for k, v in (server.get("env") or {}).items()},
+            "startup_timeout_sec": _MCP_START_TIMEOUT_SEC, "tool_timeout_sec": _MCP_TOOL_TIMEOUT_SEC,
+            # The turn already runs with full access and no one to ask: a tool marked destructive would only be refused.
+            "default_tools_approval_mode": "approve",
+        }
+    return out
 
 
 def client(env: "dict | None" = None, account: "str | None" = None):
@@ -922,10 +954,15 @@ async def run_codex_engine(
             "model": selected_model,
             "sandbox": sandbox,
         }
+        # Per thread and per process: the operator's config.toml is never written.
+        config: dict = {}
         if early_compact:
-            # Per thread and per process: the operator's config.toml is never written.
-            thread_kwargs["config"] = {
-                "model_post_turn_compact_threshold_percent": context_meter.CODEX_EARLY_PERCENT}
+            config["model_post_turn_compact_threshold_percent"] = context_meter.CODEX_EARLY_PERCENT
+        servers = {} if plan_mode else _mcp_servers()      # a planning turn changes nothing outside either
+        if servers:
+            config["mcp_servers"] = servers
+        if config:
+            thread_kwargs["config"] = config
         if resume_thread_id:
             thread = await codex.thread_resume(resume_thread_id, **thread_kwargs)
         else:

@@ -648,6 +648,37 @@ async def test_early_compact_is_a_thread_setting_on_start_and_resume(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_a_chat_gets_the_named_local_mcp_servers_and_nothing_else(monkeypatch, tmp_path, capsys):
+    state = tmp_path / "claude.json"
+    state.write_text(json.dumps({"mcpServers": {
+        "phone": {"type": "stdio", "command": "/venv/python", "args": ["phone.py"], "env": {"PHONE_NAME": "Pixel"}},
+        "mail": {"command": "/venv/python", "args": ["mail.py"]},
+        "webmail": {"type": "http", "url": "https://mail.example/mcp"}}}))
+    monkeypatch.setattr(codex_engine.accounts, "_main_state_file", lambda: state)
+
+    async def config(**kwargs):
+        fake = _Codex([_done()])
+        _wire(monkeypatch, fake)
+        await _events(tmp_path, "go", **kwargs)
+        return (fake.resumed if kwargs.get("resume", "t1") else fake.started).get("config")
+
+    monkeypatch.delenv("CODEX_MCP_SERVERS", raising=False)
+    assert await config() is None, "an install that names none runs exactly as before"
+    monkeypatch.setenv("CODEX_MCP_SERVERS", " phone, webmail ,gone")
+    for resume in (None, "t1"):
+        assert await config(resume=resume) == {"mcp_servers": {"phone": {
+            "command": "/venv/python", "args": ["phone.py"], "env": {"PHONE_NAME": "Pixel"}, "startup_timeout_sec": 30,
+            "tool_timeout_sec": 180, "default_tools_approval_mode": "approve"}}}
+    said = capsys.readouterr().out
+    assert "'webmail'" in said and "'gone'" in said and "'mail'" not in said
+    both = await config(early_compact=True)
+    assert both["model_post_turn_compact_threshold_percent"] == 80 and list(both["mcp_servers"]) == ["phone"]
+    assert await config(plan_mode=True) is None, "a planning turn cannot press anything"
+    state.write_text("not json")
+    assert await config() is None and "lists no MCP servers" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
 async def test_a_missing_sdk_piece_is_a_readable_refusal_not_a_message_to_the_model():
     with pytest.raises(codex_engine.CodexUnavailableError, match="cannot compact"):
         await codex_engine._start_compaction(SimpleNamespace(_client=SimpleNamespace()), "t1")
