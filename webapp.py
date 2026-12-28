@@ -14922,7 +14922,8 @@ def _history_reading(data_dir, provider: str, session_id: "str | None", model: "
 
 def _claude_compact_rows(messages: "list[dict]", stats: dict, data_dir, session_id: str,
                          fixed: "int | None") -> "list[dict]":
-    """Give the `compact` rows of a Claude page their trigger, sizes and duration (spec-102 §4.5).
+    """Give the `compact` rows of a Claude page their trigger, sizes and duration (spec-102 §4.5),
+    as the transcript tells them; `_apply_recorded_compactions` then puts what was shown live on top.
 
     The size after is the first request after the compaction; with none yet, the size stored for it,
     else the CLI's `postTokens` plus the fixed part, marked as an estimate."""
@@ -14956,37 +14957,64 @@ def _claude_compact_rows(messages: "list[dict]", stats: dict, data_dir, session_
     return out
 
 
-def _early_compaction_ids(session_key: str) -> "set[str]":
-    """Rows the timeline records as compacted early: the engine's own files call them manual."""
-    ids: "set[str]" = set()
+# What a `session_compacted` timeline row says about a compaction, and what each value may be.
+_RECORDED_COMPACTION = {
+    "trigger": lambda v: v in ("auto", "manual", "early"),
+    "pre_tokens": lambda v: v is None or type(v) is int,
+    "post_tokens": lambda v: v is None or type(v) is int,
+    "post_approx": lambda v: type(v) is bool,
+    "duration_ms": lambda v: v is None or type(v) is int,
+}
+
+
+def _compact_ids(messages: "list[dict]") -> "set[str]":
+    return {m["uuid"] for m in messages
+            if m.get("role") == "compact" and isinstance(m.get("uuid"), str)}
+
+
+def _recorded_compactions(session_key: str, ids: "set[str]") -> "dict[str, dict]":
+    """item_id -> the timeline row of that compaction, for the ids asked about. Blocking IO."""
+    found: "dict[str, dict]" = {}
     path = _timeline_path(session_key)
     if path is None:
-        return ids
-    for part in (path.with_suffix(".jsonl.1"), path):
+        return found
+    for part in (path.with_suffix(".jsonl.1"), path):      # oldest first: a later row wins
         try:
             with open(part, "rb") as f:
                 for line in f:
-                    if b'"session_compacted"' not in line or b'"early"' not in line:
+                    if b'"session_compacted"' not in line:  # cheap: most lines are tool events
                         continue
                     try:
                         row = json.loads(line)
                     except ValueError:
                         continue
-                    if row.get("trigger") == "early" and isinstance(row.get("item_id"), str):
-                        ids.add(row["item_id"])
+                    if (isinstance(row, dict) and row.get("kind") == "session_compacted"
+                            and isinstance(row.get("item_id"), str) and row["item_id"] in ids):
+                        found[row["item_id"]] = row
         except OSError:
             continue
-    return ids
+    return found
 
 
-def _label_early_rows(messages: "list[dict]", session_key: str) -> "list[dict]":
-    """A compaction the cockpit queued itself reads `early` after a reload too, as it did live."""
-    if not any(m.get("role") == "compact" and m.get("trigger") == "manual" for m in messages):
+def _apply_recorded_compactions(messages: "list[dict]", session_key: str) -> "list[dict]":
+    """A `compact` row reads after a reload as it did live (spec-102 §4.5).
+
+    The engine's own files can say otherwise: a later request is a larger "size after", and a
+    compaction the cockpit queued itself looks manual there. A value the timeline row does not
+    carry, and a compaction it does not know (made in a terminal, or trimmed away), stay as the
+    reader found them. Blocking IO; nothing is read for a page without a `compact` row."""
+    ids = _compact_ids(messages)
+    if not ids:
         return messages
-    early = _early_compaction_ids(session_key)
-    return [{**m, "trigger": "early"}
-            if m.get("role") == "compact" and m.get("trigger") == "manual" and m.get("uuid") in early
-            else m for m in messages]
+    recorded = _recorded_compactions(session_key, ids)
+    out: "list[dict]" = []
+    for message in messages:
+        row = recorded.get(message.get("uuid")) if message.get("role") == "compact" else None
+        if row:
+            message = {**message, **{key: row[key] for key, valid in _RECORDED_COMPACTION.items()
+                                     if key in row and valid(row[key])}}
+        out.append(message)
+    return out
 
 
 async def api_project_session_history(req: web.Request) -> web.Response:
@@ -15023,8 +15051,13 @@ async def api_project_session_history(req: web.Request) -> web.Response:
     before, since = _int_arg("before"), _int_arg("since")
     limit = min(max(_int_arg("limit") or 100, 1), _HISTORY_PAGE_MAX)
 
-    def _adapter_page(provider: str, sid: "str | None", messages: list[dict], created=None) -> dict:
+    session_key = (project.get("session_key") or project.get("tg_thread", ""))
+
+    async def _adapter_page(provider: str, sid: "str | None", messages: list[dict],
+                            created=None) -> dict:
         page = _page_messages(messages, limit, around_uuid, around_ts, before, since)
+        if _compact_ids(page):
+            page = await asyncio.to_thread(_apply_recorded_compactions, page, session_key)
         result = {"messages": page}
         if not page or page[0]["idx"] == 0:
             prev = _adapter_predecessor(ctx, project["cwd"], active_chat, provider, sid, created)
@@ -15053,7 +15086,7 @@ async def api_project_session_history(req: web.Request) -> web.Response:
             reading = await asyncio.to_thread(
                 _history_reading, ctx.get("DATA"), "grok", None, model, False)
             return web.json_response({
-                **_adapter_page("grok", None, []), "session_id": None, "grok_session_id": None,
+                **await _adapter_page("grok", None, []), "session_id": None, "grok_session_id": None,
                 "provider": "grok", **reading,
             })
         try:
@@ -15065,10 +15098,8 @@ async def api_project_session_history(req: web.Request) -> web.Response:
             return web.json_response({"error": f"Grok history unavailable: {exc}"}, status=502)
         reading = await asyncio.to_thread(
             _history_reading, ctx.get("DATA"), "grok", grok_sid, model, False, info)
-        messages = await asyncio.to_thread(
-            _label_early_rows, messages, project.get("session_key") or project.get("tg_thread", ""))
         return web.json_response({
-            **_adapter_page("grok", grok_sid, messages), "session_id": None,
+            **await _adapter_page("grok", grok_sid, messages), "session_id": None,
             "grok_session_id": grok_sid, "provider": "grok", **reading,
             # which file the rows came from: ids and positions compare only within one
             **({"feed_id": info["feed_id"]} if info.get("feed_id") else {}),
@@ -15081,7 +15112,7 @@ async def api_project_session_history(req: web.Request) -> web.Response:
             reading = await asyncio.to_thread(
                 _history_reading, ctx.get("DATA"), "codex", None, model, False)
             return web.json_response({
-                **_adapter_page("codex", None, []), "session_id": None, "codex_thread_id": None,
+                **await _adapter_page("codex", None, []), "session_id": None, "codex_thread_id": None,
                 "provider": "codex", **reading,
             })
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", thread_id):
@@ -15093,7 +15124,7 @@ async def api_project_session_history(req: web.Request) -> web.Response:
             thread = payload.get("thread") or {}
             readings = await asyncio.to_thread(_codex.thread_contexts, {thread_id: thread}, ctx.get("DATA"))
             return web.json_response({
-                **_adapter_page("codex", thread_id, messages, thread.get("createdAt")), "session_id": None,
+                **await _adapter_page("codex", thread_id, messages, thread.get("createdAt")), "session_id": None,
                 "codex_thread_id": thread_id, "provider": "codex",
                 **readings[thread_id],
                 "last_cache_hit_pct": None,
@@ -15105,7 +15136,6 @@ async def api_project_session_history(req: web.Request) -> web.Response:
     # chat from chats.json (spec-037 source of truth), then the legacy ctx["sessions"] mirror.
     # Reading legacy-only returned EMPTY history for any project whose mirror was stale (a run
     # then a restart) even though chats.json + the transcript were intact — history "vanished".
-    session_key = (project.get("session_key") or project.get("tg_thread", ""))
     # A reset or switch to a fresh Claude session is authoritative even if the flat
     # mirror still points at an older chat.
     _mark = (active_chat or {}).get("rotated_from")
@@ -15146,7 +15176,7 @@ async def api_project_session_history(req: web.Request) -> web.Response:
         stats = _transcript_stats.stats(jsonl)
         reading = _history_reading(data_dir, "claude", sid, model, local, stats)
         msgs = _claude_compact_rows(msgs, stats, data_dir, sid, reading["context_fixed"])
-        msgs = _label_early_rows(msgs, session_key)
+        msgs = _apply_recorded_compactions(msgs, session_key)
         return _session_last_turn(jsonl), msgs, prev, reading, stats["cache_ttl_sec"]
 
     (_, last_turn_at_ms, last_cache_hit_pct), messages, prev_session, reading, cache_ttl = \
@@ -18929,6 +18959,7 @@ def _note_compaction(ctx: dict, session_key: str, provider: str, event: dict) ->
         _timeline_append(session_key, {
             "kind": "session_compacted", "provider": provider, "trigger": trigger,
             "pre_tokens": event.get("pre_tokens"), "post_tokens": event.get("post_tokens"),
+            "post_approx": bool(event.get("post_approx")),
             "duration_ms": event.get("duration_ms"), "item_id": event.get("item_id")})
         _context_warn_rearm(ctx, session_key)
     except Exception as exc:  # noqa: BLE001 - bookkeeping must not end a turn

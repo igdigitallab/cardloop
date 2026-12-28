@@ -439,6 +439,106 @@ async def test_an_early_compaction_still_reads_early_after_a_reload(
     assert _compact_row(await _history(client, fake_ctx))["trigger"] == "early"
 
 
+# ═════════════════════════ a row reads the same after a reload ═════════════════════════
+
+
+ROW_KEYS = ("trigger", "pre_tokens", "post_tokens", "post_approx", "duration_ms")
+
+
+def _noted(ctx, provider="claude", **event):
+    """What an engine reports when a compaction finishes: the event the live feed showed."""
+    _webapp._register_note_compaction(ctx)
+    event = {"type": "compact", "trigger": "manual", "pre_tokens": 612_000, "post_tokens": 37_000,
+             "post_approx": False, "duration_ms": 62_000, "item_id": "s1", **event}
+    ctx["note_compaction"](SESSION_KEY, provider, event)
+    return {k: event[k] for k in ROW_KEYS}
+
+
+def _shown(row):
+    return {k: row[k] for k in ROW_KEYS}
+
+
+@pytest.mark.parametrize("live", [{}, {"post_approx": True, "trigger": "auto"}, {"post_tokens": None}],
+                         ids=["measured", "estimate", "unknown size"])
+async def test_a_claude_row_keeps_the_numbers_it_showed_live(
+        aiohttp_client, fake_ctx, app, tmp_path, timeline, live):
+    _seed(fake_ctx, _chat(session_id=SID))
+    # the next answer's request is larger than what was measured at the boundary
+    _transcript(tmp_path, _assistant(612_000, _iso(-120)), _boundary(_iso(-90)), _summary(_iso(-90)),
+                _assistant(39_000, _iso(-60), uuid="a2"))
+    shown = _noted(fake_ctx, **live)
+    client = await aiohttp_client(app)
+    body = await _history(client, fake_ctx)
+    assert _shown(_compact_row(body)) == shown
+    assert body["context_tokens"] == 39_000          # the meter is the latest request, not the row
+
+
+async def test_a_compaction_the_timeline_does_not_know_reads_the_transcript(
+        aiohttp_client, fake_ctx, app, tmp_path, timeline):
+    _seed(fake_ctx, _chat(session_id=SID))
+    _transcript(tmp_path, _assistant(612_000, _iso(-120)), _boundary(_iso(-90)), _summary(_iso(-90)),
+                _assistant(39_000, _iso(-60), uuid="a2"))
+    _noted(fake_ctx, item_id="another-compaction")
+    client = await aiohttp_client(app)
+    assert _shown(_compact_row(await _history(client, fake_ctx))) == {
+        "trigger": "manual", "pre_tokens": 612_000, "post_tokens": 39_000, "post_approx": False,
+        "duration_ms": 61_000}
+
+
+async def test_a_record_in_the_rotated_timeline_is_found_and_a_newer_one_wins(
+        aiohttp_client, fake_ctx, app, tmp_path, timeline):
+    _seed(fake_ctx, _chat(session_id=SID))
+    _transcript(tmp_path, _assistant(612_000, _iso(-120)), _boundary(_iso(-90)), _summary(_iso(-90)))
+    shown = _noted(fake_ctx)
+    path = _webapp._timeline_path(SESSION_KEY)
+    path.rename(path.with_suffix(".jsonl.1"))
+    client = await aiohttp_client(app)
+    assert _shown(_compact_row(await _history(client, fake_ctx))) == shown
+    newer = _noted(fake_ctx, post_tokens=38_000)
+    assert _shown(_compact_row(await _history(client, fake_ctx))) == newer
+
+
+async def test_a_codex_row_keeps_the_numbers_it_showed_live(
+        aiohttp_client, fake_ctx, app, timeline, codex_on, monkeypatch):
+    _seed(fake_ctx, _chat(provider="codex", codex_thread_id="thread-ctx12345"))
+
+    async def read_thread(tid):
+        return {"thread": {"tokenUsage": {"last": {"totalTokens": 30_000}, "modelContextWindow": 258_400},
+                           "turns": [{"items": [{"type": "contextCompaction", "id": "item-1",
+                                                 "startedAtMs": 1_000, "completedAtMs": 95_000}]}]}}
+
+    monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
+    shown = _noted(fake_ctx, "codex", item_id="item-1", trigger="early", pre_tokens=245_000,
+                   post_tokens=24_000, duration_ms=93_000)          # no ledger line at all
+    client = await aiohttp_client(app)
+    assert _shown(_compact_row(await _history(client, fake_ctx))) == shown
+
+
+async def test_a_grok_row_keeps_the_numbers_it_showed_live(
+        aiohttp_client, fake_ctx, app, timeline, grok_on, grok_rows):
+    _seed(fake_ctx, _chat(provider="grok", grok_session_id="g-1"))
+    shown = _noted(fake_ctx, "grok", item_id="ev@1", trigger="auto", pre_tokens=209_000,
+                   post_tokens=7_600, post_approx=True, duration_ms=74_111)
+    client = await aiohttp_client(app)
+    assert _shown(_compact_row(await _history(client, fake_ctx))) == shown
+
+
+async def test_a_page_without_a_compact_row_never_reads_the_timeline(
+        aiohttp_client, fake_ctx, app, tmp_path, grok_on, grok_rows, monkeypatch):
+    def scan(session_key, ids):
+        raise AssertionError("the timeline was scanned")
+
+    monkeypatch.setattr(_webapp, "_recorded_compactions", scan)
+    _seed(fake_ctx, _chat(session_id=SID), _chat(OTHER_CHAT, provider="grok", grok_session_id="g-1"))
+    _transcript(tmp_path, _assistant(90_000, _iso(-60)))
+    client = await aiohttp_client(app)
+    await _history(client, fake_ctx)
+    # the compaction exists but sits above the page asked for
+    grok_rows.append({"role": "assistant", "text": "later", "tools": [], "uuid": "a9"})
+    body = await _history(client, fake_ctx, f"?chat_id={OTHER_CHAT}&limit=1")
+    assert [m["role"] for m in body["messages"]] == ["assistant"]
+
+
 async def test_the_session_list_shows_the_stored_grok_size(
         aiohttp_client, fake_ctx, app, grok_on, monkeypatch):
     _seed(fake_ctx, _chat(provider="grok", grok_session_id="g-1"))
@@ -1209,15 +1309,15 @@ async def test_the_grok_history_scans_the_timeline_off_the_event_loop(
         aiohttp_client, fake_ctx, app, grok_rows, monkeypatch):
     on_loop: list = []
 
-    def scan(session_key):
+    def scan(session_key, ids):
         try:
             asyncio.get_running_loop()
             on_loop.append(True)
         except RuntimeError:
             on_loop.append(False)
-        return {"ev@1"}
+        return {i: {"trigger": "early"} for i in ids}
 
-    monkeypatch.setattr(_webapp, "_early_compaction_ids", scan)
+    monkeypatch.setattr(_webapp, "_recorded_compactions", scan)
     _seed(fake_ctx, _chat(provider="grok", grok_session_id=GROK_SID))
     client = await aiohttp_client(app)
     body = await _history(client, fake_ctx)

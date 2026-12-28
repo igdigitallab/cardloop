@@ -35,8 +35,12 @@ export function CompactRow({ info, summary, when, renderSummary }: CompactRowPro
       <div className={`chat-session-break chat-compact-row ctx-row-${status}`}
            data-testid="compact-row" data-status={status}>
         <div className="chat-session-break-body">
-          <span>{failureText(info)}</span>
-          {when && <span>{when}</span>}
+          {/* One run of text: the time follows the last word, also when a long error wraps. The
+              no-break space keeps it from ending up alone on a line. */}
+          <span>
+            <span className="ctx-outcome-text">{failureText(info)}</span>
+            {when && <>{'\u00a0'}<span className="ctx-outcome-time">{when}</span></>}
+          </span>
         </div>
       </div>
     )
