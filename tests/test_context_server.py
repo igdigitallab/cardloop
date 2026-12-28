@@ -820,6 +820,19 @@ async def test_a_deferred_run_claims_the_client_for_the_chat_of_the_session_it_r
     assert _webapp._live_chat[SESSION_KEY] == (PROJECT_ID, OTHER_CHAT)
 
 
+def test_an_unreadable_chat_file_never_ends_a_run(fake_ctx, bus, monkeypatch):
+    def broken(ctx):
+        raise KeyError("DATA")
+
+    monkeypatch.setattr(_webapp, "_WEBAPP_CTX", fake_ctx)
+    monkeypatch.setattr(_webapp, "_load_chats", broken)
+    assert _webapp._chat_holding(fake_ctx, SID) == (None, None)
+    _webapp._claim_live_client(SESSION_KEY, PROJECT_ID, CHAT_ID)
+    _webapp._bg_run_event(SESSION_KEY, "start")
+    _webapp._bg_run_event(SESSION_KEY, "end")
+    assert [e["kind"] for e in _bg_events(bus)] == ["run_start", "run_end"]
+
+
 async def test_a_turn_that_only_failed_does_not_take_the_client_over(aiohttp_client, fake_ctx, app):
     _webapp._claim_live_client(SESSION_KEY, PROJECT_ID, CHAT_ID)
     fake_ctx["run_engine"] = _engine([], {"type": "error", "exc": RuntimeError("could not connect")})

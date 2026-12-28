@@ -845,19 +845,28 @@ def _claim_live_client(session_key: str, project_id: "str | None", chat_id: "str
 
 
 def _chat_holding(ctx: dict, session_id: "str | None") -> "tuple[str | None, str | None]":
-    """(project id, chat id) of the chat that continues this Claude session, else (None, None)."""
-    if session_id:
-        for project_id, entry in _load_chats(ctx).items():
-            for chat in entry.get("chats", []):
-                if chat.get("session_id") == session_id:
-                    return project_id, chat.get("id")
+    """(project id, chat id) of the chat that continues this Claude session, else (None, None).
+    Bookkeeping: it must never end a run, so a lookup that fails is "unknown"."""
+    try:
+        if session_id:
+            for project_id, entry in _load_chats(ctx).items():
+                for chat in entry.get("chats", []):
+                    if chat.get("session_id") == session_id:
+                        return project_id, chat.get("id")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[chats] could not look up a session's chat: {exc!r}")
     return None, None
 
 
 def _owner_session(ctx: dict, owner: tuple) -> "str | None":
-    project_id, chat_id = owner
-    chats = (_load_chats(ctx).get(project_id) or {}).get("chats", [])
-    return next((c.get("session_id") for c in chats if c.get("id") == chat_id), None)
+    """The session the owning chat continues, or None. Never raises: a run_end depends on it."""
+    try:
+        project_id, chat_id = owner
+        chats = (_load_chats(ctx).get(project_id) or {}).get("chats", [])
+        return next((c.get("session_id") for c in chats if c.get("id") == chat_id), None)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[chats] could not read a chat's session: {exc!r}")
+        return None
 
 
 def _live_client_context(session_key: str) -> "tuple[str | None, str | None, bool]":

@@ -40,6 +40,7 @@ def _isolate(tmp_path, monkeypatch):
     _webapp._CHAT_QUEUE.clear()
     monkeypatch.setattr(_webapp, "_CHAT_QUEUE_FILE", tmp_path / "chat-queue.json")
     _webapp._live_turns.pop(SK, None)
+    _webapp._live_chat.clear()      # left by whatever test file ran before
     monkeypatch.setattr(_webapp, "_TIMELINE_DATA_DIR", None)
     monkeypatch.setattr(_webapp, "_TIMELINE_TOPICS", None)
     yield
@@ -48,6 +49,8 @@ def _isolate(tmp_path, monkeypatch):
     _webapp._bg_run_ids.clear()
     _webapp._bg_run_started.clear()
     _webapp._bg_run_buffered.clear()
+    _webapp._live_chat.clear()      # spec-102: whose turn last ran on the persistent client
+    _webapp._bg_run_chat.clear()
     _webapp._live_turns.pop(SK, None)
     engine._CURRENT_RUN.clear()
 
