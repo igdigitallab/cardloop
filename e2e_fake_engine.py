@@ -282,9 +282,11 @@ async def run_engine(
     previous = _SIZE.get(sid)
     # a turn adds 3K, except the first one after a compaction: history reads the size after a
     # compaction off that request, and it must be the number the live event showed
-    grows = 0 if sid in _JUST_COMPACTED or context_meter.is_compact_command(prompt) else _TURN_TOKENS
+    command = context_meter.is_compact_command(prompt)      # makes no request of its own
+    grows = 0 if command or sid in _JUST_COMPACTED else _TURN_TOKENS
     _SIZE[sid] = previous + grows if previous else _FIRST_TOKENS
-    _JUST_COMPACTED.discard(sid)
+    if not command:
+        _JUST_COMPACTED.discard(sid)
     said = False
     async for event in _script(
             project_name, cwd, prompt, session_key, model, system_prompt, env, sid, agents,

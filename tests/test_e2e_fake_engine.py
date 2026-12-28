@@ -259,6 +259,8 @@ async def test_the_first_turn_after_a_compaction_is_the_compacted_size(tmp_path,
     big, path = await _scripted(tmp_path, monkeypatch, "e2e:bigctx", ctx=ctx)
     sid = big[-1]["session_id"]
     await _scripted(tmp_path, monkeypatch, "/compact", resume_session_id=sid, ctx=ctx)
+    # a failed `/compact` makes no request, so the next one is still the first after the compaction
+    await _scripted(tmp_path, monkeypatch, "/compact e2e:compactfail", resume_session_id=sid, ctx=ctx)
     after, _ = await _scripted(tmp_path, monkeypatch, "e2e:autocompact", resume_session_id=sid, ctx=ctx)
     assert after[0]["context_tokens"] == 72_000
     assert [c["post_real"] for c in transcript_stats.stats(path)["compactions"]] == [72_000, 72_000]
