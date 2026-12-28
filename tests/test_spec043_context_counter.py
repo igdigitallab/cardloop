@@ -134,8 +134,8 @@ async def test_no_usage_turn_does_not_carry_stale_value(tmp_path):
     Turn 2: NO usage on AssistantMessage (usage=None).
 
     After turn 2, context_tokens in the result event must NOT be 50000 (stale).
-    It must be 0 (last_ctx_tokens was reset to 0 at run_engine entry and never
-    updated because _turn_max_pt stayed None).
+    Nothing measured it (no transcript, no stored reading, no usage), so it is
+    None: spec-102 §4.1 keeps 0 for "no session yet".
     """
     usage_turn1 = {
         "input_tokens": 10000,
@@ -194,13 +194,12 @@ async def test_no_usage_turn_does_not_carry_stale_value(tmp_path):
         f"Turn 1 should report 50000 tokens (10k+40k), got {turn1_ctx}"
     )
     # The critical assertion: turn 2 must NOT carry the stale 50000 from turn 1.
-    # last_ctx_tokens is reset to 0 at the start of each run_engine call, so when
-    # no usage is seen this turn, context_tokens stays at 0.
+    # The old size comes only from a stored reading or the transcript, and there is neither.
     assert turn2_ctx != 50000, (
         f"Turn 2 (no usage) must NOT carry stale value 50000 from turn 1, got {turn2_ctx}"
     )
-    assert turn2_ctx == 0, (
-        f"Turn 2 (no usage) should report 0 (fresh last_ctx_tokens, no update), got {turn2_ctx}"
+    assert turn2_ctx is None, (
+        f"Turn 2 (no usage) should report None (not measured), got {turn2_ctx}"
     )
 
 
@@ -235,8 +234,8 @@ async def test_multi_message_turn_uses_max_pt(tmp_path):
 async def test_usage_present_zero_pt_writes_zero(tmp_path):
     """
     Edge case: usage IS present on the AssistantMessage but all token counts are 0
-    (e.g. a fresh empty session first handshake). With the fix, context_tokens should
-    be 0 — not left at some prior stale value.
+    (e.g. a fresh empty session first handshake). An all-zero usage measures
+    nothing: the size of an existing session is then None, never 0 (spec-102 §4.1).
     """
     usage_zero = {
         "input_tokens": 0,
@@ -250,9 +249,9 @@ async def test_usage_present_zero_pt_writes_zero(tmp_path):
     events = await _collect_events(msgs)
     result_events = [e for e in events if e.get("type") == "result"]
     assert len(result_events) == 1
-    # Usage was present (all zeros) → _turn_max_pt = 0 → last_ctx_tokens = 0
-    assert result_events[0]["context_tokens"] == 0, (
-        f"Usage present with all-zero counts should write 0, got {result_events[0]['context_tokens']}"
+    # Usage was present (all zeros): the session exists and nothing measured it
+    assert result_events[0]["context_tokens"] is None, (
+        f"Usage present with all-zero counts measures nothing, got {result_events[0]['context_tokens']}"
     )
 
 

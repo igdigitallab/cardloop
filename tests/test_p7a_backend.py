@@ -1,7 +1,7 @@
 """
 spec-095 P7a: backend leftovers found by the earlier phases, each pinned through the REAL route.
 
-  * the live `result` frame names the window the adapter engine reported (Grok 256K), not Claude's;
+  * the live `result` frame carries the engine's own context reading (Grok 256K), not Claude's;
   * the project-settings POST accepts null for the one field whose GET value can be null and is
     inherit-able (`context_pack_enabled`), and stays strict everywhere else;
   * the session picker's rename shows for Grok and Codex rows (the cockpit label store is applied
@@ -20,6 +20,8 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
+import codex_engine as _codex  # noqa: E402
+import context_meter  # noqa: E402
 import webapp as _webapp  # noqa: E402
 from test_grok_history import a, put_session, q, summ  # noqa: E402,F401
 from test_grok_p3p4_wiring import SID1, SID2, SID3, home, cwd  # noqa: E402,F401 - fixtures by name
@@ -28,7 +30,6 @@ from test_grok_wiring import (  # noqa: E402,F401 - fixtures used by name
     codex_on, engines, fake_ctx, grok_on, isolate,
 )
 
-CW = _webapp.CONTEXT_WINDOW
 URL = f"/api/projects/{PROJECT_ID}"
 
 
@@ -54,7 +55,7 @@ def quiet_run(monkeypatch):
     monkeypatch.setattr(_webapp, "_secrets_read", lambda *a, **k: {})
 
 
-# ═════════════════ the live meter's window ════════════════════════════════════
+# ═════════════════ the direct result frame's reading ════════════════════════════════════
 
 ENGINE_KEY = {"claude": "run_engine", "codex": "run_codex_engine", "grok": "run_grok_engine"}
 
@@ -85,55 +86,39 @@ def _on(provider, ctx, grok_on_fixture=None):
 
 
 GOOD = [256000, 258400, 1, 1_000_000]
-BAD = [None, 0, -1, -256000, True, False, "256000", 256000.0, [], {}, "x"]
 
 
-@pytest.mark.parametrize("provider,fixtures", [("codex", ("codex_on",)), ("grok", ("grok_on",))])
-async def test_an_adapter_turn_reports_the_window_its_engine_reported(
+def _on(provider, ctx):
+    _seed_chat(ctx, provider=provider)
+
+
+@pytest.mark.parametrize("provider,fixtures", [("claude", ()), ("codex", ("codex_on",)), ("grok", ("grok_on",))])
+async def test_a_turn_reports_the_reading_its_engine_reported(
     aiohttp_client, fake_ctx, app, quiet_run, request, provider, fixtures
 ):
+    """spec-102: the policy lives in the engines (context_meter); the server passes the reading
+    through, for every engine, and adds no window of its own."""
     for name in fixtures:
         request.getfixturevalue(name)
     client = await aiohttp_client(app)
     _on(provider, fake_ctx)
     for window in GOOD:
-        frame = await _result_frame(client, fake_ctx, provider, {"context_window": window})
-        assert frame["context_window"] == window, window
+        reading = context_meter.reading(provider, 7, window)
+        frame = await _result_frame(client, fake_ctx, provider, reading)
+        assert {key: frame[key] for key in reading} == reading, window
         assert frame["provider"] == provider
-
-
-@pytest.mark.parametrize("provider,fixtures", [("codex", ("codex_on",)), ("grok", ("grok_on",))])
-async def test_invalid_window_is_unknown_for_codex_and_keeps_the_configured_fallback_for_grok(
-    aiohttp_client, fake_ctx, app, quiet_run, request, provider, fixtures
-):
-    for name in fixtures:
-        request.getfixturevalue(name)
-    client = await aiohttp_client(app)
-    _on(provider, fake_ctx)
-    frame = await _result_frame(client, fake_ctx, provider, {})
-    expected = None if provider == "codex" else CW
-    assert frame["context_window"] == expected
-    for window in BAD:
-        frame = await _result_frame(client, fake_ctx, provider, {"context_window": window})
-        assert frame["context_window"] == expected, repr(window)
+    bare = await _result_frame(client, fake_ctx, provider, {})
+    assert bare["context_window"] is None and bare["context_warn_at"] is None
+    assert bare["context_tokens"] == 7 and bare["context_approx"] is False
 
 
 async def test_codex_warns_relative_to_its_own_window(aiohttp_client, fake_ctx, app, quiet_run, codex_on):
     client = await aiohttp_client(app)
     _on("codex", fake_ctx)
     fake_ctx["context_warned"] = set()
-    frame = await _result_frame(client, fake_ctx, "codex", {"context_window": 258400, "context_tokens": 221473})
-    assert frame["context_warn_at"] == 193800 and frame["context_warn_red"] == 232560
+    frame = await _result_frame(client, fake_ctx, "codex", _codex.context_fields(221473, 258400))
+    assert frame["context_warn_at"] == 195840 and frame["context_warn_red"] == 232560
     assert frame["context_warn"] is True
-
-
-async def test_a_claude_turn_never_takes_the_window_from_its_event(aiohttp_client, fake_ctx, app, quiet_run):
-    client = await aiohttp_client(app)
-    _seed_chat(fake_ctx, provider="claude")
-    for extra in ({}, {"context_window": 4242}, {"context_window": 256000}, {"context_window": None}):
-        frame = await _result_frame(client, fake_ctx, "claude", extra)
-        assert frame["context_window"] == CW, extra
-        assert frame["provider"] == "claude"
 
 
 async def test_the_rest_of_the_result_frame_is_untouched_by_the_window_choice(
@@ -146,7 +131,6 @@ async def test_the_rest_of_the_result_frame_is_untouched_by_the_window_choice(
     assert {k: v for k, v in plain.items() if k != "context_window"} == \
            {k: v for k, v in windowed.items() if k != "context_window"}
     assert plain["context_tokens"] == 7 and plain["grok_session_id"] == "NEW-ID"
-    assert plain["context_warn_at"] == _webapp.CONTEXT_WARN_AT
 
 
 # ═════════════════ settings: null = reset to inherit ══════════════════════════

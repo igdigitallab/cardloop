@@ -16,12 +16,26 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 import bot as _bot
+import context_meter
 import webapp as _webapp
 import engine as _engine
-from webapp import _derive_token, CONTEXT_ROTATE_AT, CONTEXT_ROTATION, CONTEXT_WARN_AT
+from webapp import _derive_token
 
 
 # ─────────────────────────── helpers ────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def _context_env(monkeypatch):
+    """spec-102: the thresholds come from the environment, read at call time."""
+    for name in ("CONTEXT_ROTATION", "CONTEXT_WARN_AT", "CONTEXT_WARN_YELLOW", "CONTEXT_WARN_RED",
+                 "CONTEXT_ROTATE_AT"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _reading(tokens, window=1_000_000):
+    """The reading an engine puts on its result."""
+    return context_meter.reading("claude", tokens, window)
+
 
 def _make_ctx(tmp_path, project_dir, run_engine=None):
     """Minimal ctx for tests."""
@@ -99,12 +113,10 @@ async def test_rotation_not_triggered_below_backstop(aiohttp_client, tmp_path, p
     """context_tokens=70000 < 175K backstop → rotation must NOT fire."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hello"}
-        yield {"type": "result", "session_id": "sess-abc", "context_tokens": 70000}
+        yield {"type": "result", "session_id": "sess-abc", **_reading(70000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 175000), \
-         patch.object(_webapp, "_QUEUE", {}):
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post(
@@ -126,7 +138,7 @@ async def test_rotation_not_triggered_above_backstop(aiohttp_client, tmp_path, p
 
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hello"}
-        yield {"type": "result", "session_id": "sess-abc", "context_tokens": 180000}
+        yield {"type": "result", "session_id": "sess-abc", **_reading(180000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     with patch.object(_webapp, "_QUEUE", {}):
@@ -150,11 +162,10 @@ async def test_rotation_not_triggered_well_below_threshold(aiohttp_client, tmp_p
     """context_tokens=30000 << 175K backstop → no rotation event."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hi"}
-        yield {"type": "result", "session_id": "sess-low", "context_tokens": 30000}
+        yield {"type": "result", "session_id": "sess-low", **_reading(30000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 175000):
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post(
@@ -169,15 +180,15 @@ async def test_rotation_not_triggered_well_below_threshold(aiohttp_client, tmp_p
     assert "rotation" not in types, f"Should not have rotation event, got: {types}"
 
 
-async def test_rotation_toggle_off(aiohttp_client, tmp_path, project_dir):
-    """CONTEXT_ROTATION=False → no rotation even above 175K backstop."""
+async def test_rotation_toggle_off(aiohttp_client, tmp_path, project_dir, monkeypatch):
+    """CONTEXT_ROTATION=0 → no rotation even above 175K backstop."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hi"}
-        yield {"type": "result", "session_id": "sess-x", "context_tokens": 180000}
+        yield {"type": "result", "session_id": "sess-x", **_reading(180000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
-    with patch.object(_webapp, "CONTEXT_ROTATION", False), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 175000):
+    monkeypatch.setenv("CONTEXT_ROTATION", "0")
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post(
@@ -202,7 +213,7 @@ async def test_result_event_arrives_above_backstop(aiohttp_client, tmp_path, pro
     """spec-039: even above the old 175K backstop, result event arrives and no rotation fires."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "working"}
-        yield {"type": "result", "session_id": "sess-ok", "context_tokens": 180000}
+        yield {"type": "result", "session_id": "sess-ok", **_reading(180000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     with patch.object(_webapp, "_QUEUE", {}):
@@ -295,7 +306,7 @@ async def test_card_uses_fresh_session(tmp_path, project_dir):
     async def fake_engine(**kwargs):
         captured["resume"] = kwargs.get("resume_session_id")
         yield {"type": "text", "text": "done"}
-        yield {"type": "result", "session_id": "card-sess-new", "context_tokens": 100}
+        yield {"type": "result", "session_id": "card-sess-new", **_reading(100)}
 
     session_key = "1001:42"
     project = {
@@ -322,7 +333,7 @@ async def test_card_does_not_write_session(tmp_path, project_dir):
     """After _run_card, ctx['sessions'] is unchanged (card doesn't write session_id back)."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "done"}
-        yield {"type": "result", "session_id": "card-sess-789", "context_tokens": 100}
+        yield {"type": "result", "session_id": "card-sess-789", **_reading(100)}
 
     session_key = "1001:42"
     original_session = "shared-chat-session"
@@ -355,7 +366,7 @@ async def test_cwd_lock_blocks_concurrent_card(tmp_path, project_dir):
         started.append(1)
         await asyncio.sleep(0.05)
         yield {"type": "text", "text": "done"}
-        yield {"type": "result", "session_id": "s1", "context_tokens": 100}
+        yield {"type": "result", "session_id": "s1", **_reading(100)}
         finished.append(1)
 
     project_a = {
@@ -394,7 +405,7 @@ async def test_cwd_lock_released_on_finish(tmp_path, project_dir):
     """After _run_card finishes, cwd-lock for that path is released."""
     async def fast_engine(**kwargs):
         yield {"type": "text", "text": "done"}
-        yield {"type": "result", "session_id": "s1", "context_tokens": 50}
+        yield {"type": "result", "session_id": "s1", **_reading(50)}
 
     session_key = "1001:42"
     project = {
@@ -446,7 +457,7 @@ async def test_handoff_injected_into_next_chat_turn(aiohttp_client, tmp_path, pr
     async def fake_engine(**kwargs):
         captured_prompts.append(kwargs.get("prompt", ""))
         yield {"type": "text", "text": "response"}
-        yield {"type": "result", "session_id": "new-sess", "context_tokens": 100}
+        yield {"type": "result", "session_id": "new-sess", **_reading(100)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     # Simulate: rotation happened, pending handoff is waiting
@@ -454,7 +465,7 @@ async def test_handoff_injected_into_next_chat_turn(aiohttp_client, tmp_path, pr
     # No active session — fresh turn (resume_session_id will be None)
     assert SESSION_KEY not in ctx["sessions"]
 
-    with patch.object(_webapp, "CONTEXT_ROTATION", True):
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post(
@@ -478,12 +489,12 @@ async def test_handoff_cleared_after_injection(aiohttp_client, tmp_path, project
     """After injection, pending_handoff entry is removed so it fires exactly once."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "ok"}
-        yield {"type": "result", "session_id": "sess-1", "context_tokens": 100}
+        yield {"type": "result", "session_id": "sess-1", **_reading(100)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     ctx["pending_handoff"][SESSION_KEY] = "Some summary."
 
-    with patch.object(_webapp, "CONTEXT_ROTATION", True):
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         await client.post(
@@ -504,14 +515,14 @@ async def test_handoff_not_injected_when_session_exists(aiohttp_client, tmp_path
     async def fake_engine(**kwargs):
         captured_prompts.append(kwargs.get("prompt", ""))
         yield {"type": "text", "text": "ok"}
-        yield {"type": "result", "session_id": "existing-sess", "context_tokens": 100}
+        yield {"type": "result", "session_id": "existing-sess", **_reading(100)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     # An active session exists (not post-rotation)
     ctx["sessions"][SESSION_KEY] = "ongoing-session-id"
     ctx["pending_handoff"][SESSION_KEY] = "Should not be injected."
 
-    with patch.object(_webapp, "CONTEXT_ROTATION", True):
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post(
@@ -537,7 +548,7 @@ async def test_card_run_not_affected_by_handoff(tmp_path, project_dir):
     async def fake_engine(**kwargs):
         captured_prompts.append(kwargs.get("prompt", ""))
         yield {"type": "text", "text": "done"}
-        yield {"type": "result", "session_id": "card-sess", "context_tokens": 100}
+        yield {"type": "result", "session_id": "card-sess", **_reading(100)}
 
     session_key = SESSION_KEY
     project = {
@@ -569,7 +580,7 @@ async def test_handoff_injection_failure_does_not_break_turn(aiohttp_client, tmp
     """If handoff injection throws an exception, the turn continues normally."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "response"}
-        yield {"type": "result", "session_id": "sess-ok", "context_tokens": 100}
+        yield {"type": "result", "session_id": "sess-ok", **_reading(100)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     # Install a broken pending_handoff that raises on pop
@@ -581,7 +592,7 @@ async def test_handoff_injection_failure_does_not_break_turn(aiohttp_client, tmp
 
     ctx["pending_handoff"] = _BrokenDict({"1001:42": "summary"})
 
-    with patch.object(_webapp, "CONTEXT_ROTATION", True):
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post(
@@ -600,20 +611,20 @@ async def test_handoff_injection_failure_does_not_break_turn(aiohttp_client, tmp
 
 # ─────────────────────────── Part 4: Context early warning (CONTEXT_WARN_AT) ─
 
-async def test_context_warn_fires_on_crossing(aiohttp_client, tmp_path, project_dir):
+async def test_context_warn_fires_on_crossing(aiohttp_client, tmp_path, project_dir, monkeypatch):
     """context_tokens at CONTEXT_WARN_AT → context_warn=True on result, session key tracked."""
     warn_at = 150000
     rotate_at = 175000
 
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hello"}
-        yield {"type": "result", "session_id": "sess-w", "context_tokens": warn_at}
+        yield {"type": "result", "session_id": "sess-w", **_reading(warn_at)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     # spec-039: _notify_tg_context_warn removed; SSE context_warn flag to cockpit is preserved.
-    with patch.object(_webapp, "CONTEXT_ROTATE_AT", rotate_at), \
-         patch.object(_webapp, "CONTEXT_WARN_AT", warn_at), \
-         patch.object(_webapp, "_QUEUE", {}):
+    monkeypatch.setenv("CONTEXT_WARN_AT", str(warn_at))
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", str(rotate_at))
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post(
@@ -635,23 +646,23 @@ async def test_context_warn_fires_on_crossing(aiohttp_client, tmp_path, project_
     )
 
 
-async def test_context_warn_does_not_refire(aiohttp_client, tmp_path, project_dir):
+async def test_context_warn_does_not_refire(aiohttp_client, tmp_path, project_dir, monkeypatch):
     """Second turn still above CONTEXT_WARN_AT → context_warn NOT present (anti-spam)."""
     warn_at = 150000
     rotate_at = 175000
 
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hello"}
-        yield {"type": "result", "session_id": "sess-w2", "context_tokens": warn_at + 1000}
+        yield {"type": "result", "session_id": "sess-w2", **_reading(warn_at + 1000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     # Pre-mark as already warned — simulates a session that already crossed the threshold.
     ctx["context_warned"].add(SESSION_KEY)
 
     # spec-039: _notify_tg_context_warn removed; patch omitted.
-    with patch.object(_webapp, "CONTEXT_ROTATE_AT", rotate_at), \
-         patch.object(_webapp, "CONTEXT_WARN_AT", warn_at), \
-         patch.object(_webapp, "_QUEUE", {}):
+    monkeypatch.setenv("CONTEXT_WARN_AT", str(warn_at))
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", str(rotate_at))
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post(
@@ -669,20 +680,19 @@ async def test_context_warn_does_not_refire(aiohttp_client, tmp_path, project_di
     )
 
 
-async def test_context_warn_absent_below_threshold(aiohttp_client, tmp_path, project_dir):
+async def test_context_warn_absent_below_threshold(aiohttp_client, tmp_path, project_dir, monkeypatch):
     """context_tokens well below CONTEXT_WARN_AT → context_warn absent from result."""
     warn_at = 150000
     rotate_at = 175000
 
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hi"}
-        yield {"type": "result", "session_id": "sess-low2", "context_tokens": 50000}
+        yield {"type": "result", "session_id": "sess-low2", **_reading(50000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", rotate_at), \
-         patch.object(_webapp, "CONTEXT_WARN_AT", warn_at), \
-         patch.object(_webapp, "_QUEUE", {}):
+    monkeypatch.setenv("CONTEXT_WARN_AT", str(warn_at))
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", str(rotate_at))
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post(
@@ -703,7 +713,7 @@ async def test_context_warn_absent_below_threshold(aiohttp_client, tmp_path, pro
     )
 
 
-async def test_context_warn_fires_regardless_of_rotate_at(aiohttp_client, tmp_path, project_dir):
+async def test_context_warn_fires_regardless_of_rotate_at(aiohttp_client, tmp_path, project_dir, monkeypatch):
     """The two-tier cost warning is DECOUPLED from auto-rotate.
 
     context_warn fires on the first upward crossing of CONTEXT_WARN_AT (yellow, 300K by default)
@@ -716,12 +726,12 @@ async def test_context_warn_fires_regardless_of_rotate_at(aiohttp_client, tmp_pa
 
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hello"}
-        yield {"type": "result", "session_id": "sess-over", "context_tokens": warn_at + 1}
+        yield {"type": "result", "session_id": "sess-over", **_reading(warn_at + 1)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
-    with patch.object(_webapp, "CONTEXT_ROTATE_AT", rotate_at), \
-         patch.object(_webapp, "CONTEXT_WARN_AT", warn_at), \
-         patch.object(_webapp, "_QUEUE", {}):
+    monkeypatch.setenv("CONTEXT_WARN_AT", str(warn_at))
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", str(rotate_at))
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post(
@@ -850,17 +860,17 @@ def time_now():
     return _t.time()
 
 
-async def test_result_frame_carries_cost_thresholds(aiohttp_client, tmp_path, project_dir):
-    """The SSE result frame must deliver two-tier warn thresholds + rotate threshold to the frontend."""
+async def test_result_frame_carries_cost_thresholds(aiohttp_client, tmp_path, project_dir, monkeypatch):
+    """The SSE result frame carries the engine's reading to API clients (spec-102 §4.1)."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hi"}
-        yield {"type": "result", "session_id": "sess-thr", "context_tokens": 50000}
+        yield {"type": "result", "session_id": "sess-thr", **_reading(50000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
-    with patch.object(_webapp, "CONTEXT_WARN_AT", 300000), \
-         patch.object(_webapp, "CONTEXT_WARN_RED", 500000), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
-         patch.object(_webapp, "_QUEUE", {}):
+    monkeypatch.setenv("CONTEXT_WARN_AT", "300000")
+    monkeypatch.setenv("CONTEXT_WARN_RED", "500000")
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", "280000")
+    with patch.object(_webapp, "_QUEUE", {}):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
         resp = await client.post("/api/projects/myproject/chat",
@@ -870,10 +880,12 @@ async def test_result_frame_carries_cost_thresholds(aiohttp_client, tmp_path, pr
     result = [e for e in events if e.get("type") == "result"][0]
     assert result["context_warn_at"] == 300000
     assert result["context_warn_red"] == 500000
-    assert result["context_rotate_at"] == 280000
+    assert result["context_early_at"] == 280000
+    assert result["context_warn_basis"] == "cost" and result["context_window"] == 1_000_000
+    assert "context_rotate_at" not in result
 
 
-async def test_auto_rotate_fires_above_cap(aiohttp_client, tmp_path, project_dir):
+async def test_auto_rotate_fires_above_cap(aiohttp_client, tmp_path, project_dir, monkeypatch):
     """Context >= cap + CONTEXT_ROTATION on + chat OPTED IN (auto_rotate) → a native `/compact` is
     queued at the head of the chat queue: the SAME session goes on, no handoff digest is built,
     and an auto_compact bus event tells the chat. (Before 2026-12-19 this rotated to a new
@@ -886,7 +898,7 @@ async def test_auto_rotate_fires_above_cap(aiohttp_client, tmp_path, project_dir
     async def fake_engine(**kwargs):
         ran.append(kwargs.get("prompt"))
         yield {"type": "text", "text": "hello"}
-        yield {"type": "result", "session_id": "sess-big", "context_tokens": 300000}
+        yield {"type": "result", "session_id": "sess-big", **_reading(300000)}
 
     def spy_enqueue(*a, **kw):
         item = real_enqueue(*a, **kw)
@@ -897,9 +909,8 @@ async def test_auto_rotate_fires_above_cap(aiohttp_client, tmp_path, project_dir
     bus_events: list = []
     queue: dict = {}
     handoff = AsyncMock(return_value="prior summary")
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
-         patch.object(_webapp, "_QUEUE", {}), \
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", "280000")
+    with patch.object(_webapp, "_QUEUE", {}), \
          patch.object(_webapp, "_CHAT_QUEUE", queue), \
          patch.object(_webapp, "_compact_inflight", {}), \
          patch.object(_webapp, "_chat_queue_redrain_soon", AsyncMock()), \
@@ -930,27 +941,26 @@ async def test_auto_rotate_fires_above_cap(aiohttp_client, tmp_path, project_dir
     assert not any(e.get("kind") in ("auto_rotated", "session_rotated") for e in bus_events)
 
 
-async def test_auto_compact_never_follows_a_compact_or_doubles_one(tmp_path, project_dir):
+async def test_auto_compact_never_follows_a_compact_or_doubles_one(tmp_path, project_dir, monkeypatch):
     """The turn that just ran WAS the compaction, or one is already queued → nothing is queued."""
     project = {"id": "myproject", "cwd": str(project_dir)}
     queue: dict = {}
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
-         patch.object(_webapp, "_CHAT_QUEUE", queue), \
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", "280000")
+    with patch.object(_webapp, "_CHAT_QUEUE", queue), \
          patch.object(_webapp, "_compact_inflight", {}), \
          patch.object(_webapp, "_chat_queue_redrain_soon", AsyncMock()), \
          patch.object(_webapp, "_bus_publish"):
-        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 300000, opt_in=True,
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, _reading(300000), opt_in=True,
                                          prompt="/compact")
         assert not queue.get(SESSION_KEY)
-        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 300000, opt_in=True,
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, _reading(300000), opt_in=True,
                                          chat_id="c1", prompt="keep going")
-        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 310000, opt_in=True,
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, _reading(310000), opt_in=True,
                                          chat_id="c1", prompt="and more")
     assert [(i["text"], i.get("chat_id")) for i in queue[SESSION_KEY]] == [("/compact", "c1")]
 
 
-async def test_auto_compact_runs_once_and_ahead_of_a_waiting_message(aiohttp_client, tmp_path, project_dir):
+async def test_auto_compact_runs_once_and_ahead_of_a_waiting_message(aiohttp_client, tmp_path, project_dir, monkeypatch):
     """Review finding (2026-12-19), reproduced: a follow-up queued during a big turn used to drain
     BEFORE the auto-queued `/compact` (it ran on the bloated context), and its own post-turn check
     then queued a SECOND `/compact` while the first was running — a summary of the summary. Now the
@@ -963,17 +973,16 @@ async def test_auto_compact_runs_once_and_ahead_of_a_waiting_message(aiohttp_cli
         await asyncio.sleep(0.05)
         if p.strip() == "/compact":
             yield {"type": "compact", "trigger": "manual", "pre_tokens": 300000, "post_tokens": 14000}
-            yield {"type": "result", "session_id": "sess-big", "context_tokens": 14000}
+            yield {"type": "result", "session_id": "sess-big", **_reading(14000)}
         else:
             # The session is big until it has been compacted, small after.
             size = 20000 if "/compact" in ran else 300000
             yield {"type": "text", "text": "hello"}
-            yield {"type": "result", "session_id": "sess-big", "context_tokens": size}
+            yield {"type": "result", "session_id": "sess-big", **_reading(size)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
-         patch.object(_webapp, "_QUEUE", {}), \
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", "280000")
+    with patch.object(_webapp, "_QUEUE", {}), \
          patch.object(_webapp, "_CHAT_QUEUE", {}), \
          patch.object(_webapp, "_compact_inflight", {}), \
          patch.object(_webapp, "_bus_publish", lambda *a, **k: None):
@@ -993,39 +1002,37 @@ async def test_auto_compact_runs_once_and_ahead_of_a_waiting_message(aiohttp_cli
         assert not _webapp._compact_inflight, "the marker is cleared once the compaction turn ends"
 
 
-async def test_a_running_compaction_blocks_another(tmp_path, project_dir):
+async def test_a_running_compaction_blocks_another(tmp_path, project_dir, monkeypatch):
     """The drain takes the item out of the queue the moment it starts it: the queue alone cannot
     say a compaction is pending."""
     project = {"id": "myproject", "cwd": str(project_dir)}
     queue: dict = {}
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
-         patch.object(_webapp, "_CHAT_QUEUE", queue), \
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", "280000")
+    with patch.object(_webapp, "_CHAT_QUEUE", queue), \
          patch.object(_webapp, "_compact_inflight", {}), \
          patch.object(_webapp, "_chat_queue_redrain_soon", AsyncMock()), \
          patch.object(_webapp, "_bus_publish"):
-        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 300000, opt_in=True, prompt="a")
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, _reading(300000), opt_in=True, prompt="a")
         queue[SESSION_KEY].clear()                      # the drain started it
-        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 300000, opt_in=True, prompt="b")
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, _reading(300000), opt_in=True, prompt="b")
         assert not queue[SESSION_KEY]
-        _webapp._compact_inflight[SESSION_KEY] -= _webapp._COMPACT_INFLIGHT_MAX_SEC + 1  # a lost clear
-        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, 300000, opt_in=True, prompt="c")
+        _webapp._compact_inflight[(SESSION_KEY, None)] -= _webapp._COMPACT_INFLIGHT_MAX_SEC + 1  # a lost clear
+        await _webapp._maybe_auto_rotate({}, project, SESSION_KEY, _reading(300000), opt_in=True, prompt="c")
         assert [i["text"] for i in queue[SESSION_KEY]] == ["/compact"]
 
 
-async def test_auto_rotate_default_off_when_field_absent(aiohttp_client, tmp_path, project_dir):
+async def test_auto_rotate_default_off_when_field_absent(aiohttp_client, tmp_path, project_dir, monkeypatch):
     """Above the cap with NO auto_rotate field in the body → rotation does NOT fire (default OFF,
     opt-in). Flipped 2026-07-13: the operator found always-on rotation disruptive; a project must
     opt in per chat via the composer toggle (auto_rotate:true)."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hello"}
-        yield {"type": "result", "session_id": "sess-default", "context_tokens": 300000}
+        yield {"type": "result", "session_id": "sess-default", **_reading(300000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     bus_events: list = []
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
-         patch.object(_webapp, "_QUEUE", {}), \
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", "280000")
+    with patch.object(_webapp, "_QUEUE", {}), \
          patch.object(_webapp, "_build_handoff", AsyncMock(return_value="prior summary")), \
          patch.object(_webapp, "_build_session_title", AsyncMock(return_value="Title")), \
          patch.object(_webapp, "_bus_publish", side_effect=lambda sk, ev, **kw: bus_events.append(ev)):
@@ -1043,17 +1050,16 @@ async def test_auto_rotate_default_off_when_field_absent(aiohttp_client, tmp_pat
     )
 
 
-async def test_auto_rotate_explicit_opt_out(aiohttp_client, tmp_path, project_dir):
+async def test_auto_rotate_explicit_opt_out(aiohttp_client, tmp_path, project_dir, monkeypatch):
     """Above the cap but the chat explicitly sent auto_rotate:false → session must NOT rotate."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hello"}
-        yield {"type": "result", "session_id": "sess-noopt", "context_tokens": 300000}
+        yield {"type": "result", "session_id": "sess-noopt", **_reading(300000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
     bus_events: list = []
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
-         patch.object(_webapp, "_QUEUE", {}), \
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", "280000")
+    with patch.object(_webapp, "_QUEUE", {}), \
          patch.object(_webapp, "_build_handoff", AsyncMock(return_value="prior summary")), \
          patch.object(_webapp, "_build_session_title", AsyncMock(return_value="Title")), \
          patch.object(_webapp, "_bus_publish", side_effect=lambda sk, ev, **kw: bus_events.append(ev)):
@@ -1071,16 +1077,15 @@ async def test_auto_rotate_explicit_opt_out(aiohttp_client, tmp_path, project_di
     )
 
 
-async def test_auto_rotate_skips_below_cap(aiohttp_client, tmp_path, project_dir):
+async def test_auto_rotate_skips_below_cap(aiohttp_client, tmp_path, project_dir, monkeypatch):
     """Context below CONTEXT_ROTATE_AT → session is NOT rotated."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hi"}
-        yield {"type": "result", "session_id": "sess-small", "context_tokens": 50000}
+        yield {"type": "result", "session_id": "sess-small", **_reading(50000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
-    with patch.object(_webapp, "CONTEXT_ROTATION", True), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
-         patch.object(_webapp, "_QUEUE", {}), \
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", "280000")
+    with patch.object(_webapp, "_QUEUE", {}), \
          patch.object(_webapp, "_build_handoff", AsyncMock(return_value="x")):
         app = _make_app(ctx)
         client = await aiohttp_client(app)
@@ -1091,15 +1096,16 @@ async def test_auto_rotate_skips_below_cap(aiohttp_client, tmp_path, project_dir
     assert ctx["sessions"].get(SESSION_KEY) == "sess-small", "below-cap session must survive"
 
 
-async def test_auto_rotate_disabled_by_toggle(aiohttp_client, tmp_path, project_dir):
+async def test_auto_rotate_disabled_by_toggle(aiohttp_client, tmp_path, project_dir, monkeypatch):
     """CONTEXT_ROTATION=False → no rotation even above the cap."""
     async def fake_engine(**kwargs):
         yield {"type": "text", "text": "hi"}
-        yield {"type": "result", "session_id": "sess-off", "context_tokens": 300000}
+        yield {"type": "result", "session_id": "sess-off", **_reading(300000)}
 
     ctx = _make_ctx(tmp_path, project_dir, run_engine=fake_engine)
-    with patch.object(_webapp, "CONTEXT_ROTATION", False), \
-         patch.object(_webapp, "CONTEXT_ROTATE_AT", 280000), \
+    monkeypatch.setenv("CONTEXT_ROTATE_AT", "280000")
+    monkeypatch.setenv("CONTEXT_ROTATION", "0")
+    with patch.object(_webapp, "_QUEUE", {}), \
          patch.object(_webapp, "_QUEUE", {}), \
          patch.object(_webapp, "_build_handoff", AsyncMock(return_value="x")):
         app = _make_app(ctx)

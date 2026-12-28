@@ -77,6 +77,7 @@ import autopilot as _autopilot
 # spec-074: global search index (SQLite FTS5 over transcripts/timeline/boards)
 import search as _search
 import transcript_stats as _transcript_stats
+import context_meter as _context_meter   # spec-102: the one context policy and the store of readings
 import history_index as _history_index
 import session_links as _session_links
 import session_lineage as _session_lineage   # spec-098: delivered-handoff lineage rows
@@ -137,64 +138,37 @@ _AUTO_RESUME_ON_RATE_LIMIT = int(os.environ.get("AUTO_RESUME_ON_RATE_LIMIT", "0"
 # Counted via auto_resume_count on the deferred record.
 _AUTO_RESUME_MAX = int(os.environ.get("AUTO_RESUME_MAX", "3"))
 
-# ─────────────────────────── Context Window + Rotation (Spec 021 / Spec 039) ───────────────────────
-# CONTEXT_WINDOW: the real model context window in tokens.
-# Defaults to 1 000 000 (Opus 4.8 on Claude Max subscription — confirmed via get_context_usage()).
-# Override via env if the window ever changes.
-_MODEL_CONTEXT_WINDOW = 1_000_000
+# ─────────────────────────── Context window + early compaction (spec-021 / spec-102) ─────────────────
+# Where the meter turns yellow and red and where compaction happens is `context_meter`'s policy:
+# engines put it into every ContextReading, and this module only fills history responses.
 
 
-def _parse_token_count(raw: "str | None") -> "int | None":
-    """`500k` / `1M` / `500000` -> tokens, read the way the CLI reads
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW (k = 1,000, M = 1,000,000); anything else -> None."""
-    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", raw or "")
+def _env_context_window(env) -> "int | None":
+    """The window the service env configures, for a chat no turn has measured yet; None when nothing
+    says (never a guess). Read the way the engine reads it: CONTEXT_WINDOW wins;
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW is what the CLI itself takes (k = 1,000, M = 1,000,000), raised to
+    100K and never past a model's 1M."""
+    explicit = (env.get("CONTEXT_WINDOW") or "").strip()
+    if explicit.isdigit() and int(explicit) > 0:
+        return int(explicit)
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") or "")
     if not m:
         return None
     n = int(float(m.group(1)) * {"": 1, "k": 1_000, "m": 1_000_000}[m.group(2).lower()])
-    return n if n > 0 else None
+    return min(max(n, 100_000), 1_000_000) if n > 0 else None
 
 
-def _context_window_from_env(env) -> int:
-    """The window the meter divides by. CLAUDE_CODE_AUTO_COMPACT_WINDOW is read by the CLI itself
-    (the cockpit only passes the service env through): with 500k the CLI compacts at ~467K and
-    get_context_usage() reports maxTokens 500000 (measured, CLI 2.1.316), so a meter still out of
-    1M would sit below half and never show that a compaction is coming. An explicit
-    CONTEXT_WINDOW wins; the CLI never raises a window past the model's own."""
-    if env.get("CONTEXT_WINDOW"):
-        return int(env["CONTEXT_WINDOW"])
-    w = _parse_token_count(env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
-    return min(w, _MODEL_CONTEXT_WINDOW) if w else _MODEL_CONTEXT_WINDOW
+def _context_rotation_on() -> bool:
+    """CONTEXT_ROTATION=0 switches early compaction off, the cockpit's own and Codex's. Read at call
+    time: bot.py imports this module before it parses `.env`."""
+    return os.environ.get("CONTEXT_ROTATION", "1") == "1"
 
 
-CONTEXT_WINDOW = _context_window_from_env(os.environ)
-# ── Cost-management thresholds (DECOUPLED from the hard model window above) ──────────────────────
-# These are NOT about running out of context — they are about RE-BILL COST on the tail.  A
-# persistent session re-bills its WHOLE prompt as cache_read every turn; a healthy session sits
-# ~138K (median), but unreset ones balloon (measured: one hit 490K over 526 turns).  The old
-# defaults (85%/95% of the 1M window = 850K/950K) never fired in the real pain-zone, so they were
-# effectively dead.  Two-tier warning in the real cost zone:
-#   CONTEXT_WARN_YELLOW — yellow "getting expensive" banner.  Default 500K.
-#   CONTEXT_WARN_RED    — red "critical / reset now" banner.  Default 700K.
-#   CONTEXT_WARN_AT     — alias for CONTEXT_WARN_YELLOW (used by the banner; env-tunable).
-#   CONTEXT_ROTATE_AT   — auto-rotate-with-handoff trigger (caps the tail). Default 750K,
-#                         i.e. AFTER red — rotation is opt-in per chat and must not pre-empt
-#                         the badges (it sat at 280K, below yellow, and hid them).
-# Both env-tunable — watch data/usage_ledger.jsonl and tune to where YOUR tail actually hurts.
-# spec-088 (operator decision 2026-09-01): 300K/500K → 500K/700K. Price of the top end: a turn
-# at 700K re-reads 700K tokens — ~$0.70 cache-read on Fable, ~$7 cold after the 1h cache TTL.
-CONTEXT_WARN_YELLOW = int(os.environ.get("CONTEXT_WARN_YELLOW", "500000"))
 # Progress notes in the history feed — same switch the engine reads (engine.PROGRESS_NOTES).
 _PROGRESS_NOTES = os.environ.get("PROGRESS_NOTES", "1") not in ("0", "false", "False")
 # spec-086: mid-turn steering — inject an operator message into the RUNNING turn's CLI stdin
 # (terminal Claude Code behaviour) instead of parking it in the chat queue until the turn ends.
 STEER_MID_TURN = int(os.environ.get("STEER_MID_TURN", "1"))
-CONTEXT_WARN_RED    = int(os.environ.get("CONTEXT_WARN_RED",    "700000"))
-# CONTEXT_WARN_AT: canonical alias — the backend uses this one name throughout.
-CONTEXT_WARN_AT = int(os.environ.get("CONTEXT_WARN_AT", str(CONTEXT_WARN_YELLOW)))
-CONTEXT_ROTATE_AT = int(os.environ.get("CONTEXT_ROTATE_AT", "750000"))
-# CONTEXT_ROTATION: master switch for auto-rotation (revived; spec-039 had removed the trigger,
-# spec-042 shipped the handoff producer this reuses). Default ON. Set CONTEXT_ROTATION=0 to disable.
-CONTEXT_ROTATION = os.environ.get("CONTEXT_ROTATION", "1") == "1"
 
 # ── spec-053 Phase B: Web Push state (initialized by _push_init) ──────────────────────────────
 # VAPID subject for push endpoint auth — configurable; default is a placeholder.
@@ -650,7 +624,7 @@ def _error_event_payload(exc_obj, fallback: str = "unknown error") -> dict:
     if exc_obj is None:
         return {"type": "error", "error": fallback}
     payload = {"type": "error", "error": str(exc_obj)}
-    for _f in ("terminal_reason", "subtype"):
+    for _f in ("terminal_reason", "subtype", "code"):
         _v = getattr(exc_obj, _f, None)
         if _v:
             payload[_f] = _v
@@ -852,14 +826,27 @@ def _bg_turn_active(session_key: str) -> bool:
     return True
 _bg_run_buffered: "dict[str, bool]" = {}  # session_key → whether this bg run owns the live buffer
 _bg_run_preview: "dict[str, str]" = {}    # session_key → first text chunk (push preview)
+# session_key → (last `context` event, session id, model, local) of the active bg run (spec-102)
+_bg_run_reading: "dict[str, tuple]" = {}
+
+
+def _live_client_context(session_key: str) -> "tuple[str | None, str | None, bool]":
+    """(session id, model, local) of the conversation the persistent Claude client is on: the only
+    honest source for an autonomous turn, whose chat need not be the one the flat session map holds."""
+    entry = ((_WEBAPP_CTX or {}).get("live_clients") or {}).get(session_key)
+    meter = getattr(getattr(entry, "client", None), "_cardloop_context", None)
+    return (getattr(meter, "session_id", None), getattr(meter, "model", None),
+            bool(getattr(meter, "local", False)))
 
 
 def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
-                  note: bool = False) -> None:
-    """Engine-drain callback (sync, never raises): phase ∈ start|text|end. `note` marks a
-    progress note (engine.PROGRESS_NOTES) — shown like any text, never used as the preview."""
+                  note: bool = False, event: "dict | None" = None) -> None:
+    """Engine-drain callback (sync, never raises): phase ∈ start|text|event|end. `note` marks a
+    progress note (engine.PROGRESS_NOTES) — shown like any text, never used as the preview.
+    `event` (spec-102) is a `context` or compaction event of the autonomous turn."""
     try:
         if phase == "start":
+            _bg_run_reading.pop(session_key, None)
             run_id = _uuid.uuid4().hex[:12]   # spec-098: a short id repeats inside a long session
             _bg_run_ids[session_key] = run_id
             _stamp_run(session_key, run_id)
@@ -890,10 +877,24 @@ def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
             else:
                 _bus_publish(session_key, {"type": "text", "text": text, "bg": True, **_flag}, persist=False)
             _timeline_append(session_key, {"kind": "text", "text": text, "bg": True, **_flag})
+        elif phase == "event" and event:
+            _bg_ev = {**event, "bg": True}
+            if _bg_run_buffered.get(session_key):
+                _bg_ev = _live_turn_append(session_key, _bg_ev)
+            _bus_publish(session_key, _bg_ev, persist=False)
+            if event.get("type") == "context":
+                _bg_run_reading[session_key] = (event, *_live_client_context(session_key))
         elif phase == "end":
             run_id = _bg_run_ids.pop(session_key, None) or ""
             _bg_run_started.pop(session_key, None)
             preview = _bg_run_preview.pop(session_key, "")
+            _last = _bg_run_reading.pop(session_key, None)
+            if _last and _WEBAPP_CTX:
+                _reading, _sid, _model, _local = _last
+                # An estimate is not stored as a measurement: the engine keeps a compaction's itself.
+                if not _reading.get("context_approx"):
+                    _store_reading(_WEBAPP_CTX.get("DATA"), "claude", _sid, _reading,
+                                   model=_model, local=_local)
             # spec-088: tag BEFORE finishing so the run_end carries the turn's next seq.
             try:
                 _bg_sid = ((_WEBAPP_CTX or {}).get("sessions") or {}).get(session_key)
@@ -7689,10 +7690,8 @@ async def _move_card_after_run(
 
 # spec-039 removed the old TG-coupled rotation helpers (_notify_tg_rotation,
 # _notify_tg_context_warn, _build_rotation_tail_prompt, _do_session_rotation).
-# Auto-rotation is REVIVED (cost-tail control) but web-only and handoff-based now:
-# the trigger is _maybe_auto_rotate (post-turn) reusing _rotate_session_core +
-# the spec-042 handoff producer. CONTEXT_ROTATE_AT / CONTEXT_ROTATION / CONTEXT_WARN_AT
-# are live again (see their definitions near the top of this file).
+# What is left of automatic context control is early compaction: _maybe_auto_rotate (post-turn)
+# queues a `/compact` of the same session (spec-102 §6.4); nothing rotates by itself.
 
 
 
@@ -12381,7 +12380,11 @@ def _chat_provider_refusal(lookup: "runtime.ProviderLookup") -> str:
 class _QueueRunRefused(RuntimeError):
     """A drained queue item that cannot run on the engine it was meant for. The drain turns it
     into an error event on the turn's own live ring (the operator sees WHY), never into a run on
-    another engine."""
+    another engine. `code` travels with that event (spec-102 §4.6)."""
+
+    def __init__(self, message: str, code: "str | None" = None):
+        super().__init__(message)
+        self.code = code
 
 
 def _chat_provider(chat: "dict | None") -> str:
@@ -12495,6 +12498,7 @@ def _chat_response(chat: dict) -> dict:
         # A pin on a subscription that is off is no pin; the record keeps it for when it is on again.
         **({"account": _accounts.live_pin(chat["account"])} if chat.get("account") else {}),
         "codex_thread_id": chat.get("codex_thread_id"),
+        "early_compact": chat.get("early_compact") is True,
         # spec-095: every further adapter's own continuity id is always present (null when unset)
         **{a.continuity_field: chat.get(a.continuity_field) for a in providers.adapters()
            if a.continuity_field != "codex_thread_id"},
@@ -12665,7 +12669,10 @@ def _runtime_switch_blocked_reason(ctx: dict, session_key: str) -> "str | None":
 
 async def api_project_chats_patch(req: web.Request) -> web.Response:
     """PATCH /api/projects/{id}/chats/{chat_id}
-    {name?, active?, provider?, model?, backend?, account?, expected_revision?}
+    {name?, active?, early_compact?, provider?, model?, backend?, account?, expected_revision?}
+
+    `early_compact` (bool, spec-102) is the chat's "Compact early" switch; it changes no runtime, so
+    it is accepted while a turn runs.
 
     Rename / set-active are unchanged. spec-092 adds the runtime switch: provider/model/
     backend/account are validated against the RESULTING state — not the patch in isolation,
@@ -12690,6 +12697,8 @@ async def api_project_chats_patch(req: web.Request) -> web.Response:
         return web.json_response({"error": "bad request"}, status=400)
     if not isinstance(body, dict):
         return web.json_response({"error": "bad request"}, status=400)
+    if "early_compact" in body and not isinstance(body["early_compact"], bool):
+        return web.json_response({"error": "early_compact must be true or false"}, status=400)
 
     runtime_patch = {k: body[k] for k in _RUNTIME_PATCH_KEYS if k in body}
     session_key = (project.get("session_key") or project.get("tg_thread", ""))
@@ -12762,6 +12771,8 @@ async def api_project_chats_patch(req: web.Request) -> web.Response:
             name = (body["name"] or "").strip()
             if name:
                 chat["name"] = name[:80]
+        if "early_compact" in body:
+            chat["early_compact"] = body["early_compact"]
         if body.get("active"):
             entry["active"] = chat_id
             _save_chats(ctx, chats_data)
@@ -13265,9 +13276,15 @@ async def api_project_sessions(req: web.Request) -> web.Response:
         # Grok has no `turns` list, so `message_count` is the approximate counter (or null).
         try:
             active_grok = providers.get("grok").resume_id(active_chat)
-            rows = await asyncio.get_running_loop().run_in_executor(
-                None, lambda: _grok_history.list_sessions(
-                    project["cwd"], limit=30, grok_home=_grok.grok_home(ctx), data_dir=ctx["DATA"]))
+
+            def _list_grok():
+                found = _grok_history.list_sessions(
+                    project["cwd"], limit=30, grok_home=_grok.grok_home(ctx), data_dir=ctx["DATA"])
+                # Grok's own files hold no usable size (spec-102 M18): the measured one is stored
+                return found, {r.get("id"): (_context_meter.recall(ctx["DATA"], "grok", r.get("id"))
+                                             or {}).get("tokens") for r in found}
+
+            rows, sizes = await asyncio.get_running_loop().run_in_executor(None, _list_grok)
             labels = _load_session_labels(ctx)
             sessions = [{
                 "session_id": row.get("id"), "grok_session_id": row.get("id"),
@@ -13277,7 +13294,7 @@ async def api_project_sessions(req: web.Request) -> web.Response:
                 "preview": row.get("preview") or "", "is_active": row.get("id") == active_grok,
                 "label": labels.get(row.get("id")) or row.get("name"),
                 "message_count": row.get("message_count"),
-                "context_tokens": None,
+                "context_tokens": sizes.get(row.get("id")),
             } for row in rows]
             return web.json_response({"sessions": sessions, "provider": "grok"})
         except Exception as exc:
@@ -14223,7 +14240,8 @@ def _compact_summary_msg(o: dict) -> "dict | None":
         c = "\n".join(b.get("text") or "" for b in c
                       if isinstance(b, dict) and b.get("type") == "text")
     return {"role": "compact", "text": _strip_service_blocks(c) if isinstance(c, str) else "",
-            "tools": [], "uuid": o.get("uuid"), "ts": _iso_to_ms(o.get("timestamp"))}
+            "tools": [], "uuid": o.get("uuid"), "parent_uuid": o.get("parentUuid"),
+            "ts": _iso_to_ms(o.get("timestamp"))}
 
 
 # Claude generations whose thinking blocks carried summarized REASONING, not progress notes.
@@ -14711,6 +14729,141 @@ def _forget_from_ms(ctx: dict, session_id: str) -> "int | None":
     return int(min(starts) * 1000) if starts else None
 
 
+# ── spec-102: the context reading and the compaction rows of a history response ──────────────────────
+
+async def _meter_runtime(ctx: dict, project: dict, chat: "dict | None",
+                         provider: str) -> "tuple[str | None, bool]":
+    """(model id, on the local backend) that `chat`'s next turn on `provider` would run with: the
+    window belongs to the current model and backend, not to the ones a record was made with."""
+    own = chat if chat is not None and _chat_provider(chat) == provider else None
+    spec = providers.get(provider)
+    if not spec.is_default:
+        return (own or {}).get("model") or spec.project_model(project, ctx) or None, False
+    backend = str(project.get("backend") or (own or {}).get("backend") or "")
+    model = (own or {}).get("model") or project.get("model") or ctx.get("DEFAULT_MODEL", "sonnet")
+    if backend:
+        model, _ = await _coerce_model_for_backend(ctx, backend, model)
+    return (ctx.get("MODELS") or {}).get(model, model), bool(backend)
+
+
+def _claude_size(stats: dict, record: "dict | None", fixed: "int | None") -> "tuple[int | None, bool]":
+    """(size, is an estimate) of a Claude session, by the engine's own rule: the stored reading when it
+    is not older than the transcript's last reply (or its last compaction, when that came after), else
+    the transcript. Right after a compaction the transcript only has the CLI's `postTokens`, which
+    leaves out the fixed part."""
+    tokens, compacted = stats.get("context_tokens") or 0, bool(stats.get("compacted_since_reply"))
+    if record and record.get("tokens"):
+        compactions = stats.get("compactions") or []
+        last_ms = (_iso_to_ms(compactions[-1]["ts"]) if compacted and compactions
+                   else stats.get("last_turn_at_ms"))
+        if not tokens or record["ts"] * 1000 >= (last_ms or 0):
+            return record["tokens"], bool(record.get("approx"))
+    if tokens and compacted:
+        tokens += fixed or 0
+    return tokens or None, compacted
+
+
+def _history_reading(data_dir, provider: str, session_id: "str | None", model: "str | None",
+                     local: bool, found: "dict | None" = None) -> dict:
+    """The ContextReading of a history response (spec-102 §6.6), every branch of it.
+
+    `found` is what the engine's own files say: a Claude transcript's `transcript_stats.stats`, a
+    Codex thread's reading, a Grok session's `session_context`. No session is size 0 with the window
+    known for the chat's model; a session nothing measured is None. Blocking IO."""
+    found = found or {}
+    if provider == "codex":
+        if session_id:
+            return found
+        known = _context_meter.model_limits(data_dir, provider, model) or {}
+        return _context_meter.reading(provider, 0, known.get("window"), compact=known.get("compact"))
+    limits = _context_meter.limits_for(data_dir, provider, session_id, model, local) or {}
+    window, compact, fixed = limits.get("window"), limits.get("compact"), limits.get("fixed")
+    record = _context_meter.recall(data_dir, provider, session_id) if session_id else None
+    tokens, approx = (None, False) if session_id else (0, False)
+    if provider == "claude":
+        if local:   # a local model runs in what its server gives it, whatever was measured before
+            window = _ollama.context_window(model) or window
+        else:
+            window = window or _env_context_window(os.environ)
+        if session_id:
+            tokens, approx = _claude_size(found, record, fixed)
+    else:
+        window = window or found.get("context_window")
+        if record:
+            tokens, approx = record["tokens"], record["approx"]
+    return _context_meter.reading(provider, tokens, window, compact=compact, local=local,
+                                  fixed=fixed, approx=approx)
+
+
+def _claude_compact_rows(messages: "list[dict]", stats: dict, data_dir, session_id: str,
+                         fixed: "int | None") -> "list[dict]":
+    """Give the `compact` rows of a Claude page their trigger, sizes and duration (spec-102 §4.5).
+
+    The size after is the first request after the compaction; with none yet, the size stored for it,
+    else the CLI's `postTokens` plus the fixed part, marked as an estimate."""
+    if not any(m.get("role") == "compact" for m in messages):
+        return messages
+    compactions = stats.get("compactions") or []
+    record = _context_meter.recall(data_dir, "claude", session_id)
+    out: list[dict] = []
+    for message in messages:
+        if message.get("role") != "compact":
+            out.append(message)
+            continue
+        row = dict(message)
+        uuid, parent = row.get("uuid"), row.pop("parent_uuid", None)
+        # the preserved segment's anchor is the summary line; without one the summary hangs off the boundary
+        found = (next((c for c in compactions if uuid and c["anchor"] == uuid), None)
+                 or next((c for c in compactions if parent and c["uuid"] == parent), None))
+        row.update(trigger=None, pre_tokens=None, post_tokens=None, post_approx=False, duration_ms=None)
+        if found:
+            post, approx = found["post_real"], False
+            if post is None:
+                if (found is compactions[-1] and record
+                        and record["ts"] * 1000 >= (_iso_to_ms(found["ts"]) or 0)):
+                    post, approx = record["tokens"], record["approx"]
+                elif found["post_cli"] is not None:
+                    post, approx = found["post_cli"] + (fixed or 0), True
+            row.update(trigger=found["trigger"] if found["trigger"] in ("auto", "manual") else None,
+                       pre_tokens=found["pre"], post_tokens=post, post_approx=approx,
+                       duration_ms=found["ms"])
+        out.append(row)
+    return out
+
+
+def _early_compaction_ids(session_key: str) -> "set[str]":
+    """Rows the timeline records as compacted early: the engine's own files call them manual."""
+    ids: "set[str]" = set()
+    path = _timeline_path(session_key)
+    if path is None:
+        return ids
+    for part in (path.with_suffix(".jsonl.1"), path):
+        try:
+            with open(part, "rb") as f:
+                for line in f:
+                    if b'"session_compacted"' not in line or b'"early"' not in line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if row.get("trigger") == "early" and isinstance(row.get("item_id"), str):
+                        ids.add(row["item_id"])
+        except OSError:
+            continue
+    return ids
+
+
+def _label_early_rows(messages: "list[dict]", session_key: str) -> "list[dict]":
+    """A compaction the cockpit queued itself reads `early` after a reload too, as it did live."""
+    if not any(m.get("role") == "compact" and m.get("trigger") == "manual" for m in messages):
+        return messages
+    early = _early_compaction_ids(session_key)
+    return [{**m, "trigger": "early"}
+            if m.get("role") == "compact" and m.get("trigger") == "manual" and m.get("uuid") in early
+            else m for m in messages]
+
+
 async def api_project_session_history(req: web.Request) -> web.Response:
     """GET /api/projects/{id}/session-history?session_id=<opt.> — feed for active (or specified) session."""
     ctx = req.app["ctx"]
@@ -14758,10 +14911,13 @@ async def api_project_session_history(req: web.Request) -> web.Response:
               "claude" if explicit_claude else _chat_provider(active_chat))
     if reader == "grok":
         grok_sid = explicit_grok_session or providers.get("grok").resume_id(active_chat)
+        model, _ = await _meter_runtime(ctx, project, active_chat, "grok")
         if not grok_sid:
+            reading = await asyncio.to_thread(
+                _history_reading, ctx.get("DATA"), "grok", None, model, False)
             return web.json_response({
                 **_adapter_page("grok", None, []), "session_id": None, "grok_session_id": None,
-                "provider": "grok", "context_tokens": 0,
+                "provider": "grok", **reading,
             })
         try:
             messages, info = await _grok_session_messages(ctx, project["cwd"], grok_sid,
@@ -14770,25 +14926,32 @@ async def api_project_session_history(req: web.Request) -> web.Response:
             return web.json_response({"error": "invalid grok_session_id"}, status=400)
         except Exception as exc:
             return web.json_response({"error": f"Grok history unavailable: {exc}"}, status=502)
+        reading = await asyncio.to_thread(
+            _history_reading, ctx.get("DATA"), "grok", grok_sid, model, False, info)
+        messages = _label_early_rows(messages, project.get("session_key") or project.get("tg_thread", ""))
         return web.json_response({
             **_adapter_page("grok", grok_sid, messages), "session_id": None,
-            "grok_session_id": grok_sid, "provider": "grok",
-            "context_tokens": info.get("context_tokens") or 0,
-            "context_window": info.get("context_window"),
+            "grok_session_id": grok_sid, "provider": "grok", **reading,
+            # which file the rows came from: ids and positions compare only within one
+            **({"feed_id": info["feed_id"]} if info.get("feed_id") else {}),
             "last_cache_hit_pct": None,
         })
     if reader == "codex":
         thread_id = explicit_codex_thread or (active_chat or {}).get("codex_thread_id")
         if not thread_id:
+            model, _ = await _meter_runtime(ctx, project, active_chat, "codex")
+            reading = await asyncio.to_thread(
+                _history_reading, ctx.get("DATA"), "codex", None, model, False)
             return web.json_response({
                 **_adapter_page("codex", None, []), "session_id": None, "codex_thread_id": None,
-                "provider": "codex", "context_tokens": 0,
+                "provider": "codex", **reading,
             })
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", thread_id):
             return web.json_response({"error": "invalid codex_thread_id"}, status=400)
         try:
             payload = await _codex.read_thread(thread_id)
-            messages = _history_messages_for_display(_codex.history_messages(payload))
+            ledger = await asyncio.to_thread(_codex.compaction_ledger, ctx.get("DATA"), thread_id)
+            messages = _history_messages_for_display(_codex.history_messages(payload, ledger))
             thread = payload.get("thread") or {}
             readings = await asyncio.to_thread(_codex.thread_contexts, {thread_id: thread}, ctx.get("DATA"))
             return web.json_response({
@@ -14810,21 +14973,27 @@ async def api_project_session_history(req: web.Request) -> web.Response:
     _mark = (active_chat or {}).get("rotated_from")
     sid = (explicit_claude or _active_chat_session_id(ctx, project["id"])
            or (None if _mark else ctx["sessions"].get(session_key)))
+    data_dir = ctx.get("DATA")
+    model, local = await _meter_runtime(ctx, project, active_chat, "claude")
     if not sid:
         # A chat just reset has no session yet; the one the reset ended is still above it.
         prev_session = (_prev_session_payload(ctx, _sdk_sessions_dir(project["cwd"]), _mark, None)
                         if isinstance(_mark, dict) else None)
         # Spec-043 C: explicit context_tokens:0 so the frontend can distinguish
         # "fresh session (known zero)" from "no data yet (null/missing)".
-        return web.json_response({"messages": [], "session_id": None, "context_tokens": 0,
-                                  "last_cache_hit_pct": None, "prev_session": prev_session})
+        reading = await asyncio.to_thread(_history_reading, data_dir, "claude", None, model, local)
+        return web.json_response({"messages": [], "session_id": None, **reading,
+                                  "last_cache_hit_pct": None, "last_cache_ttl_sec": None,
+                                  "prev_session": prev_session})
     # Sanitise (basename-only)
     if sid != Path(sid).name or sid in (".", ".."):
         return web.json_response({"error": "invalid session_id"}, status=400)
 
     jsonl = _sdk_sessions_dir(project["cwd"]) / f"{sid}.jsonl"
     if not jsonl.is_file():
-        return web.json_response({"messages": [], "session_id": sid})
+        reading = await asyncio.to_thread(_history_reading, data_dir, "claude", sid, model, local)
+        return web.json_response({"messages": [], "session_id": sid, **reading,
+                                  "last_cache_hit_pct": None, "last_cache_ttl_sec": None})
 
     # Both read the transcript (hundreds of MB for a long session): off the event loop. The
     # session before this one is looked up only once the feed reaches this one's first message.
@@ -14833,22 +15002,23 @@ async def api_project_session_history(req: web.Request) -> web.Response:
                                 before=before, since=since)
         prev = (_prev_session_info(ctx, project["cwd"], sid)
                 if not msgs or msgs[0].get("idx") == 0 else None)
-        return _session_last_turn(jsonl), msgs, prev
+        stats = _transcript_stats.stats(jsonl)
+        reading = _history_reading(data_dir, "claude", sid, model, local, stats)
+        msgs = _claude_compact_rows(msgs, stats, data_dir, sid, reading["context_fixed"])
+        msgs = _label_early_rows(msgs, session_key)
+        return _session_last_turn(jsonl), msgs, prev, reading, stats["cache_ttl_sec"]
 
-    (context_tokens, last_turn_at_ms, last_cache_hit_pct), messages, prev_session = \
+    (_, last_turn_at_ms, last_cache_hit_pct), messages, prev_session, reading, cache_ttl = \
         await asyncio.get_running_loop().run_in_executor(None, _read)
     return web.json_response({
         "messages": messages,
         "session_id": sid,
         "forget_from_ms": _forget_from_ms(ctx, sid),
         "prev_session": prev_session,
-        "context_tokens": context_tokens,
-        "context_window": CONTEXT_WINDOW,
-        "context_warn_at": CONTEXT_WARN_AT,
-        "context_warn_red": CONTEXT_WARN_RED,
-        "context_rotate_at": CONTEXT_ROTATE_AT,
+        **reading,
         "last_turn_at": last_turn_at_ms,
         "last_cache_hit_pct": last_cache_hit_pct,
+        "last_cache_ttl_sec": cache_ttl,
     })
 
 
@@ -14926,7 +15096,8 @@ def _chat_queue_enqueue(session_key: str, text: str, chat_id: "str | None" = Non
                         plan_mode: "bool | None" = None,
                         ask_mode: "bool | None" = None,
                         msg_id: str = "", front: bool = False,
-                        pinned_runtime: "dict | None" = None) -> "dict | None":
+                        pinned_runtime: "dict | None" = None,
+                        early: bool = False) -> "dict | None":
     """Append a message to the chat queue for session_key.
     Returns the new item dict, or None if the queue is full.
 
@@ -14978,6 +15149,8 @@ def _chat_queue_enqueue(session_key: str, text: str, chat_id: "str | None" = Non
         # Carry the originating turn's auto-rotate choice so the drained run applies the
         # same post-turn cost rotation as the direct /chat path (absent → default ON).
         item["auto_rotate"] = bool(auto_rotate)
+    if early:
+        item["early"] = True    # spec-102: a `/compact` the cockpit queued itself
     if plan_mode:
         # spec-080 C3: a queued plan-mode message MUST drain as a plan turn — dropping the
         # flag here would silently execute it full-auto without the approval gate.
@@ -15374,6 +15547,10 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
     if not STEER_MID_TURN:
         _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id, why="disabled")
         return False
+    if _context_meter.is_compact_command(prompt):
+        # spec-102 §6.2: a command, not a message for the turn in flight. It waits in the queue.
+        _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id, why="compact")
+        return False
     run_client = ctx["running"].get(session_key)
     entry = (ctx.get("live_clients") or {}).get(session_key)
     if entry is None or run_client is None or run_client is not getattr(entry, "client", None):
@@ -15619,7 +15796,18 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
     resume_id: "str | None" = None
     _q_run_sid: "str | None" = None   # spec-098: session the run used/minted (run_end stamp)
     outcome = "fail"
-    _q_final_ctx_tokens: "int | None" = None  # captured from the result event for post-turn auto-rotate
+    _q_result: "dict | None" = None   # the result event, for post-turn early compaction
+    # spec-102: a `/compact` is a command; `early` marks one the cockpit queued itself
+    _q_compact = _context_meter.is_compact_command(item.get("text"))
+    _q_early = _q_compact and bool(item.get("early"))
+    if _q_early:
+        _early_runs.add(session_key)
+
+    def _drop_early(why: str) -> None:
+        # the cockpit's own courtesy: when it no longer applies it goes quietly, not as a failed turn
+        print(f"[auto-compact] {session_key}: dropped the queued compaction — {why}")
+        _live_turn_finish(session_key, "done")
+
     try:
         topics = ctx["topics"]
         topic = topics.get(session_key)
@@ -15655,7 +15843,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         # must not open a new episode either; nor does a `/compact`, which says nothing to the
         # agent (and the auto-compaction one is the cockpit's own).
         if (not prompt.startswith(_BG_CONTINUE_PREFIX) and not prompt.startswith(_AGENT_STOP_PREFIX)
-                and not _is_compact_command(prompt)):
+                and not _q_compact):
             _bg_continue_reset(session_key)
 
         # spec-071 env parity with the direct POST /chat path: resolve secret: references and
@@ -15813,6 +16001,15 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             spec = providers.get(provider)
         except KeyError as _unk:
             raise _QueueRunRefused(_unk.args[0] if _unk.args else f"unknown provider {provider!r}") from None
+        if _q_compact:
+            # A chat that is gone must not fall back to the flat map: that is ANOTHER chat's session.
+            _no = (_no_compaction_session() if _q_chat_id and _project_id and not _chat_seen
+                   else _cannot_compact(spec))
+            if _q_early and (_no or spec.early_compact != "queue"):
+                _drop_early(str(_no) if _no else f"the chat now runs on {spec.label}")
+                return
+            if _no:
+                raise _QueueRunRefused(str(_no), _no.code)
         if not _chat_seen and not spec.is_default:
             # Only Claude has a flat-map continuity to fall back on; an adapter run with no chat
             # record would be a fresh session nobody can resume, for a conversation that is gone
@@ -15864,7 +16061,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                     session_key, item.get("text") or "", _resolved_chat_id, _project_id,
                     effort=_q_effort, ultracode=_q_ultracode, plan_mode=_q_plan_mode,
                     ask_mode=_q_ask_mode, auto_rotate=item.get("auto_rotate"),
-                    msg_id=item.get("msg_id") or "", front=True,
+                    early=bool(item.get("early")), msg_id=item.get("msg_id") or "", front=True,
                     pinned_runtime=_runtime_pin(provider, model, _q_account, _q_backend, _q_codex_account),
                 )
                 if _parked is not None:
@@ -15946,12 +16143,18 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         # fresh post-rotation session — it needs the handoff exactly as a direct chat turn does.
         resume_id = await _live_resume_id(spec, ctx, session_key, cwd, resume_id)
         _q_run_sid = resume_id
+        if _q_compact and not resume_id:
+            if _q_early:
+                _drop_early("the chat has no session any more")
+                return
+            _no = _no_compaction_session()
+            raise _QueueRunRefused(str(_no), _no.code)
         effective_prompt = prompt
         try:
             # A pending rotation summary is Claude's, so only a Claude run may consume it. This
             # used to count only the default provider's id, which let ANY adapter chat — resumed
             # or fresh — take (and delete) a summary written for the Claude session.
-            if spec.is_default:
+            if spec.is_default and not _q_compact:
                 effective_prompt, _injected = _inject_pending_handoff(
                     ctx, session_key, prompt, resume_id)
                 if _injected:
@@ -15966,6 +16169,8 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         # the block stayed armed, gluing itself onto whatever unrelated message next took the
         # direct path. Both halves of that (the silent loss AND the misdelivery) are the
         # failure this phase exists to prevent.
+        if _q_compact:
+            _q_armed = None   # spec-102 §6.2: nothing in front of /compact, and nothing is consumed
         if isinstance(_q_armed, dict) and _handoff_is_stale(_q_armed, provider, _q_backend):
             # Not for THIS run. Whether it is dead depends on the CHAT, not on the run: a pinned
             # message of the OLD provider can drain after the operator switched the chat and armed
@@ -16008,6 +16213,9 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         _bus_publish(session_key, _run_start_ev)
 
         await _note_send(spec, ctx, resume_id, effective_prompt)  # before the run: see api_project_chat
+        _q_native_early = (
+            spec.early_compact == "native" and not _q_compact and _context_rotation_on()
+            and (bool(item.get("auto_rotate")) or (_resume_chat or {}).get("early_compact") is True))
         if not spec.is_default:
             _queue_gen = run_engine(
                 project_name=project_name, cwd=cwd, prompt=effective_prompt,
@@ -16016,6 +16224,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                 multi_agent=bool(_q_ultracode), plan_mode=_q_plan_mode,
                 chat_id=_resolved_chat_id, entrypoint="chat", env=project_secrets,
                 **({"codex_account": _q_codex_account} if _q_codex_account else {}),
+                **({"early_compact": True} if _q_native_early else {}),
             )
         else:
             _queue_gen = run_engine(
@@ -16029,6 +16238,9 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             )
         async for event in _queue_gen:
             etype = event["type"]
+            if (_q_early and etype in ("compact_start", "compact", "compact_failed")
+                    and event.get("trigger") == "manual"):
+                event = {**event, "trigger": "early"}   # the engine saw a plain /compact
             # spec-071: full event parity with api_project_chat — buffer every event in the
             # live-turn ring (formatted tools, coerced errors) and fan out seq-tagged events,
             # so queued/auto-continue turns stream, hydrate and replay exactly like direct
@@ -16046,18 +16258,18 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                 _buffered_event = event
             _live_ev = _live_turn_append(session_key, _buffered_event)
             _bus_publish(session_key, ({**_live_ev, **_cid} if _cid else _live_ev), persist=False)
-            if etype == "compact":
-                _context_warn_rearm(ctx, session_key)
             if etype == "text":
                 # Preserve the timeline text row the old coarse publish used to persist.
                 _timeline_append(session_key, {"kind": "text", "text": event["text"], "run_id": run_id, **_cid,
                                                **({"note": True} if event.get("note") else {})})
             elif etype == "result":
-                _q_final_ctx_tokens = event.get("context_tokens") or None
+                _q_result = event
                 _new_id = spec.result_id(event)
                 if _new_id:
                     _q_run_sid = _new_id
                 await _note_send(spec, ctx, _new_id, effective_prompt)
+                await _remember_result(ctx, spec.name, _new_id or resume_id, event,
+                                       local=bool(_q_backend))
                 if _new_id:
                     # Write the new session_id back to THIS chat's entry in chats.json (mirroring
                     # the direct /chat path), not just the flat mirror — otherwise the queued
@@ -16133,19 +16345,22 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
 
     finally:
         ctx["running"].pop(session_key, None)
-        if _is_compact_command(item.get("text")):
-            _compact_inflight.pop(session_key, None)
+        _early_runs.discard(session_key)
+        if _q_compact:
+            _compact_inflight.pop((session_key, item.get("chat_id")), None)
         # Cost control parity with the direct /chat path: a drained turn that pushed context past
-        # the opt-in cap also queues a native `/compact` (_maybe_auto_rotate) — BEFORE the chain
+        # the early point also queues a `/compact` (_maybe_auto_rotate) — BEFORE the chain
         # drain, so the compaction runs ahead of a message that was already waiting instead of
         # letting it run on the bloated context first.
-        if outcome == "ok" and locals().get("provider", "claude") == "claude" and _q_final_ctx_tokens:
+        if outcome == "ok" and _q_result is not None:
             try:
                 _rot_proj = _find_project_by_id(ctx, _project_id or session_key)
-                if _rot_proj is not None:
-                    await _maybe_auto_rotate(ctx, _rot_proj, session_key, _q_final_ctx_tokens,
-                                             opt_in=item.get("auto_rotate", False),
-                                             chat_id=_resolved_chat_id, prompt=item.get("text"))
+                if _rot_proj is not None and providers.get(provider).early_compact == "queue":
+                    await _maybe_auto_rotate(
+                        ctx, _rot_proj, session_key, _q_result, provider=provider,
+                        session_id=_q_run_sid, chat_id=_resolved_chat_id, prompt=item.get("text"),
+                        opt_in=bool(item.get("auto_rotate"))
+                        or _chat_early_compact(ctx, _rot_proj["id"], _resolved_chat_id))
             except Exception as _ar_exc:
                 print(f"[chat_queue] post-turn auto-rotate error for {session_key}: {_ar_exc!r}")
         # Chain: if more items are queued for this session, fire the next one immediately.
@@ -16782,12 +16997,9 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # ⚡ badge so this is never silent.
     _ultracode = bool(body.get("ultracode"))
 
-    # Per-chat/per-project opt-IN for the 280K cost auto-rotation. Default OFF — the operator
-    # found always-on auto-rotation disruptive (it silently reset live sessions mid-work). A
-    # project enables it per chat via the composer "+" menu toggle (sent as auto_rotate:true);
-    # the localStorage key is per-project when there is no active chat. The global CONTEXT_ROTATION
-    # env remains a hard kill-switch above this. (History: shipped opt-in, flipped to default-ON by
-    # a cost audit 2026-07-08, flipped back to opt-in 2026-07-13 on operator request.)
+    # Opt-in to early compaction for this send. The cockpit's switch is stored on the chat
+    # (`early_compact`, PATCH /chats/{id}); this field stays for API clients. Either turns it on,
+    # CONTEXT_ROTATION=0 turns both off. Default OFF (operator request 2026-07-13).
     _auto_rotate = bool(body.get("auto_rotate", False))
 
     # spec-080: cockpit plan mode (per-chat toggle). The turn connects in the CLI's native
@@ -16824,6 +17036,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # — a chat naming a provider that is unregistered or currently unavailable must error
     # here, not silently execute on whatever the old two-way ternary guessed.
     _run_chat: "dict | None" = None
+    _entry: dict = {}
     try:
         _entry = _load_chats(ctx).get(project["id"], {})
         if not _entry and project.get("is_free"):
@@ -16847,6 +17060,18 @@ async def api_project_chat(req: web.Request) -> web.Response:
     _refusal = _provider_gate_refusal(project, _provider_for_run)
     if _refusal:
         return web.json_response({"error": _refusal}, status=409)
+    # spec-102 §6.2: `/compact` is a command. Refused here, before anything is reserved or queued.
+    _is_compact = _context_meter.is_compact_command(prompt)
+    if _is_compact:
+        _known_sid = _spec.resume_id(_run_chat) if _run_chat else None
+        # the flat map holds the ACTIVE chat's Claude session: it answers for that chat only
+        _flat_is_this_chat = (_run_chat.get("id") == _effective_active_chat(_entry) if _run_chat
+                              else not _req_chat_id)
+        if not _known_sid and _spec.is_default and _flat_is_this_chat:
+            _known_sid = ctx["sessions"].get(session_key)
+        _no = _cannot_compact(_spec) or (None if _known_sid else _no_compaction_session())
+        if _no:
+            return web.json_response({"error": str(_no), "code": _no.code}, status=409)
     if _run_chat and _run_chat.get("model"):
         model = _run_chat["model"]
     elif not _spec.is_default:
@@ -16941,9 +17166,16 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # still busy. Enqueuing that identical copy drains into a phantom second turn after
         # the run/restart. Drop it if it matches the in-flight prompt or an already-queued
         # item; still emit {type:queued} so the client retracts its optimistic bubbles.
-        _running_prompt = (_live_turns.get(session_key) or {}).get("prompt", "")
-        _is_dup = prompt == _running_prompt or any(
-            it.get("text") == prompt for it in _chat_queue_get(session_key)
+        _running_turn = _live_turns.get(session_key) or {}
+        _running_prompt = _running_turn.get("prompt", "")
+
+        def _same_chat(other: "str | None") -> bool:
+            # "/compact" reads the same in every chat of the project; one chat's is not another's
+            return not _is_compact or not other or not _req_chat_id or other == _req_chat_id
+
+        _is_dup = (prompt == _running_prompt and _same_chat(_running_turn.get("chat_id"))) or any(
+            it.get("text") == prompt and _same_chat(it.get("chat_id"))
+            for it in _chat_queue_get(session_key)
         )
         if _is_dup:
             # This DROPS the message — it is neither run nor queued. It exists to absorb a
@@ -17025,10 +17257,12 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # spec-071: an operator turn opens a new auto-continue episode and pins the per-turn
     # options (effort/ultracode) that synthetic continuation turns must reproduce to keep
     # the live-client fingerprint stable.
-    _bg_continue_reset(session_key)
-    _last_turn_options[session_key] = {"effort": _effort_override, "ultracode": _ultracode,
-                                       "plan_mode": _plan_mode, "ask_mode": _ask_mode}
-    _crash_state_mark_dirty()  # root-fix B1: options must survive a restart for wake parity
+    # A `/compact` says nothing to the agent: it opens no episode and changes no standing option.
+    if not _is_compact:
+        _bg_continue_reset(session_key)
+        _last_turn_options[session_key] = {"effort": _effort_override, "ultracode": _ultracode,
+                                           "plan_mode": _plan_mode, "ask_mode": _ask_mode}
+        _crash_state_mark_dirty()  # root-fix B1: options must survive a restart for wake parity
     # spec-069 643ecf: clear COMPLETED sub-agent monitors left over from a prior turn so this
     # turn's panel starts clean (any still-running sub-agents stay). Stops done/failed rows piling up.
     _monitors_clear_terminal_agents(session_key)
@@ -17094,8 +17328,9 @@ async def api_project_chat(req: web.Request) -> web.Response:
     _chat_answer_parts: list = []
     # Tracks whether the run completed successfully (used for bus run_end outcome).
     _chat_run_ok: bool = False
-    # Final context size this turn (for post-turn auto-rotate — captured from the result frame).
-    _chat_final_ctx_tokens: "int | None" = None
+    # The result event of this turn (for post-turn early compaction).
+    _chat_result: "dict | None" = None
+    _refused: "_CompactRefused | None" = None   # a `/compact` that found no session to work on
     # Spec-037: the resolved chat_id for this run (used to write session_id back)
     _active_chat_id_for_run: "str | None" = None
 
@@ -17104,6 +17339,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # Falls back to ctx["sessions"] so existing code paths are unaffected if chats.json
         # does not yet exist (migration seeds it on first access, but guard anyway).
         _chat_resume_id: "str | None" = None
+        _target_chat: "dict | None" = None
         try:
             async with _chats_lock():
                 _chat_entry = _ensure_chat_entry(ctx, project["id"], session_key)
@@ -17128,6 +17364,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
             print(f"[api_project_chat] chats resolve error (falling back): {_ce}")
         resume_sid = (_chat_resume_id if _chat_resume_id is not None
                       else (ctx["sessions"].get(session_key) if _spec.is_default else None))
+        if _is_compact and _req_chat_id and _active_chat_id_for_run != _req_chat_id:
+            resume_sid = None   # the chat went away meanwhile: never compact another one's session
         resume_sid = await _live_resume_id(_spec, ctx, session_key, cwd, resume_sid)
         _chat_run_sid = resume_sid
         # Project secrets are injected into the agent's env (values only in-process, not in the API).
@@ -17155,7 +17393,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
         try:
             # A pending rotation summary is Claude's (an adapter chat's /rotate arms its own
             # chat-scoped block instead), so only a Claude run may consume it.
-            if _spec.is_default:
+            # spec-102 §6.2: nothing is put in front of `/compact`, and nothing is consumed by it.
+            if _spec.is_default and not _is_compact:
                 effective_prompt, _injected = _inject_pending_handoff(
                     ctx, session_key, prompt, resume_sid,
                 )
@@ -17167,7 +17406,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # spec-075 Phase A: inject context pack on first turn of a fresh session.
         # Prepended BEFORE the handoff block (order: pack → handoff summary → user prompt).
         # Gated: the selected runtime has no continuity id AND both settings are enabled.
-        if resume_sid is None:
+        if resume_sid is None and not _is_compact:
             try:
                 if (_get_global_setting("context_pack_enabled", True)
                         and _project_context_pack_enabled(project)):
@@ -17194,6 +17433,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # the engine ever saw the block would lose it silently, and the next engine would
         # then answer a conversation it knows nothing about with no sign anything was lost.
         _armed_handoff = (_run_chat or {}).get("runtime_handoff") if isinstance(_run_chat, dict) else None
+        if _is_compact:
+            _armed_handoff = None   # spec-102 §6.2: kept for the next message, stale check included
         if isinstance(_armed_handoff, dict) and _handoff_is_stale(_armed_handoff,
                                                                  _provider_for_run, _run_backend):
             print(f"[handoff] {session_key}: armed for "
@@ -17214,14 +17455,21 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # ephemeral=False: chat sessions share state with the project (resumable, context-tracked).
         # effort: None when think_mode is absent/unknown (preserves _DEFAULT_EFFORT); otherwise the
         # exact ladder value low|medium|high|xhigh|max passed straight through to the SDK.
-        if run_engine is None:
+        if _is_compact and resume_sid is None:
+            _refused = _no_compaction_session()     # gone since the check above: the engine is not called
+        elif run_engine is None:
             raise RuntimeError(f"{_provider_for_run} engine unavailable")
         # A prompt sent into a session the cockpit already knows is recorded BEFORE the engine
         # runs: a restart mid-turn (restart-self.sh aborts every live turn) never reaches the
         # `result` event that records it afterwards, and the operator's last message would then
         # read as unverified at the next crossing.
         await _note_send(_spec, ctx, resume_sid, effective_prompt)
-        if not _spec.is_default:
+        _native_early = (
+            _spec.early_compact == "native" and not _is_compact and _context_rotation_on()
+            and (_auto_rotate or (_target_chat or {}).get("early_compact") is True))
+        if _refused is not None:
+            _engine_gen = _refused_turn(_refused)
+        elif not _spec.is_default:
             _engine_gen = run_engine(
                 project_name=name, cwd=cwd, prompt=effective_prompt,
                 session_key=session_key, model=model,
@@ -17230,6 +17478,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
                 plan_mode=_plan_mode, multi_agent=_ultracode,
                 chat_id=_active_chat_id_for_run, entrypoint="chat", env=project_secrets,
                 **({"codex_account": _run_codex_account} if _run_codex_account else {}),
+                **({"early_compact": True} if _native_early else {}),
             )
         else:
             _engine_gen = run_engine(
@@ -17324,7 +17573,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
             elif etype == "tool":
                 # tool_data already computed above for buffering — reuse it
                 await _send({"type": "tool", **tool_data, "seq": _live_ev.get("seq")})
-            elif etype == "context":
+            elif etype in ("context", "compact_start", "compact", "compact_failed"):
                 await _send(_live_ev)
             elif etype == "result":
                 _chat_last_result_event = event  # Phase D: capture for auto-resume
@@ -17355,6 +17604,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
                 if _new_id:
                     _chat_run_sid = _new_id
                 await _note_send(_spec, ctx, _new_id, effective_prompt)
+                await _remember_result(ctx, _spec.name, _new_id or resume_sid, event,
+                                       local=bool(_run_backend))
                 # The public result frame names the id under the record field its provider
                 # persists it in; every other provider's field is present and null.
                 _id_fields = {f: None for f in providers.continuity_fields()}
@@ -17409,8 +17660,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
                         ctx, project.get("id"), provider=_provider_for_run,
                         continuity_id=_new_id,
                     )
-                ctx_tokens = event.get("context_tokens", 0)
-                _chat_final_ctx_tokens = ctx_tokens  # captured for post-turn auto-rotate (finally)
+                _chat_result = event  # for post-turn early compaction (finally)
                 # Spec-022: pass through per-turn cost visibility fields
                 # utilization: best-effort from 60s-cached oauth data — never make a fresh call here
                 _utilization: float | None = None
@@ -17419,26 +17669,15 @@ async def api_project_chat(req: web.Request) -> web.Response:
                     # the plan window that matters now — not every plan has a 5-hour one
                     _lead = _lead_plan_window(_cached)
                     _utilization = _lead[1].get("utilization") if _lead else None
-                # Codex reports its own window. Claude's cost thresholds can exceed that
-                # entire window, and its configured maximum is not a fallback for Codex.
-                _ev_window = event.get("context_window")
-                if _provider_for_run == "codex":
-                    meter = _codex.context_fields(ctx_tokens, _ev_window)
-                else:
-                    meter = {
-                        "context_tokens": ctx_tokens,
-                        "context_window": (_ev_window if not _spec.is_default and type(_ev_window) is int
-                                           and _ev_window > 0 else CONTEXT_WINDOW),
-                        "context_warn_at": CONTEXT_WARN_AT,
-                        "context_warn_red": CONTEXT_WARN_RED,
-                        "context_rotate_at": CONTEXT_ROTATE_AT,
-                    }
+                # the engine's own reading, for API clients (the cockpit's UI reads `context` events)
+                meter = {key: event.get(key) for key in _READING_KEYS}
+                meter["context_approx"] = bool(meter["context_approx"])
                 _ctx_warn = False
                 try:
                     _ctx_warned: "set | None" = ctx.get("context_warned")
                     if (
                         _ctx_warned is not None
-                        and meter["context_tokens"] is not None and meter["context_warn_at"] is not None
+                        and meter["context_tokens"] and meter["context_warn_at"] is not None
                         and meter["context_tokens"] >= meter["context_warn_at"]
                         and session_key not in _ctx_warned
                     ):
@@ -17487,6 +17726,9 @@ async def api_project_chat(req: web.Request) -> web.Response:
                     # every other subtype — additive key, no schema break).
                     "output_file": event.get("output_file"),
                     **({"text": event["text"]} if event.get("text") else {}),
+                    # spec-102 §5.4: how full the sub-agent's own context is, when it says
+                    **{k: event[k] for k in ("context_tokens", "context_window")
+                       if event.get(k) is not None},
                 })
             elif etype == "peer_message":
                 # A delivery from another Claude Code session (peer/channel/coordinator). Real
@@ -17500,10 +17742,6 @@ async def api_project_chat(req: web.Request) -> web.Response:
                     "from_session": event.get("from_session"),
                     "text": event.get("text") or "",
                 })
-            elif etype == "compact":
-                # The session goes on from a summary: the context warning may fire again once it
-                # grows back (the feed and the meter learn of it from the bus record above).
-                _context_warn_rearm(ctx, session_key)
             elif etype == "model_info":
                 # FIX 1(e): forward model_info (fallback alert) to the cockpit client via SSE.
                 # Reuses the existing _send path — no new endpoints needed.
@@ -17519,12 +17757,12 @@ async def api_project_chat(req: web.Request) -> web.Response:
 
         # Spec-035: mark turn as done before sending the final SSE frame
         _live_turn_finish(session_key, "done")
-        _chat_run_ok = True
+        _chat_run_ok = _refused is None
         await _send({"type": "done"})
 
         # spec-034 L2: board reconciler — schedule as background task (never blocks the response).
         _reconcile_fn = ctx.get("reconcile_board")
-        if _provider_for_run == "claude" and _reconcile_fn is not None:
+        if _provider_for_run == "claude" and _reconcile_fn is not None and not _is_compact:
             _agent_reply = "\n".join(_chat_answer_parts).strip()
             asyncio.ensure_future(
                 _reconcile_fn(cwd=cwd, name=name, user_msg=prompt, agent_summary=_agent_reply,
@@ -17573,16 +17811,17 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # spec-069 P3 (RC#3): after the continuation decision, reconcile stuck monitors from
         # the transcript. Placed AFTER _maybe_schedule_bg_continuation (RC#2 non-regression).
         _reconcile_monitors_from_transcript(ctx, session_key, project["id"])
-        # Cost control: if this turn pushed context past the opt-in cap, queue a native `/compact`
+        # Cost control: if this turn pushed context past the early point, queue a `/compact`
         # so the tail can't keep re-billing a bloated prompt every turn (_maybe_auto_rotate). Runs
         # after the sentinel is released and BEFORE the queue drain below, so the compaction goes
         # ahead of a message that was already waiting. Guarded; never breaks teardown.
-        if (_provider_for_run == "claude" and _chat_run_ok
-                and _chat_final_ctx_tokens is not None):
+        if _spec.early_compact == "queue" and _chat_run_ok and _chat_result is not None:
             try:
-                await _maybe_auto_rotate(ctx, project, session_key, _chat_final_ctx_tokens,
-                                         opt_in=_auto_rotate, chat_id=_active_chat_id_for_run,
-                                         prompt=prompt)
+                await _maybe_auto_rotate(
+                    ctx, project, session_key, _chat_result, provider=_spec.name,
+                    session_id=_chat_run_sid, chat_id=_active_chat_id_for_run, prompt=prompt,
+                    opt_in=_auto_rotate
+                    or _chat_early_compact(ctx, project["id"], _active_chat_id_for_run))
             except Exception as _ar_exc:
                 print(f"[auto-rotate] post-turn trigger error: {_ar_exc!r}")
 
@@ -17907,6 +18146,8 @@ async def api_project_rotate(req: web.Request) -> web.Response:
     {ok: true, reset: true} on success, {ok: true, reset: false} when there is
     nothing to clear (no active session).  409 if the project is currently running.
 
+    spec-102: a requested handoff that cannot be prepared refuses with 409 and changes nothing.
+
     spec-042: accepts optional JSON body {handoff: true} to generate a cheap haiku
     summary of the current session transcript BEFORE clearing the session.  The summary
     is stored in pending_handoff[session_key] and persisted to disk so it survives
@@ -18000,6 +18241,7 @@ async def _rotate_adapter_chat(ctx: dict, project: dict, session_key: str, do_ha
 
     text = ""
     if do_handoff:
+        # spec-102 §6.5: handoff or nothing
         try:
             rows = await _adapter_rotation_source(ctx, project, spec, chat, session_id)
             if rows:
@@ -18008,11 +18250,10 @@ async def _rotate_adapter_chat(ctx: dict, project: dict, session_key: str, do_ha
                     to_label=f"{spec.label} (new session)", from_file=spec.name == "grok",
                 )["text"]
         except Exception as exc:
-            if spec.name == "codex":
-                return {"refused": "Could not prepare the handoff. Your Codex thread is still active."}
-            print(f"[{spec.name}] rotate: handoff build failed (continuing with a blank reset): {exc!r}")
-        if spec.name == "codex" and not text:
-            return {"refused": "No history available for a handoff. Your Codex thread is still active."}
+            print(f"[{spec.name}] rotate: handoff build failed, nothing changed: {exc!r}")
+            return {"refused": f"Could not prepare the handoff. Your {spec.label} session is still active."}
+        if not text:
+            return {"refused": f"No history available for a handoff. Your {spec.label} session is still active."}
 
     async with _chats_lock():
         fresh = _load_chats(ctx)
@@ -18051,7 +18292,7 @@ async def _rotate_adapter_chat(ctx: dict, project: dict, session_key: str, do_ha
             "kind": "session_rotated", "source": trigger, "trigger": trigger,
             "chat_id": chat.get("id"),
             "context_tokens": context_tokens,
-            "threshold": CONTEXT_ROTATE_AT if trigger == "auto" else None,
+            "threshold": _context_meter.cost_caps()[2] if trigger == "auto" else None,
             "handoff": stored,
         }, persist=True)
     except Exception as exc:  # noqa: BLE001
@@ -18078,7 +18319,8 @@ async def _rotate_session_core(ctx: dict, project: dict, session_key: str, do_ha
       {"ok": True, "reset": True,  "handoff": bool}  — rotated
       {"ok": True, "reset": False, "reason": str}    — nothing to clear
       {"busy": True}                                  — a turn is in flight; caller decides 409/skip
-      {"refused": str}                                — a handoff would leave the local backend
+      {"refused": str}                                — a requested handoff cannot be prepared (or
+                                                        would leave the local backend); nothing changed
     """
     # Refuse if project is currently running (a turn in flight) — caller maps to 409 / skip.
     if ctx["running"].get(session_key) is not None:
@@ -18138,9 +18380,12 @@ async def _rotate_session_core(ctx: dict, project: dict, session_key: str, do_ha
 
         # spec-042: build handoff summary BEFORE clearing so we still have the session_id.
         # Build outside the chats lock — _build_handoff may await and could deadlock.
+        # spec-102 §6.5: handoff or nothing. Without a digest the session, its live client and its
+        # monitors stay. (A digest of facts only, the summary model having failed, is a digest.)
         stored = False
         if do_handoff:
             sid_for_handoff = effective_sid
+            summary = ""
             if sid_for_handoff:
                 cwd = project.get("cwd") or ""
                 if not cwd:
@@ -18149,25 +18394,25 @@ async def _rotate_session_core(ctx: dict, project: dict, session_key: str, do_ha
                     cwd = _topic.get("cwd", "") if isinstance(_topic, dict) else ""
                 try:
                     summary = await _build_handoff(ctx, session_key, cwd, sid_for_handoff)
-                    if summary:
-                        ctx["pending_handoff"][session_key] = summary
-                        ctx.get("save_handoff", lambda: None)()
-                        stored = True
-                        print(f"[api_project_rotate] handoff summary stored for {session_key} ({len(summary)} chars)")
-                        # Auto-title the closed session (best-effort, never blocks reset)
-                        try:
-                            _labels = _load_session_labels(ctx)
-                            if sid_for_handoff not in _labels:  # never override a manual rename
-                                _title = await _build_session_title(summary)
-                                if _title:
-                                    _labels[sid_for_handoff] = _title
-                                    _save_session_labels(ctx, _labels)
-                                    print(f"[handoff] auto-titled session {sid_for_handoff}: {_title!r}")
-                        except Exception as _title_exc:
-                            print(f"[handoff] auto-title failed (non-blocking): {_title_exc!r}")
                 except Exception as _hoff_exc:
-                    # Never block the reset because of a summary failure
-                    print(f"[api_project_rotate] handoff build failed (continuing with blank reset): {_hoff_exc!r}")
+                    print(f"[api_project_rotate] handoff build failed: {_hoff_exc!r}")
+            if not summary:
+                return {"refused": "Could not prepare the handoff. Your session is still active."}
+            ctx["pending_handoff"][session_key] = summary
+            ctx.get("save_handoff", lambda: None)()
+            stored = True
+            print(f"[api_project_rotate] handoff summary stored for {session_key} ({len(summary)} chars)")
+            # Auto-title the closed session (best-effort, never blocks reset)
+            try:
+                _labels = _load_session_labels(ctx)
+                if sid_for_handoff not in _labels:  # never override a manual rename
+                    _title = await _build_session_title(summary)
+                    if _title:
+                        _labels[sid_for_handoff] = _title
+                        _save_session_labels(ctx, _labels)
+                        print(f"[handoff] auto-titled session {sid_for_handoff}: {_title!r}")
+            except Exception as _title_exc:
+                print(f"[handoff] auto-title failed (non-blocking): {_title_exc!r}")
 
         # Clear BOTH layers atomically.
         # Order: clear chats.json first (source of truth), then sessions (derived cache),
@@ -18236,7 +18481,7 @@ async def _rotate_session_core(ctx: dict, project: dict, session_key: str, do_ha
                 "source": trigger,
                 "trigger": trigger,
                 "context_tokens": context_tokens,
-                "threshold": CONTEXT_ROTATE_AT if trigger == "auto" else None,
+                "threshold": _context_meter.cost_caps()[2] if trigger == "auto" else None,
                 "handoff": stored,
             }, persist=True)
         except Exception as _rot_evt_exc:
@@ -18264,46 +18509,55 @@ async def _rotate_session_core(ctx: dict, project: dict, session_key: str, do_ha
             _spawn_bg(_chat_queue_redrain_soon(ctx, session_key))
 
 
-async def _maybe_auto_rotate(ctx: dict, project: dict, session_key: str, ctx_tokens: int,
+async def _maybe_auto_rotate(ctx: dict, project: dict, session_key: str, reading: dict,
+                             *, provider: str = "claude", session_id: "str | None" = None,
                              opt_in: bool = False, chat_id: "str | None" = None,
                              prompt: "str | None" = None) -> None:
-    """Post-turn auto-compaction of a Claude chat: when its context crosses CONTEXT_ROTATE_AT, put a
-    `/compact` at the head of the chat queue so the CLI compacts the SAME session with its own
-    summary. Default OFF per chat (opt_in=True enables — composer toggle); CONTEXT_ROTATION stays
-    the global kill-switch. The name is historical: this used to rotate to a NEW session with our
-    handoff digest, which kept less of what the next turns need (measured 2026-12-19 on five real
-    compaction points: 69% vs 92% of continuation facts recalled; GOTCHAS §Misc). Our handoff
-    stays for switching engines, where a native summary cannot travel.
+    """Early compaction for the engines the cockpit drives (`early_compact == "queue"`, spec-102
+    §6.4): when a turn's `reading` is past the early point, put a `/compact` at the head of the chat
+    queue, so the engine compacts the SAME session with its own summary. Default OFF per chat
+    (`opt_in`); CONTEXT_ROTATION=0 stays the global kill-switch. The name is historical: this used to
+    rotate to a NEW session with our handoff digest, which kept less of what the next turns need
+    (measured 2026-12-19 on five real compaction points: 69% vs 92% of continuation facts recalled;
+    GOTCHAS §Misc). Our handoff stays for switching engines, where a native summary cannot travel.
 
     Called after the turn released its running sentinel. Best-effort: never raises into the
-    caller. Three guards keep it from compacting twice in a row: the turn that just ended was
-    itself a `/compact`; a `/compact` is already queued; the queued item carries
-    auto_rotate=False, so its own end never re-arms this (and the engine reports the
-    post-compaction size for that turn)."""
+    caller. `context_meter.early_due` asks for real growth since the last compaction, or a window
+    mostly filled by the fixed part would compact after every answer. Three guards keep it from
+    compacting twice in a row: the turn that just ended was itself a `/compact`; a `/compact` of this
+    chat is already queued or running; the queued item carries auto_rotate=False, so its own end
+    never re-arms this."""
     try:
-        if not (CONTEXT_ROTATION and opt_in):
+        if not (opt_in and _context_rotation_on()) or _context_meter.is_compact_command(prompt):
             return
-        if not ctx_tokens or ctx_tokens < CONTEXT_ROTATE_AT:
+        tokens = reading.get("context_tokens")
+        record = _context_meter.recall(ctx.get("DATA"), provider, session_id)
+        if not _context_meter.early_due(
+                tokens, early_at=reading.get("context_early_at"),
+                compact_at=reading.get("context_compact_at"),
+                after_compact=(record or {}).get("after_compact"), fixed=reading.get("context_fixed")):
             return
-        if _is_compact_command(prompt):
-            return
-        if time.time() - _compact_inflight.get(session_key, 0.0) < _COMPACT_INFLIGHT_MAX_SEC:
+        # chats share a session_key, so "this chat" is the pair
+        key = (session_key, chat_id)
+        if time.time() - _compact_inflight.get(key, 0.0) < _COMPACT_INFLIGHT_MAX_SEC:
             return  # queued by an earlier turn and not finished yet (queued OR already running)
-        if any(_is_compact_command(it.get("text")) for it in _chat_queue_get(session_key)):
+        if any(_context_meter.is_compact_command(it.get("text")) and it.get("chat_id") == chat_id
+               for it in _chat_queue_get(session_key)):
             return
         item = _chat_queue_enqueue(session_key, "/compact", chat_id=chat_id,
-                                   project_id=project.get("id"), auto_rotate=False, front=True)
+                                   project_id=project.get("id"), auto_rotate=False, front=True,
+                                   early=True)
         if item is None:
             print(f"[auto-compact] skipped {session_key}: chat queue is full")
             return
-        _compact_inflight[session_key] = time.time()
-        print(f"[auto-compact] queued /compact for {session_key} at {ctx_tokens} tok "
-              f"(>= {CONTEXT_ROTATE_AT})")
+        _compact_inflight[key] = time.time()
+        print(f"[auto-compact] queued /compact for {session_key} at {tokens} tok "
+              f"(>= {reading.get('context_early_at')})")
         _bus_publish(session_key, {
             "kind": "auto_compact",
             "source": "chat",
-            "context_tokens": ctx_tokens,
-            "threshold": CONTEXT_ROTATE_AT,
+            "context_tokens": tokens,
+            "threshold": reading.get("context_early_at"),
             **({"chat_id": chat_id} if chat_id else {}),
         }, persist=False)
         _spawn_bg(_chat_queue_redrain_soon(ctx, session_key))
@@ -18311,13 +18565,23 @@ async def _maybe_auto_rotate(ctx: dict, project: dict, session_key: str, ctx_tok
         print(f"[auto-compact] failed for {session_key} (non-blocking): {exc!r}")
 
 
-# session_key -> when _maybe_auto_rotate queued a `/compact` that has not finished executing. The
-# queue alone cannot say "a compaction is pending": the drain removes the item the moment it starts
-# it, and a turn that ends while it runs (a direct send that slipped in, a message drained ahead of
-# it) would queue a second one — a summary of the summary. Cleared when the queued item's turn
-# ends; the age cap only keeps a lost clear from disabling auto-compaction for good.
-_compact_inflight: "dict[str, float]" = {}
+# (session_key, chat_id) -> when _maybe_auto_rotate queued a `/compact` that has not finished
+# executing. The queue alone cannot say "a compaction is pending": the drain removes the item the
+# moment it starts it, and a turn that ends while it runs (a direct send that slipped in, a message
+# drained ahead of it) would queue a second one — a summary of the summary. Cleared when the queued
+# item's turn ends; the age cap only keeps a lost clear from disabling auto-compaction for good.
+_compact_inflight: "dict[tuple, float]" = {}
 _COMPACT_INFLIGHT_MAX_SEC = 900
+# session_keys whose running turn is a `/compact` the cockpit queued itself: its engine says
+# "manual", the operator is told "early".
+_early_runs: "set[str]" = set()
+
+
+def _chat_early_compact(ctx: dict, project_id: str, chat_id: "str | None") -> bool:
+    """The chat's own "Compact early" switch, read by chat id (a deleted chat is off)."""
+    chats = (_load_chats(ctx).get(project_id) or {}).get("chats", [])
+    chat = next((c for c in chats if c.get("id") == chat_id), None)
+    return bool(chat and chat.get("early_compact") is True)
 
 
 def _context_warn_rearm(ctx: dict, session_key: str) -> None:
@@ -18331,10 +18595,76 @@ def _context_warn_rearm(ctx: dict, session_key: str) -> None:
         pass
 
 
-def _is_compact_command(text: "str | None") -> bool:
-    """True for a `/compact` prompt (with or without instructions after it)."""
-    first = (text or "").strip().split(maxsplit=1)
-    return bool(first) and first[0] == "/compact"
+def _note_compaction(ctx: dict, session_key: str, provider: str, event: dict) -> None:
+    """`ctx["note_compaction"]`: every engine calls this when a compaction finishes, in every lane.
+    Writes the one `session_compacted` timeline row and re-arms the context warning."""
+    try:
+        trigger = event.get("trigger")
+        if trigger == "manual" and session_key in _early_runs:
+            trigger = "early"
+        _timeline_append(session_key, {
+            "kind": "session_compacted", "provider": provider, "trigger": trigger,
+            "pre_tokens": event.get("pre_tokens"), "post_tokens": event.get("post_tokens"),
+            "duration_ms": event.get("duration_ms"), "item_id": event.get("item_id")})
+        _context_warn_rearm(ctx, session_key)
+    except Exception as exc:  # noqa: BLE001 - bookkeeping must not end a turn
+        print(f"[compact] {session_key}: could not record the compaction: {exc!r}")
+
+
+def _register_note_compaction(ctx: dict) -> None:
+    ctx["note_compaction"] = functools.partial(_note_compaction, ctx)
+
+
+def _store_reading(data_dir, provider: str, session_id: "str | None", reading: dict, *,
+                   model: "str | None", local: bool) -> None:
+    """Keep a measured size and the limits its event carried. Never raises (context_meter)."""
+    _context_meter.remember(
+        data_dir, provider, session_id, tokens=reading.get("context_tokens"),
+        window=reading.get("context_window"), compact=reading.get("context_compact_at"),
+        fixed=reading.get("context_fixed"), model=model, local=local)
+
+
+async def _remember_result(ctx: dict, provider: str, session_id: "str | None", event: dict, *,
+                           local: bool) -> None:
+    """After a `result` with an id (spec-102 §6.7), for the engines whose files cannot answer later.
+
+    Only a size this turn MEASURED is stored. A turn without a model request (a stopped or a manual
+    compaction) reports the old size or an estimate, and storing that would stamp it as new; the
+    engines record their own compactions."""
+    if provider not in ("claude", "grok") or not session_id or event.get("context_approx"):
+        return
+    if not (event.get("fresh_tokens") or 0) + (event.get("cache_read_tokens") or 0):
+        return
+    model = event.get("model_requested") if provider == "claude" else event.get("model")
+    await asyncio.to_thread(_store_reading, ctx.get("DATA"), provider, session_id, event,
+                            model=model, local=local)
+
+
+# The ContextReading keys (context_meter.reading), passed through to the direct `result` frame.
+_READING_KEYS = tuple(_context_meter.reading("claude", None, None))
+
+
+class _CompactRefused(RuntimeError):
+    """`/compact` that cannot run; `code` is what a client reads (spec-102 §4.6)."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _no_compaction_session() -> _CompactRefused:
+    return _CompactRefused("nothing_to_compact", "Nothing to compact: this chat has no session yet.")
+
+
+def _cannot_compact(spec: "providers.ProviderSpec") -> "_CompactRefused | None":
+    if spec.capabilities().get("compact"):
+        return None
+    return _CompactRefused("compact_unsupported", f"{spec.label} cannot compact a session.")
+
+
+async def _refused_turn(exc: Exception):
+    """An engine that only says why the turn did not run."""
+    yield {"type": "error", "exc": exc}
 
 
 # ─────────────────────────── Session context (session-context) ─────────────
@@ -21857,6 +22187,7 @@ async def start(ctx: dict) -> None:
         _chat_trace_init(ctx)
         # Chat message queue: initialise persistence and reload surviving items (DATA/chat-queue.json)
         _chat_queue_init(ctx)
+        _register_note_compaction(ctx)   # spec-102: engines report finished compactions
         _forget.configure(env_factory=_forget_env)   # spec-098: resume interrupted forgets
         _settings_init(ctx)
         _ui_state_init(ctx)

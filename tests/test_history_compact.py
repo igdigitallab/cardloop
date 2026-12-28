@@ -108,14 +108,15 @@ def test_an_ordinary_local_command_stdout_is_left_alone(tmp_path):
 
 
 @pytest.mark.parametrize("env,expected", [
-    ({}, 1_000_000),
+    ({}, None),                                                   # nothing says: never a guess (H14)
     ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "500k"}, 500_000),
     ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400K"}, 400_000),
     ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"}, 300_000),
     ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1M"}, 1_000_000),
     ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "2M"}, 1_000_000),       # never past the model's own
-    ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "auto"}, 1_000_000),     # not a size: the model default
+    ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "auto"}, None),          # not a size: the CLI picks its own
+    ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "50k"}, 100_000),        # the CLI raises it to 100K
     ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "500k", "CONTEXT_WINDOW": "800000"}, 800_000),
 ])
 def test_the_meter_window_follows_the_clis_auto_compact_window(env, expected):
-    assert _webapp._context_window_from_env(env) == expected
+    assert _webapp._env_context_window(env) == expected

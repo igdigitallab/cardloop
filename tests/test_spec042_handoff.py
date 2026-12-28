@@ -160,13 +160,22 @@ async def test_rotate_handoff_true_stores_summary(aiohttp_client, tmp_path):
     assert ctx["sessions"].get(session_key) is None
 
 
-async def test_rotate_handoff_true_empty_summary_not_stored(aiohttp_client, tmp_path):
-    """If _build_handoff returns "", handoff is NOT stored and response has handoff:false."""
+async def test_rotate_handoff_true_empty_summary_changes_nothing(aiohttp_client, tmp_path, monkeypatch):
+    """spec-102 §6.5: handoff or nothing. _build_handoff returning "" refuses with 409; the session
+    stays, its live client is not evicted and its monitors survive."""
     project_dir = tmp_path / "myproject"
     project_dir.mkdir()
     ctx = _make_ctx(tmp_path, project_dir)
     session_key = "1001:42"
     ctx["sessions"][session_key] = "active-session-id"
+    ctx["live_clients"] = {session_key: object()}
+    evicted: list = []
+
+    async def _evict(sk, c):
+        evicted.append(sk)
+
+    ctx["evict_live_client"] = _evict
+    monkeypatch.setitem(_webapp._monitors, session_key, {"m1": {"kind": "agent", "status": "done"}})
 
     async def _fake_build_handoff_empty(ctx, sk, cwd, sid):
         return ""
@@ -181,12 +190,13 @@ async def test_rotate_handoff_true_empty_summary_not_stored(aiohttp_client, tmp_
             headers=_auth_headers(ctx),
         )
 
-    assert resp.status == 200
-    data = await resp.json()
-    assert data["ok"] is True
-    assert data["reset"] is True
-    assert data["handoff"] is False, f"Empty summary → handoff:false, got {data}"
+    assert resp.status == 409
+    assert "still active" in (await resp.json())["error"]
+    assert ctx["sessions"].get(session_key) == "active-session-id"
     assert session_key not in ctx["pending_handoff"]
+    assert not evicted, "the live client must stay"
+    assert "m1" in _webapp._monitors[session_key], "monitors must stay"
+    assert not ctx["running"].get(session_key), "the slot is released"
 
 
 # ─────────────────────────── 3. rotate {handoff:false} / no body ─────────────

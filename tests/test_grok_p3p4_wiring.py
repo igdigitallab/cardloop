@@ -202,7 +202,7 @@ async def test_history_explicit_codex_id_wins_over_an_active_grok_chat(
         return {"thread": {}}
 
     monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
-    monkeypatch.setattr(_webapp._codex, "history_messages", lambda payload: [])
+    monkeypatch.setattr(_webapp._codex, "history_messages", lambda payload, ledger=None: [])
     client = await aiohttp_client(app)
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history?codex_thread_id=thread-zzzz9999",
                             headers=_auth(fake_ctx))
@@ -1569,7 +1569,7 @@ async def test_a_grok_rotate_without_the_handoff_flag_is_a_blank_reset(
     assert rec["grok_session_id"] is None and rec["runtime_handoff"] == {"text": "OLD"}
 
 
-async def test_a_grok_rotate_whose_history_cannot_be_read_still_resets(
+async def test_a_grok_rotate_whose_history_cannot_be_read_changes_nothing(
     aiohttp_client, rotate_ctx, app, grok_on, monkeypatch, capsys
 ):
     ctx = rotate_ctx
@@ -1580,10 +1580,11 @@ async def test_a_grok_rotate_whose_history_cannot_be_read_still_resets(
 
     monkeypatch.setattr(_webapp, "_grok_session_messages", boom)
     client = await aiohttp_client(app)
-    assert await _rotate(client, ctx, handoff=True) == (200, {"ok": True, "reset": True, "handoff": False})
+    status, body = await _rotate(client, ctx, handoff=True)
+    assert status == 409 and "still active" in body["error"]
     rec = _chat_record(ctx)
-    assert rec["grok_session_id"] is None and "runtime_handoff" not in rec
-    assert "[grok] rotate: handoff build failed (continuing with a blank reset)" in capsys.readouterr().out
+    assert rec["grok_session_id"] == SID1 and "runtime_handoff" not in rec and "rotated_from" not in rec
+    assert "[grok] rotate: handoff build failed, nothing changed" in capsys.readouterr().out
 
 
 async def test_rotating_a_codex_chat_clears_the_codex_thread_and_arms_its_own_block(
