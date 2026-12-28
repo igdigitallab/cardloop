@@ -7,6 +7,22 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Changed — one context meter and one compaction for every engine
+- Claude, Codex, Grok and local chats show the same meter (`221K / 258K · 86%`), with a notch where the
+  engine compacts by itself. Press it for what is free, the part compaction cannot remove, the prompt cache,
+  and the actions: Compact now, Compact early, Recap, New session.
+- **Compact now works on every engine**, in the same chat, and so does a typed `/compact`. Codex used to
+  receive `/compact` as an ordinary message.
+- A compaction is visible: the run bar says "Compacting context" with the time, then the feed shows the size
+  before and after, the saving and the duration, also after a reload.
+- "Compact early" is a per-chat switch, off by default and now kept on the server, for every engine.
+- Fixed: after a Claude compaction the meter read tens of thousands of tokens too low until the next answer.
+- Fixed: the prompt cache was called cold after 5 minutes while it lives for an hour.
+- Fixed: compacting a Grok chat removed everything before it from the scroll-back, and after a reload its
+  meter read about ten times too low.
+- Fixed: a handoff that could not be prepared still reset a Claude or Grok chat, leaving it blank. Now
+  nothing changes.
+
 ### Added — a local model that can do what a subscription does
 - **Its real context window.** A chat on the local backend was drawn against the cloud window ("60K / 1M"),
   and the CLI assumed 200K for a model it does not know, while ollama silently drops the start of an

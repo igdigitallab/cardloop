@@ -29,7 +29,9 @@ Navigation guide for the codebase. Source of truth = the code; this file is the 
 - **`run_engine(...)` (engine.py)** — `async def -> AsyncGenerator[dict, None]`. Drives the Claude Agent SDK, yields events `{tool|text|result|rate_limit|error}`. **Transport-agnostic.** All channels are its consumers. Change agent logic → here.
 - **`run_codex_engine(...)` (codex_engine.py)** — isolated optional adapter for ChatGPT subscription-authenticated Codex threads. Handles discovery, start/resume/read/list, normalized events, usage, plan sandbox, native subagents, and interrupt. It is lazy-imported and gated by `CODEX_ENABLED`.
 - **`run_grok_engine(...)` (grok_engine.py)** — isolated optional adapter for the official `grok` CLI on a SuperGrok subscription (spec-095). One `grok agent --no-leader stdio` process per turn spoken to over ACP; hermetic env allowlist; a generated custom sandbox profile + login in its own `GROK_HOME` (`<data>-grok-home`, NEXT TO the data dir — the data dir is hidden from the model as one directory); a data dir or home reached through a symlink in the project is refused; the first verified login is pinned (`<data>/grok_account.json`) because `auth.json` is writable by the model's shell; folder trust pinned; a wire tripwire for MCP/hook starts; a cached real-turn sandbox-denial probe gates availability; `GrokTurn.interrupt()` is the Stop handle. Gated by `GROK_ENABLED` only: choosing Grok in the picker is the consent (no per-project switch). Runbook → `docs/GROK.md`, traps → GOTCHAS.md §Grok.
-- **`grok_history.py`** — disk reader for Grok sessions under `<GROK_HOME>/sessions/<urlencoded cwd>/<id>/`: `history_messages` (display rows, 100 cap), `list_sessions`, `session_exists`, `session_context`, `search_sessions`. Blocking IO (call via `run_in_executor`); its rows are untrusted (the model's own shell can write them).
+- **`context_meter.py`** (spec-102) — the one context policy for every engine, a leaf module (standard library only): the `ContextReading` fields and thresholds (`reading`, `compact_at`, `early_due`), the `/compact` command (`is_compact_command`), and the store of the last measured size per session, `data/context_readings.json` (`remember`, `recall`, `limits_for`, `drop`; numbers and ids, never text).
+- **Context events** — besides the events above, every chat engine yields `context` (a `ContextReading`), `compact_start`, `compact` and `compact_failed`, and calls `ctx["note_compaction"]` when a compaction finishes (`webapp._note_compaction`: the `session_compacted` timeline row). The meter has two sources, `context` events and the history response. Contract: docs/API.md, Context and compaction.
+- **`grok_history.py`** — disk reader for Grok sessions under `<GROK_HOME>/sessions/<urlencoded cwd>/<id>/`: `history_feed` (rows plus `feed_id`; a compacted session is read from `updates.jsonl`), `history_messages` (display rows, 100 cap), `list_sessions`, `session_exists`, `session_context`, `search_sessions`. Blocking IO (call via `run_in_executor`); its rows are untrusted (the model's own shell can write them).
 - **`grok_usage.py`** — reader/aggregator of the engine's own ledgers `data/grok_usage.jsonl` and `data/grok_limit_errors.jsonl`; `summary()` is the `providers.grok` block of `/api/usage/dashboard` (`limits` always `null`, `notional_usd` = API-equivalent, local 5 h / 7 d counters).
 - **`grok_jsonl.py`** — shared bounded JSONL readers (`open_regular`, `read_small`, `iter_jsonl`: `O_NOFOLLOW`, regular files only, byte windows, giant/malformed lines skipped) used by `grok_history` and `grok_usage`.
 - **`grok_sends.py`** — the send ledger `data/grok_sent/<session-id>`: SHA-256 of every prompt the cockpit sent into a Grok session, written through `ProviderSpec.note_send`; `tag_rows` marks a user row `verified` only if it matches, and `handoff.build_handoff` never carries an unverified one as a constraint.
@@ -100,6 +102,9 @@ web/src/
 │   ├── storage.ts            readLS/writeLS (localStorage)
 │   ├── providers.ts          ⭐ the ONE provider table (Claude/Codex/Grok): label, tag, continuity + model field, servesDefaultModel, reportsLimits; mirrors providers.py
 │   ├── providerUsage.ts      Codex + Grok usage blocks → one shape · refusal.ts: the server's 409 sentence vs busy/stale · settingsPayload.ts: what Settings may POST
+│   ├── contextMeter.ts       pure logic of the meter: chip, panel, banner, cache state, the one token formatter
+│   ├── compaction.ts         "is a compaction running" reducer (no timers) + the compaction rows of the feed
+│   ├── chatContext.ts        one reducer for what a chat knows about its context, and every reset of it
 │   └── runtimeStatus.ts      the runtime pill's rows (Grok = muted "limits not reported")
 ├── hooks/
 │   ├── useChatStream.ts      ⭐ chat SSE stream (reader, chunk-safe parsing)
@@ -111,6 +116,8 @@ web/src/
 │   ├── ProjectView.tsx       project container (tabs left + chat right)
 │   ├── ProjectTabBar.tsx · Sidebar.tsx (DnD)
 │   ├── ChatTab parts:        ToolBlock · SessionSelector · SessionContextPanel
+│   ├── ContextMeter          the meter chip and banner · ContextPanel: what opens behind it
+│   ├── SessionDialog         "Compact or start over", the same on every engine · CompactRow: a compaction in the feed
 │   ├── FileExplorer.tsx      ⭐ shared for Files/GlobalFiles: tree + tabs + editor over /api/fs/* (FilePathBar · FileTabsBar · SplitHandle; state in lib/filesTabs.ts, paths in lib/fsPath.ts)
 │   ├── Modal.tsx · ConfirmModal.tsx · Toast.tsx
 │   ├── ErrorBoundary.tsx     ⭐ wraps ProjectView + each tab

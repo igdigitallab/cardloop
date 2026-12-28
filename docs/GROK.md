@@ -9,7 +9,7 @@
 - **Subscription-only, fail closed.** No API-key path exists: `XAI_API_KEY` is never passed, and the engine refuses a login that is not the grok.com OIDC kind, is API-billed, belongs to another account than `auth.json`, or lacks `coding_data_retention_opt_out`. All four are re-checked against what the agent itself reports on **every** turn.
 - **Capabilities:** chat, board cards, history, search, usage, interrupt, multi-agent hint. **Not supported (v1):** plan mode (a plan turn is an error, never a silent run — ACP's plan mode blocks the edit tools but not shell side effects) and "Ask me" (a visible 409). Skills/plugins are off.
 - **Limits are NOT reported by Grok.** The runtime pill shows `—` / "limits not reported", never a bar; the Usage tab shows turns and tokens plus a local 5 h / 7 d counter. The first quota-shaped failure is saved raw to `<DATA>/grok_limit_errors.jsonl`; no parser exists until a real sample does.
-- Not inherited from Claude/Codex: account pinning, ultracode, auto-rotate, board reconciler, rate-limit auto-resume, the FTS search index, the legacy flat `sessions.json` map.
+- Not inherited from Claude/Codex: account pinning, ultracode, board reconciler, rate-limit auto-resume, the FTS search index, the legacy flat `sessions.json` map.
 
 ## Prerequisites
 
