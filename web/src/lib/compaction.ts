@@ -161,6 +161,10 @@ export function compactionFromHistory(row: {
 export interface CompactFeedRow {
   id?: string
   role: string
+  /** Epoch ms. */
+  ts?: number | null
+  /** Position in the session's feed; above 0 the window does not start the session. */
+  idx?: number
   uuid?: string | null
   compaction?: CompactionInfo | null
 }
@@ -202,15 +206,13 @@ export function isCompactionEvent(event: object): boolean {
   return type === 'compact_start' || type === 'compact' || type === 'compact_failed'
 }
 
-/** History rows plus what the live events of the last turn know (`/live`), on every hydrate:
- *  - a row is matched by `item_id` = `uuid`, and the sizes history could not tell are filled in;
- *  - a finished compaction history does not have yet is appended;
- *  - failed and stopped ones are in no history, so they are appended every time.
- *  Applying it to its own result changes nothing. The input is not modified. */
-export function mergeCompactRows<T extends CompactFeedRow>(
+/** `rows` with what history already holds filled in, and the rows it does not have, in the order
+ *  of their events. */
+function matchCompactRows<T extends CompactFeedRow>(
   historyRows: readonly T[], liveEvents: readonly object[],
-): (T | LiveCompactRow)[] {
+): { rows: (T | LiveCompactRow)[]; unmatched: LiveCompactRow[] } {
   const rows: (T | LiveCompactRow)[] = [...historyRows]
+  const unmatched: LiveCompactRow[] = []
   let startedAt: number | null = null
   liveEvents.forEach((event, index) => {
     const e = event as Raw
@@ -224,20 +226,70 @@ export function mergeCompactRows<T extends CompactFeedRow>(
     const began = startedAt
     startedAt = null
     const id = info.itemId ? `compact:${info.itemId}` : `compact-live:${num(e.seq) ?? index}`
-    const at = rows.findIndex(r => r.id === id || (r.role === 'compact' && info.itemId != null
-      && (r.uuid === info.itemId || r.compaction?.itemId === info.itemId)))
+    const same = (r: CompactFeedRow) => r.id === id || (r.role === 'compact' && info.itemId != null
+      && (r.uuid === info.itemId || r.compaction?.itemId === info.itemId))
+    if (unmatched.some(same)) return
+    const at = rows.findIndex(same)
     if (at >= 0) {
       const row = rows[at]
       const mine = row.compaction
       rows[at] = { ...row, compaction: mine ? filled(mine, info) : info }
       return
     }
-    rows.push({
+    unmatched.push({
       id, role: 'compact', text: '', tools: [], streaming: false, compaction: info,
       ...(info.itemId ? { uuid: info.itemId } : {}),
       ...(began != null ? { ts: began + (info.ms ?? 0) } : {}),
     })
   })
+  return { rows, unmatched }
+}
+
+/** When the loaded window begins: the time of its first row. Codex rows have none (only its
+ *  compaction rows are dated, and a later one says nothing about where the window starts). */
+export function windowStartTs(rows: readonly { ts?: number | null }[]): number | null {
+  return rows[0]?.ts ?? null
+}
+
+/** The session the live buffer was recorded in, from the `run_end` of its own run (a background
+ *  run can end beside an operator turn and name another one). null = not known yet. */
+function bufferSession(liveEvents: readonly object[]): string | null {
+  const events = liveEvents as readonly Raw[]
+  const background = events.find(e => e.kind === 'run_start')?.source === 'bg'
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i]
+    if (e.kind === 'run_end' && (e.source === 'bg') === background) return str(e.session_id)
+  }
+  return null
+}
+
+/** History rows plus what the live events of the last turn know (`/live`), on every hydrate:
+ *  - a row is matched by `item_id` = `uuid`, and the sizes history could not tell are filled in;
+ *  - a compaction history does not have (not written yet; failed and stopped ones never are) goes
+ *    where its time says, or at the end when the time is not known;
+ *  - one older than the loaded window belongs to a page above it and is left out. So does a
+ *    finished one of an ended run that a cut window with no times does not hold;
+ *  - a buffer of another session than `sessionId` (the history's) is not merged at all.
+ *  Applying it to its own result changes nothing. The input is not modified. */
+export function mergeCompactRows<T extends CompactFeedRow>(
+  historyRows: readonly T[], liveEvents: readonly object[], sessionId?: string | null,
+): (T | LiveCompactRow)[] {
+  const buffered = bufferSession(liveEvents)
+  if (sessionId && buffered && buffered !== sessionId) return [...historyRows]
+  const { rows, unmatched } = matchCompactRows(historyRows, liveEvents)
+  const start = windowStartTs(historyRows)
+  const undatedCut = start == null && (historyRows[0]?.idx ?? 0) > 0
+    && liveEvents.some(e => (e as Raw).kind === 'run_end')
+  let floor = 0   // events are in order: a row never goes above one of an earlier event
+  for (const row of unmatched) {
+    if (row.ts != null && start != null && row.ts < start) continue
+    if (undatedCut && !row.compaction.failed && row.compaction.itemId) continue
+    const later = row.ts == null
+      ? -1 : rows.findIndex((r, i) => i >= floor && r.ts != null && r.ts > row.ts!)
+    const at = later < 0 ? rows.length : later
+    rows.splice(at, 0, row)
+    floor = at + 1
+  }
   return rows
 }
 
@@ -254,19 +306,32 @@ export interface AnswerRow extends CompactFeedRow {
  *  - the row is already there (history, the other stream): filled in place;
  *  - the open answer is still empty: the row goes above it;
  *  - the open answer has content: it is closed and `reopen` makes a new empty one below the row.
+ *  `since` is where the loaded window begins (a hydrate): an older compaction is left out.
  *  Ids are `mergeCompactRows`'s own, so a later merge never doubles a row. */
 export function placeCompactRow<T extends AnswerRow>(
   rows: readonly T[], event: object,
-  opts: { reopen: (closed: T) => T; start?: object | null; now?: number },
+  opts: { reopen: (closed: T) => T; start?: object | null; now?: number; since?: number | null },
 ): (T | LiveCompactRow)[] {
-  const merged = mergeCompactRows(rows, opts.start ? [opts.start, event] : [event])
-  if (merged.length === rows.length) return merged
-  const added = merged[merged.length - 1] as LiveCompactRow
+  const { rows: merged, unmatched } = matchCompactRows(rows, opts.start ? [opts.start, event] : [event])
+  const added = unmatched[0]
+  if (!added || (added.ts != null && opts.since != null && added.ts < opts.since)) return merged
   const row = added.ts == null && opts.now != null ? { ...added, ts: opts.now } : added
   const last = rows[rows.length - 1]
   if (!last || last.role !== 'assistant' || !last.streaming) return [...rows, row]
   if (!last.text && !last.tools?.length && !last.error) return [...rows.slice(0, -1), row, last]
   return [...rows.slice(0, -1), { ...last, streaming: false }, row, opts.reopen(last)]
+}
+
+/** The answer whose option picker is live: the last assistant row that shows something. An empty
+ *  one (the output of a `/compact` turn) does not take it; the placeholder of an ordinary turn just
+ *  sent does, since the question before it has been answered. */
+export function lastAnswerIndex(feed: readonly (AnswerRow & { compactTurn?: boolean })[]): number {
+  for (let i = feed.length - 1; i >= 0; i--) {
+    const row = feed[i]
+    if (row.role !== 'assistant') continue
+    if (row.text || row.tools?.length || row.error || (row.streaming && !row.compactTurn)) return i
+  }
+  return -1
 }
 
 /** Is the answer starting at `index` the output of a `/compact` turn? "Forget from here" must not

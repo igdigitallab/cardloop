@@ -88,18 +88,24 @@ function withReading(state: ChatContext, event: object): ChatContext {
 }
 
 function fromHistory(
-  state: ChatContext, response: HistoryContext, live: LiveContextSnapshot | undefined,
+  state: ChatContext, response: HistoryContext, snapshot: LiveContextSnapshot | undefined,
 ): ChatContext {
+  // A real cursor is never negative (the server counts from its boot time): -1 is the caller's
+  // stand-in for a /live that failed, which says nothing about what runs or what is newer.
+  const live = snapshot && snapshot.cursor >= 0 ? snapshot : undefined
   let next = state
   const latest = live?.ours && live.running
     ? [...live.events].reverse().find(e => (e as { type?: unknown }).type === 'context')
     : undefined
   // A `context` event newer than the response was made must not be moved back by it.
-  const stale = live ? live.cursor >= 0 && state.seq > live.cursor : state.seq >= 0
+  const stale = live ? state.seq > live.cursor : state.seq >= 0
   if (latest) next = withReading(next, latest)
   else if (!stale) next = { ...next, reading: pickReading(response) }
 
-  if (live && !(live.cursor >= 0 && state.compaction.seq > live.cursor)) {
+  // What the response covers has been applied: a replay of it must not move the meter back.
+  if (live) next = { ...next, seq: Math.max(next.seq, live.cursor) }
+
+  if (live && state.compaction.seq <= live.cursor) {
     const replayed = live.ours && live.running ? replayCompaction(live.events) : IDLE_COMPACTION
     next = { ...next, compaction: { active: replayed.active, seq: Math.max(replayed.seq, live.cursor) } }
   }

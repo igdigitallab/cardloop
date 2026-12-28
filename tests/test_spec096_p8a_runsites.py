@@ -197,15 +197,27 @@ async def test_a_pinned_grok_item_when_the_chats_file_cannot_be_read_runs_nowher
 
 
 @pytest.mark.asyncio
-async def test_a_pinned_claude_item_with_an_unresolved_chat_keeps_its_legacy_flat_map_run(
+async def test_a_pinned_claude_item_whose_chat_was_deleted_runs_nowhere_and_says_so(
     fake_ctx, engines
 ):
-    """Control: only a non-Claude pin is refused when the chat does not resolve; Claude's own
-    flat-map fallback (what the legacy queue always did) still runs."""
+    """The flat map holds another chat's session by then (spec-102 review)."""
     _seed_chat(fake_ctx, provider="claude", session_id="CLAUDE-OWN")
     _replace_chats_with_another_claude_chat(fake_ctx)
     await _drain_item(fake_ctx, chat_id=CHAT_ID, project_id=PROJECT_ID,
                       pinned_runtime={"provider": "claude", "model": "opus"})
+    assert _nothing_ran(engines)
+    assert fake_ctx["sessions"][SESSION_KEY] == "CLAUDE-FLAT-SESSION"
+    assert any("no longer exists" in t for t in _error_texts()), _error_texts()
+    assert not fake_ctx["running"].get(SESSION_KEY), "the slot is released"
+
+
+@pytest.mark.asyncio
+async def test_a_claude_item_without_a_chat_id_keeps_its_flat_map_run_when_no_chat_resolves(
+    fake_ctx, engines
+):
+    """Control: only an item that names a chat is refused."""
+    with patch.object(_webapp, "_ensure_chat_entry", side_effect=OSError("chats.json unreadable")):
+        await _drain_item(fake_ctx, project_id=PROJECT_ID)
     assert [len(engines[k]) for k in ("claude", "codex", "grok")] == [1, 0, 0]
     assert engines["claude"][0]["resume_session_id"] == "CLAUDE-FLAT-SESSION"
     assert not _error_texts()

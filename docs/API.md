@@ -131,7 +131,7 @@ Claude continuity is stored in `session_id`; Codex continuity is stored separate
 
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
-| `POST` | `/api/projects/{id}/chat` | Start agent task — returns `text/event-stream` SSE stream of `{type:"tool\|text\|result\|error", ...}`. Shared session + lock with board auto-runs. 409 if project is busy, or if the chat's provider is refused ("temporarily unavailable", plan/ask mode on a provider without it). The final `result` frame carries `provider`, the three continuity ids (`session_id`, `codex_thread_id`, `grok_session_id`), the `ContextReading` fields and `cache_ttl_sec`. The stream also forwards `context`, `compact_start`, `compact` and `compact_failed` with their `seq`. A `/compact` prompt is a command with its own refusals: [Context and compaction](#context-and-compaction) | Yes |
+| `POST` | `/api/projects/{id}/chat` | Start agent task — returns `text/event-stream` SSE stream of `{type:"tool\|text\|result\|error", ...}`. Shared session + lock with board auto-runs. `404` if `chat_id` names a chat that no longer exists (nothing runs; without `chat_id` the active chat is meant). 409 if project is busy, or if the chat's provider is refused ("temporarily unavailable", plan/ask mode on a provider without it). The final `result` frame carries `provider`, the three continuity ids (`session_id`, `codex_thread_id`, `grok_session_id`), the `ContextReading` fields and `cache_ttl_sec`. The stream also forwards `context`, `compact_start`, `compact` and `compact_failed` with their `seq`. A `/compact` prompt is a command with its own refusals: [Context and compaction](#context-and-compaction) | Yes |
 | `POST` | `/api/projects/{id}/chat/stop` | Interrupt the current agent run (`client.interrupt()`). Note: server-side generator runs to completion; only client fetch is disconnected | Yes |
 | `POST` | `/api/projects/{id}/agents/stop` | spec-089 §1: stop every running Workflow/sub-agent monitor row. Flips targets to `stopping` immediately, then stops them through the SDK (`stop_task` on the session's live client — no model turn); for an id that route cannot take, steers (or queues) a synthetic instruction asking the model to call `TaskStop`. A row still `stopping` after 60s is flipped to `stopped` without waking the orchestrator. No running rows → no-op. Returns `{ok, stopped:[ids], via:"sdk"\|"steer"\|"steer-bg"\|"queue"\|"none"}` (`"sdk+…"` when both routes were used) | Yes |
 | `GET` | `/api/projects/{id}/monitors/{mid}/tail?n=20` | spec-089 §7: last `n` (clamped 1-200, default 20) steps of one monitor row, for the panel's click-to-expand transcript peek. Agent rows tail the SDK transcript; Workflow rows summarise `journal.jsonl` instead (no transcript of their own). Returns `{kind, status, path, lines:[...]}`. 404 `{"error":"project not found"}` / `{"error":"monitor not found"}` / `{"error":"no transcript"}` (stream-only row, nothing ever written) | Yes |
@@ -303,6 +303,9 @@ in front of the command (no context pack, no handoff; a pending one stays for th
 - A session found to be gone after the request was accepted, or by the queue, ends the turn with an
   `error` event carrying the same `code`.
 
+While a compaction runs (a `/compact` turn, or an automatic one inside a turn) nothing is steered into
+the turn: `POST /chat` and `/chat/steer` queue the message, and it gets a turn of its own.
+
 ### Early compaction
 
 Off by default. It is on when the chat has `early_compact: true` (`PATCH` on the chat) or the send carries
@@ -313,6 +316,16 @@ first one, over `context_fixed`). For Codex the setting is passed to the thread 
 the turn. Card runs never use it.
 
 ### Reset (`POST /api/projects/{id}/rotate`)
+
+Body `{"chat_id"?, "handoff"?, "force"?}`. `chat_id` names the chat to reset; without it, the project's
+active chat. `404` for an unknown chat, `400` for a malformed id. The `session_rotated` event carries the
+`chat_id` that was reset. Resetting a chat that is not the active one leaves the active chat's session
+alone, ends the live CLI client only if that chat's turn was the last to run on it (the `409` for running
+background tasks applies only then), and keeps its handoff on that chat.
+
+`GET /api/projects/{id}/session-history` takes the same `?chat_id=`: the chat whose history, meter and
+reset mark are read (absent or unknown = the active chat). A chat that was just reset has no session id to
+ask for, so without it the answer is the active chat's.
 
 The next send starts a new session or thread. With `{"handoff":true}` a digest is prepared first; if that
 is not possible the answer is `409` and nothing changes, on every engine. A local-backend Claude chat

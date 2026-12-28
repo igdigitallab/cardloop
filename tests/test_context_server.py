@@ -486,9 +486,10 @@ async def test_the_flat_session_answers_for_the_active_chat_only(aiohttp_client,
     fake_ctx["sessions"][SESSION_KEY] = "active-chats-session"
     _seed(fake_ctx, _chat(session_id="active-chats-session"), _chat(OTHER_CHAT))
     client = await aiohttp_client(app)
-    for chat_id in (OTHER_CHAT, "cccccc"):          # another tab, and a chat that does not exist
+    # another tab, and a chat that does not exist (404 before any provider's own refusal)
+    for chat_id, status in ((OTHER_CHAT, 409), ("cccccc", 404)):
         resp = await _send(client, fake_ctx, "/compact", chat_id=chat_id)
-        assert resp.status == 409, chat_id
+        assert resp.status == status, chat_id
     _nothing_started(fake_ctx, log)
 
 
@@ -1151,3 +1152,327 @@ async def test_an_adapter_digest_that_cannot_be_built_changes_nothing(
     assert status == 409 and "still active" in body["error"]
     assert body["error"].startswith("Could not prepare" if how == "raises" else "No history")
     _untouched(fake_ctx, evicted, field, "keep-me-123456")
+
+
+# ═════════════════════════ review findings ═════════════════════════
+
+
+def _running_client(ctx):
+    """A turn in flight on this session's persistent client, which steering would write into."""
+    client_ = SimpleNamespace(query=AsyncMock(), interrupt=AsyncMock())
+    ctx["running"][SESSION_KEY] = client_
+    ctx["live_clients"] = {SESSION_KEY: SimpleNamespace(client=client_)}
+    return client_
+
+
+@pytest.mark.parametrize("prompt,events", [
+    ("/compact", []),
+    ("/compact keep the plan", []),
+    ("work", [{"type": "compact_start", "trigger": "auto"}]),
+], ids=["compact turn", "compact with focus", "automatic, still open"])
+async def test_nothing_is_steered_into_a_compaction(aiohttp_client, fake_ctx, app, prompt, events):
+    client_ = _running_client(fake_ctx)
+    _seed(fake_ctx, _chat(session_id=SID))
+    _webapp._live_turn_create(SESSION_KEY, "sonnet", prompt)["chat_id"] = CHAT_ID
+    for event in events:
+        _webapp._live_turn_append(SESSION_KEY, event)
+    client = await aiohttp_client(app)
+    sent = await _turn(client, fake_ctx, "and another thing", chat_id=CHAT_ID)
+    assert [e["type"] for e in sent] == ["queued"]
+    resp = await client.post(f"{URL}/chat/steer", json={"text": "a third", "chat_id": CHAT_ID},
+                             headers=_auth(fake_ctx))
+    assert (await resp.json())["steered"] is False
+    client_.query.assert_not_awaited()
+    assert [i["text"] for i in _webapp._chat_queue_get(SESSION_KEY)] == ["and another thing", "a third"]
+
+
+@pytest.mark.parametrize("end", ["compact", "compact_failed"])
+async def test_steering_works_again_once_the_compaction_ended(fake_ctx, end):
+    client_ = _running_client(fake_ctx)
+    _webapp._live_turn_create(SESSION_KEY, "sonnet", "work")
+    _webapp._live_turn_append(SESSION_KEY, {"type": "compact_start", "trigger": "auto"})
+    _webapp._live_turn_append(SESSION_KEY, {"type": end, "trigger": "auto"})
+    assert await _webapp._try_steer_mid_turn(fake_ctx, SESSION_KEY, "go on", None) is True
+    client_.query.assert_awaited_once_with("go on")
+
+
+async def test_a_queued_compaction_without_a_chat_id_is_not_doubled(fake_ctx):
+    reading = context_meter.reading("claude", 800_000, 1_000_000)
+    fake_ctx["running"][SESSION_KEY] = True
+    _webapp._chat_queue_enqueue(SESSION_KEY, "/compact", None, PROJECT_ID)
+    await _webapp._maybe_auto_rotate(fake_ctx, {"id": PROJECT_ID}, SESSION_KEY, reading, opt_in=True,
+                                     chat_id=CHAT_ID, prompt="work")
+    assert [i["text"] for i in _webapp._chat_queue_get(SESSION_KEY)] == ["/compact"]
+
+
+async def test_the_grok_history_scans_the_timeline_off_the_event_loop(
+        aiohttp_client, fake_ctx, app, grok_rows, monkeypatch):
+    on_loop: list = []
+
+    def scan(session_key):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return {"ev@1"}
+
+    monkeypatch.setattr(_webapp, "_early_compaction_ids", scan)
+    _seed(fake_ctx, _chat(provider="grok", grok_session_id=GROK_SID))
+    client = await aiohttp_client(app)
+    body = await _history(client, fake_ctx)
+    assert _compact_row(body)["trigger"] == "early"
+    assert on_loop == [False]
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["stored reading", "estimate"])
+async def test_the_session_list_shows_a_compacted_claude_session_as_history_does(
+        aiohttp_client, fake_ctx, app, tmp_path, stored):
+    _transcript(tmp_path, _assistant(612_000, _iso(-60)), _boundary(_iso(-30)), _summary(_iso(-30)))
+    context_meter.remember(fake_ctx["DATA"], "claude", "another", tokens=90_000, window=1_000_000,
+                           compact=967_000, fixed=58_000, model="sonnet")
+    if stored:
+        context_meter.remember(fake_ctx["DATA"], "claude", SID, tokens=73_500, window=1_000_000,
+                               compact=967_000, fixed=58_000, model="sonnet")
+    _seed(fake_ctx, _chat(session_id=SID))
+    client = await aiohttp_client(app)
+    history = await _history(client, fake_ctx)
+    listed = (await (await client.get(f"{URL}/sessions", headers=_auth(fake_ctx))).json())["sessions"]
+    assert history["context_tokens"] == (73_500 if stored else 72_000)
+    assert [r["context_tokens"] for r in listed] == [history["context_tokens"]]
+
+
+async def test_a_message_queued_for_a_deleted_chat_runs_on_nobodys_session(fake_ctx):
+    log: list = []
+    fake_ctx["run_engine"] = _engine(log, _result())
+    fake_ctx["sessions"][SESSION_KEY] = SID
+    _seed(fake_ctx, _chat(session_id=SID))
+    await _drain(fake_ctx, "for the chat that is gone", chat_id=OTHER_CHAT)
+    assert log == []
+    ring = list(_webapp._live_turns[SESSION_KEY]["events"])
+    (error,) = [e for e in ring if e.get("type") == "error"]
+    assert "no longer exists" in error["error"]
+    assert [e["outcome"] for e in ring if e.get("kind") == "run_end"] == ["fail"]
+
+
+# ── replayed events name their chat ──
+
+
+async def _replayed(client, ctx, count):
+    resp = await client.get(f"{URL}/activity-stream?since=0", headers=_auth(ctx))
+    events: list = []
+    while len(events) < count:
+        line = (await asyncio.wait_for(resp.content.readline(), 5)).decode()
+        if line.startswith("data: "):
+            events.append(json.loads(line[6:]))
+    resp.close()
+    return events
+
+
+async def test_a_replayed_event_carries_the_chat_of_its_turn(aiohttp_client, fake_ctx, app):
+    app.router.add_get("/api/projects/{id}/activity-stream", _webapp.api_project_activity_stream)
+    client = await aiohttp_client(app)
+    _webapp._live_turn_create(SESSION_KEY, "sonnet", "work")["chat_id"] = CHAT_ID
+    for event in ({"type": "text", "text": "mine"}, {"type": "compact_start", "trigger": "auto"},
+                  {"kind": "run_end", "source": "bg"},           # an ownerless run beside the turn
+                  {"type": "context", "chat_id": OTHER_CHAT}):
+        _webapp._live_turn_append(SESSION_KEY, event)
+    replayed = await _replayed(client, fake_ctx, 4)
+    assert [e.get("chat_id") for e in replayed] == [CHAT_ID, CHAT_ID, None, OTHER_CHAT]
+    assert not any("chat_id" in e for e in list(_webapp._live_turns[SESSION_KEY]["events"])[:2])
+
+
+@pytest.mark.parametrize("lane", ["direct", "queue"])
+async def test_a_turn_sent_without_a_chat_id_is_buffered_under_the_chat_it_runs_on(
+        aiohttp_client, fake_ctx, app, lane):
+    fake_ctx["run_engine"] = _engine([], _result())
+    _seed(fake_ctx, _chat(session_id=SID))
+    client = await aiohttp_client(app)
+    if lane == "direct":
+        await _turn(client, fake_ctx, "work")
+    else:
+        _webapp._chat_queue_enqueue(SESSION_KEY, "work", None, PROJECT_ID)
+        await _webapp._chat_queue_drain_one(fake_ctx, SESSION_KEY)
+        await _settle(fake_ctx)
+    assert _webapp._live_turns[SESSION_KEY].get("chat_id") == CHAT_ID
+
+
+# ── reset acts on the chat it was asked for ──
+
+
+def _two_chats(ctx, **other):
+    """CHAT_ID is the server's active chat; OTHER_CHAT is the one another window looks at."""
+    ctx["pending_handoff"] = {}
+    ctx["save_handoff"] = lambda: None
+    ctx["evict_live_client"] = AsyncMock()
+    ctx["sessions"][SESSION_KEY] = "sid-a"
+    ctx["live_clients"] = {SESSION_KEY: SimpleNamespace(client=SimpleNamespace())}
+    _seed(ctx, _chat(session_id="sid-a"), _chat(OTHER_CHAT, **{"session_id": "sid-b", **other}))
+    _webapp._claim_live_client(SESSION_KEY, PROJECT_ID, CHAT_ID)
+
+
+async def _rotate_chat(client, ctx, status=200, **body):
+    resp = await client.post(f"{URL}/rotate", json=body, headers=_auth(ctx))
+    assert resp.status == status, await resp.text()
+    return await resp.json()
+
+
+def _digest(monkeypatch, text="DIGEST"):
+    asked: list = []
+
+    async def build(ctx, session_key, cwd, session_id):
+        asked.append(session_id)
+        return text
+
+    async def title(summary):
+        return ""
+
+    monkeypatch.setattr(_webapp, "_build_handoff", build)
+    monkeypatch.setattr(_webapp, "_build_session_title", title)
+    return asked
+
+
+async def test_rotating_another_chat_leaves_the_active_one_alone(aiohttp_client, fake_ctx, app, bus):
+    _two_chats(fake_ctx)
+    client = await aiohttp_client(app)
+    assert (await _rotate_chat(client, fake_ctx, chat_id=OTHER_CHAT))["reset"] is True
+    assert _record(fake_ctx, OTHER_CHAT)["session_id"] is None
+    assert _record(fake_ctx, OTHER_CHAT)["rotated_from"]["session_id"] == "sid-b"
+    assert _record(fake_ctx)["session_id"] == "sid-a"
+    assert fake_ctx["sessions"][SESSION_KEY] == "sid-a"
+    fake_ctx["evict_live_client"].assert_not_awaited()
+    (event,) = [e for e in bus if e.get("kind") == "session_rotated"]
+    assert event["chat_id"] == OTHER_CHAT
+
+
+async def test_rotating_the_chat_the_live_client_is_on_evicts_it(aiohttp_client, fake_ctx, app):
+    _two_chats(fake_ctx)
+    _webapp._claim_live_client(SESSION_KEY, PROJECT_ID, OTHER_CHAT)
+    fake_ctx["sessions"][SESSION_KEY] = "sid-b"      # the flat map followed its last turn
+    client = await aiohttp_client(app)
+    await _rotate_chat(client, fake_ctx, chat_id=OTHER_CHAT)
+    fake_ctx["evict_live_client"].assert_awaited_once()
+    assert fake_ctx["sessions"][SESSION_KEY] == "sid-a", "back to the active chat's, not the ended one"
+
+
+async def test_without_a_chat_id_the_active_chat_is_rotated_as_before(aiohttp_client, fake_ctx, app, bus):
+    _two_chats(fake_ctx)
+    client = await aiohttp_client(app)
+    await _rotate_chat(client, fake_ctx)
+    assert _record(fake_ctx)["session_id"] is None and SESSION_KEY not in fake_ctx["sessions"]
+    assert _record(fake_ctx, OTHER_CHAT)["session_id"] == "sid-b"
+    fake_ctx["evict_live_client"].assert_awaited_once()
+    (event,) = [e for e in bus if e.get("kind") == "session_rotated"]
+    assert event["chat_id"] == CHAT_ID
+
+
+async def test_rotating_a_chat_that_does_not_exist_changes_nothing(aiohttp_client, fake_ctx, app):
+    _two_chats(fake_ctx)
+    client = await aiohttp_client(app)
+    await _rotate_chat(client, fake_ctx, 404, chat_id="cccccc")
+    await _rotate_chat(client, fake_ctx, 400, chat_id="../x")
+    assert _record(fake_ctx)["session_id"] == "sid-a" and fake_ctx["sessions"][SESSION_KEY] == "sid-a"
+
+
+async def test_another_chats_background_work_does_not_block_a_reset(aiohttp_client, fake_ctx, app, monkeypatch):
+    _two_chats(fake_ctx)
+    monitors = {SESSION_KEY: {"m1": {"kind": "agent", "status": "running"}}}
+    monkeypatch.setattr(_webapp, "_monitors", monitors)
+    client = await aiohttp_client(app)
+    await _rotate_chat(client, fake_ctx, chat_id=OTHER_CHAT)     # the agents run on CHAT_ID's client
+    assert monitors[SESSION_KEY], "and they stay listed"
+    await _rotate_chat(client, fake_ctx, 409, chat_id=CHAT_ID)
+
+
+async def test_a_handoff_for_another_chat_stays_on_that_chat(aiohttp_client, fake_ctx, app, monkeypatch):
+    _two_chats(fake_ctx)
+    asked = _digest(monkeypatch)
+    log: list = []
+    fake_ctx["run_engine"] = _engine(log, _result(sid="sid-new"))
+    client = await aiohttp_client(app)
+    assert (await _rotate_chat(client, fake_ctx, chat_id=OTHER_CHAT, handoff=True))["handoff"] is True
+    assert asked == ["sid-b"] and fake_ctx["pending_handoff"] == {}
+    fake_ctx["sessions"].pop(SESSION_KEY)
+    _webapp._save_chats(fake_ctx, {PROJECT_ID: {"active": CHAT_ID, "chats": [
+        _chat(), _record(fake_ctx, OTHER_CHAT)]}})
+    await _turn(client, fake_ctx, "unrelated", chat_id=CHAT_ID)
+    await _turn(client, fake_ctx, "go on", chat_id=OTHER_CHAT)
+    assert "DIGEST" not in log[0]["prompt"]
+    assert "<prior-session-summary>" in log[1]["prompt"] and "DIGEST" in log[1]["prompt"]
+    assert "runtime_handoff" not in _record(fake_ctx, OTHER_CHAT)
+
+
+@pytest.mark.parametrize("lane", ["direct", "queue"])
+async def test_the_pending_handoff_waits_for_the_chat_it_was_made_for(
+        aiohttp_client, fake_ctx, app, monkeypatch, lane):
+    _two_chats(fake_ctx, session_id=None)              # the other chat is fresh too
+    _digest(monkeypatch)
+    log: list = []
+    fake_ctx["run_engine"] = _engine(log, {"type": "result", "session_id": None})
+    client = await aiohttp_client(app)
+    await _rotate_chat(client, fake_ctx, chat_id=CHAT_ID, handoff=True)
+
+    async def turn(prompt, chat_id):
+        if lane == "direct":
+            await _turn(client, fake_ctx, prompt, chat_id=chat_id)
+        else:
+            await _drain(fake_ctx, prompt, chat_id=chat_id)
+
+    await turn("from the other window", OTHER_CHAT)
+    assert "DIGEST" not in log[0]["prompt"] and fake_ctx["pending_handoff"]
+    await turn("go on", CHAT_ID)
+    assert "DIGEST" in log[1]["prompt"] and not fake_ctx["pending_handoff"]
+
+
+async def test_a_second_handoff_does_not_overwrite_the_first_chats(aiohttp_client, fake_ctx, app, monkeypatch):
+    _two_chats(fake_ctx)
+    _digest(monkeypatch)
+    client = await aiohttp_client(app)
+    await _rotate_chat(client, fake_ctx, chat_id=CHAT_ID, handoff=True)
+    _webapp._save_chats(fake_ctx, {PROJECT_ID: {"active": OTHER_CHAT, "chats": [
+        _record(fake_ctx), _record(fake_ctx, OTHER_CHAT)]}})
+    await _rotate_chat(client, fake_ctx, chat_id=OTHER_CHAT, handoff=True)
+    assert "DIGEST" in _record(fake_ctx)["runtime_handoff"]["text"]
+    assert fake_ctx["pending_handoff"][SESSION_KEY] == "DIGEST"
+
+
+@pytest.mark.parametrize("how", ["reset it blank", "delete it"])
+async def test_a_waiting_summary_ends_with_its_chat(aiohttp_client, fake_ctx, app, monkeypatch, how):
+    app.router.add_delete("/api/projects/{id}/chats/{chat_id}", _webapp.api_project_chats_delete)
+    _two_chats(fake_ctx)
+    _digest(monkeypatch)
+    client = await aiohttp_client(app)
+    await _rotate_chat(client, fake_ctx, chat_id=CHAT_ID, handoff=True)
+    assert fake_ctx["pending_handoff"]
+    if how == "delete it":
+        assert (await client.delete(f"{URL}/chats/{CHAT_ID}", headers=_auth(fake_ctx))).status == 200
+    else:
+        _record_data = _webapp._load_chats(fake_ctx)
+        _record_data[PROJECT_ID]["chats"][0]["session_id"] = "sid-again"   # a chat with a session
+        _webapp._save_chats(fake_ctx, _record_data)
+        await _rotate_chat(client, fake_ctx, chat_id=CHAT_ID)
+    assert fake_ctx["pending_handoff"] == {}
+
+
+async def test_a_stale_mark_never_blocks_the_chat_the_summary_is_for(aiohttp_client, fake_ctx, app, monkeypatch):
+    _two_chats(fake_ctx)
+    _digest(monkeypatch)
+    data = _webapp._load_chats(fake_ctx)
+    data[PROJECT_ID]["chats"][1]["handoff_pending"] = True     # its summary was forgotten since
+    _webapp._save_chats(fake_ctx, data)
+    client = await aiohttp_client(app)
+    await _rotate_chat(client, fake_ctx, chat_id=CHAT_ID, handoff=True)
+    marked = [c["id"] for c in _webapp._load_chats(fake_ctx)[PROJECT_ID]["chats"] if c.get("handoff_pending")]
+    assert marked == [CHAT_ID]
+
+
+async def test_history_can_be_asked_for_by_chat(aiohttp_client, fake_ctx, app, tmp_path):
+    _transcript(tmp_path, _assistant(50_000, _iso(-30)))
+    _seed(fake_ctx, _chat(session_id=SID), _chat(OTHER_CHAT))       # the other one was just reset
+    fake_ctx["sessions"][SESSION_KEY] = SID
+    client = await aiohttp_client(app)
+    assert (await _history(client, fake_ctx))["session_id"] == SID
+    fresh = await _history(client, fake_ctx, f"?chat_id={OTHER_CHAT}")
+    assert (fresh["session_id"], fresh["messages"], fresh["context_tokens"]) == (None, [], 0)
+    # an id nothing knows reads the active chat, as before
+    assert (await _history(client, fake_ctx, "?chat_id=cccccc"))["session_id"] == SID

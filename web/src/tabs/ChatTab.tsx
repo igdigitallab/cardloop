@@ -25,9 +25,10 @@ import { SessionDialog } from '../components/SessionDialog'
 import {
   EMPTY_CHAT_CONTEXT, chatContextReducer, earlyCompactKey, earlyCompactToMigrate, pickReading, sinceLastAnswer,
 } from '../lib/chatContext'
+import { addQueueItem, isDroppedCatchUp } from '../lib/chatEvents'
 import {
-  compactingLabel, compactionElapsedSec, inCompactTurn, isCompactCommand, isCompactionEvent, mergeCompactRows,
-  placeCompactRow, type ActiveCompaction,
+  compactingLabel, compactionElapsedSec, inCompactTurn, isCompactCommand, isCompactionEvent, lastAnswerIndex,
+  mergeCompactRows, placeCompactRow, windowStartTs, type ActiveCompaction,
 } from '../lib/compaction'
 import { bannerDismissed, bannerText, compactDisabledReason, formatTokens, meterView } from '../lib/contextMeter'
 import { decodeFileRef, FILE_REF_PREFIX, looksLikeFileRef, remarkFileRefs, stripLineSuffix } from '../lib/fileRefs'
@@ -53,8 +54,8 @@ import { MonitorsPanel } from '../components/MonitorsPanel'
 import { parseSseLine, readSseStream } from '../hooks/useChatStream'
 import { MODELS, modelLabel } from '../lib/models'
 import {
-  PROVIDERS, PROVIDER_IDS, canForgetTurn, contextCapability, continuityField, isAdapterProvider, providerLabel,
-  providerUnavailableReason, selectableProviders,
+  PROVIDER_IDS, canForgetTurn, contextCapability, continuityField, historyContinuity, isAdapterProvider,
+  providerLabel, providerUnavailableReason, selectableProviders, withoutContinuity,
 } from '../lib/providers'
 import {
   ForgetAnchor, chatForgottenAffectsMe, composerAfterForget, deletedChatSession, forgetAnchorFor, forgottenToast,
@@ -2246,8 +2247,12 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // With scroll-back pages loaded, ask for everything after them so the window cannot slide
     // away and leave a gap (lib/historyPaging).
     const since = sinceFor(olderRef.current)
+    // The chat names itself and, on an adapter, its own thread: else the server reads the chat IT
+    // calls active. From the ref, like the session id above.
+    const chatId = effectiveChatIdRef.current || undefined
+    const continuity = historyContinuity(chatsRef.current.find(c => c.id === chatId))
     return Promise.all([
-      api.sessionHistory(projectId, sessionId, undefined, undefined, since != null ? { since } : undefined),
+      api.sessionHistory(projectId, sessionId, undefined, continuity, since != null ? { since } : undefined, chatId),
       api.chatQueue(projectId).catch(() => ({ items: [] as Array<{ id: string; text: string; created_at: number }> })),
       // Spec-035 L3: /live replaces /running — returns running state + turn history + started_at
       api.projectLive(projectId).catch(() => ({ running: false, turn_id: null, started_at: null, model: null, cost_usd: null, prompt: '', cursor: -1, events: [] as Array<Record<string, unknown>>, board_events: [], pending_handoff: null as string | null, chat_id: null as string | null })),
@@ -2308,7 +2313,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // absent (old server, card/TG run) fall through to normal logic (no regression).
       if (liveIsOurs && liveRes.running && liveAnswerInHistory) {
         hydratedCompletedTurnRef.current = true
-        setMessages([...mergeCompactRows(histMsgs, liveRes.events), ...boardRows])
+        setMessages([...mergeCompactRows(histMsgs, liveRes.events, historyId(histRes)), ...boardRows])
         setRun(null)
         seedCursor(liveRes.cursor)
         lastAppliedSeqRef.current = Math.max(lastAppliedSeqRef.current, liveRes.cursor)
@@ -2363,7 +2368,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           } else if (etype === 'compact_start') {
             compactStart = ev
           } else if (etype === 'compact' || etype === 'compact_failed') {
-            liveMsgs = placeCompactRow(liveMsgs, ev, { reopen: reopenAnswer, start: compactStart })
+            liveMsgs = placeCompactRow(liveMsgs, ev, {
+              reopen: reopenAnswer, start: compactStart, since: windowStartTs(histMsgs),
+            })
           }
           // result/error/done would only appear if the turn already finished —
           // server sets running=true only for ongoing turns, so these are absent.
@@ -2418,7 +2425,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             ]
           : []
         // Failed and stopped compactions are in no history: they come back from the buffer.
-        const rows = liveIsOurs && histMsgs.length ? mergeCompactRows(histMsgs, liveRes.events) : histMsgs
+        const rows = liveIsOurs && histMsgs.length
+          ? mergeCompactRows(histMsgs, liveRes.events, historyId(histRes)) : histMsgs
         setMessages([...rows, ...failedTail, ...boardRows])
         // Idle snapshot: future live events must still dedup against the replayed cursor.
         lastAppliedSeqRef.current = Math.max(lastAppliedSeqRef.current, liveRes.cursor || 0)
@@ -2686,12 +2694,21 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     const field = continuityField(provider)
     const id = field ? rec[field] ?? (rec.kind === 'run_end' ? rec.session_id : null) : null
     if (!field || typeof id !== 'string' || !id) return
+    chatsRef.current = chatsRef.current.map(c => c.id === chatId ? { ...c, [field]: id } : c)
     setChats(prev => prev.map(c => c.id === chatId ? { ...c, [field]: id } : c))
     if (!isAdapterProvider(provider) && effectiveChatIdRef.current === chatId) activeSessionIdRef.current = id
   }, [])
 
+  // A reset or a session change gave this chat another thread: the ref follows at once, the
+  // hydrate that comes next must not ask for the old one.
+  const forgetThread = useCallback((chatId: string) => {
+    chatsRef.current = withoutContinuity(chatsRef.current, chatId)
+    setChats(prev => withoutContinuity(prev, chatId))
+  }, [])
+
   // Subscribe to project activity bus (card/TG runs)
   useProjectActivity(evt => {
+    if (isDroppedCatchUp(evt, streamingRef.current)) return
     // Liveness stamp for the stream-death repair in the /live poll. Stamped before every
     // filter below, so even an event this tab discards still proves the stream is alive.
     lastBusEventAtRef.current = Date.now()
@@ -2973,8 +2990,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // Idempotent with handleRotate on the normal (non-remount) path.
       if (evt.trigger !== 'auto') {
         activeSessionIdRef.current = null
-        if (effectiveChatId) setChats(prev => prev.map(c => c.id === effectiveChatId
-          ? { ...c, [PROVIDERS[activeProvider].continuityField]: null } : c))
+        if (effectiveChatId) forgetThread(effectiveChatId)
         let cancelled = false
         hydrateFromServer(() => cancelled)
       }
@@ -2991,6 +3007,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         activeSessionIdRef.current = null
         if (effectiveChatId) {
           const cleared = Object.fromEntries(fields.map(f => [f, null]))
+          chatsRef.current = chatsRef.current.map(c => c.id === effectiveChatId ? { ...c, ...cleared } : c)
           setChats(prev => prev.map(c => c.id === effectiveChatId ? { ...c, ...cleared } : c))
         }
         dispatchContext({ type: 'reset' })
@@ -3097,6 +3114,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     setAttachments([])
     // Session change means the backend already updated ctx["sessions"]; omit the
     // session_id param so we always read the freshly-activated session from the server.
+    forgetThread(effectiveChatIdRef.current)
+    api.chats(projectId).then(r => { chatsRef.current = r.chats; setChats(r.chats) })
+      .catch(() => { /* the next chat switch re-reads them */ })
     api.sessionHistory(projectId)
       .then(res => {
         adoptHistoryWindow(res)
@@ -3104,7 +3124,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         dispatchContext({ type: 'history', response: res })
       })
       .catch(() => setMessages([]))
-  }, [projectId, adoptHistoryWindow, clearFeed])
+  }, [projectId, adoptHistoryWindow, clearFeed, forgetThread])
 
   async function uploadFile(file: File): Promise<{ path: string; url?: string }> {
     const form = new FormData()
@@ -3207,7 +3227,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           if (!res.steered && res.item) {
             // Not steerable → the server queued it. Render the bubble anyway (marked pending),
             // for the same reason as the ack path above: the queue panel alone is not a trace.
-            setQueueItems(prev => [...prev, res.item!])
+            setQueueItems(prev => addQueueItem(prev, res.item!))
             if (compactSend) return
             setMessages(prev => {
               const fin = finalizeStreaming(prev)
@@ -3697,7 +3717,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       if (effectiveChatIdRef.current === chatId) {
         dispatchContext({ type: 'reset' })
         const sid = isAdapterProvider(res.chat.provider) ? undefined : res.chat.session_id ?? undefined
-        api.sessionHistory(projectId, sid).then(h => {
+        api.sessionHistory(projectId, sid, undefined, historyContinuity(res.chat), undefined, chatId).then(h => {
           if (effectiveChatIdRef.current === chatId) dispatchContext({ type: 'history', response: pickReading(h) })
         }).catch(() => { /* the next turn's `context` event fills the meter */ })
       }
@@ -4016,7 +4036,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     try {
       const res = await api.chatSteer(projectId, fullText, effectiveChatId || undefined, msgId, true)
       const item = res.item
-      if (item) setQueueItems(prev => [...prev, item])
+      if (item) setQueueItems(prev => addQueueItem(prev, item))
       if (isCompactCommand(fullText)) return
       // Mirror the ordinary steer-fallback bubble (see sendMessage's `!res.steered && res.item`
       // branch): render it as queued, not as a normal sent message — it is genuinely sitting
@@ -4081,7 +4101,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // Immediately clear the stale session view so the UI is visibly responsive.
     clearFeed()
     try {
-      const data = await api.rotate(projectId, handoff)
+      const data = await api.rotate(projectId, handoff, effectiveChatId || undefined)
       if (data.reset) {
         // Backend confirmed a real eviction and fresh session start. The reset took a while:
         // only the chat it was asked for may lose its meter.
@@ -4096,9 +4116,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         // id reloads the previous transcript, which makes `messages` non-empty and suppresses the
         // handoff summary card (it renders only when messages.length === 0). The operator then
         // sees the prior conversation and the carried-over summary appears "lost".
-        activeSessionIdRef.current = null
-        setChats(prev => prev.map(c => c.id === effectiveChatId
-          ? { ...c, [PROVIDERS[activeProvider].continuityField]: null } : c))
+        if (effectiveChatIdRef.current === effectiveChatId) activeSessionIdRef.current = null
+        if (effectiveChatId) forgetThread(effectiveChatId)
         // Relabel the session selector immediately (don't wait for the session_rotated bus event).
         setSessionReloadKey(k => k + 1)
         // Spec-043 C: drive the counter from the backend so the displayed value reflects
@@ -4201,10 +4220,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   // the render loop below are positions in THIS array.
   const feedMessages = useMemo(
     () => (olderMsgs.length ? [...olderMsgs, ...messages] : messages), [olderMsgs, messages])
-  const lastAssistantIdx = feedMessages.reduceRight(
-    (found, m, i) => (found === -1 && m.role === 'assistant' ? i : found),
-    -1,
-  )
+  const lastAssistantIdx = lastAnswerIndex(feedMessages)
 
   /**
    * Renders one message fragment's content: tool call(s), text/options/attachments, the

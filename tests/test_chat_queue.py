@@ -471,6 +471,8 @@ async def test_chat_busy_enqueues_with_chat_id(aiohttp_client, fake_ctx, chat_ap
     chat_id (so the later drained run routes back to that tab only)."""
     session_key = "1001:42"
     fake_ctx["running"][session_key] = True
+    _webapp._save_chats(fake_ctx, {"myproject": {"active": "a1b2c3", "chats": [
+        {"id": "a1b2c3", "name": "Main", "session_id": None}]}})
     _webapp._chat_queue_init(fake_ctx)
     while _webapp._chat_queue_pop(session_key):
         pass

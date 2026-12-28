@@ -314,6 +314,7 @@ Projects are registered in `data/registry.json` (gitignored) or auto-scanned fro
   applied, so the per-session counter starts at `webapp._LIVE_SEQ_BASE` (boot time in µs), not
   0 — a counter that restarts at 0 leaves every open page silent until reload (2026-12-13).
   e2e: `tests/e2e/test_restart_live_stream.py`.
+- **A live client is ONE conversation, the key is the whole project.** The CLI reads `resume` only at connect and it is not in the fingerprint, so a reused client answered chat B inside chat A's session (2026-12-27): `engine._other_conversation` (chat id and held session) decides, a client with live sub-agents is left alone while the other turn runs on its own, and nothing may take the entry for its caller's without checking `entry.chat_id` (claim, reset, wake, Stop agents, steering). Test: `tests/test_live_client_owner.py`.
 
 ## spec-088: background work visibility (2026-09-01 incident)
 
