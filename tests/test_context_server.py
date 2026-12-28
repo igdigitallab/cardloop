@@ -26,9 +26,11 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
 import context_meter
+import grok_engine
 import history_index
 import providers
 import webapp as _webapp
+from test_grok_history import a, put_session, q
 from test_grok_wiring import (  # noqa: E402,F401 - fixtures used by name
     CHAT_ID, PROJECT_ID, SESSION_KEY, _auth, _grok_info, _sse_events, codex_on, engines, fake_ctx,
     grok_on, isolate,
@@ -36,6 +38,7 @@ from test_grok_wiring import (  # noqa: E402,F401 - fixtures used by name
 
 URL = f"/api/projects/{PROJECT_ID}"
 OTHER_CHAT = "bbbbbb"
+GROK_SID = "01a00000-0000-7000-8000-0000000000c1"
 SID = "sid-claude-1"
 
 
@@ -382,6 +385,30 @@ async def test_grok_size_comes_from_the_store_never_from_its_files(
     assert (await _history(client, fake_ctx))["context_tokens"] == 13_792
 
 
+@pytest.fixture
+def grok_session(monkeypatch, tmp_path, fake_ctx):
+    """A real session directory on disk whose `signals.json` holds the usual 10x too low size."""
+    home = tmp_path / "grok-home"
+    home.mkdir()
+    monkeypatch.setattr(_webapp._grok, "grok_home", lambda ctx=None: home)
+    cwd = fake_ctx["topics"][SESSION_KEY]["cwd"]
+    put_session(home, cwd, GROK_SID, [q("hello"), a("done")],
+                signals={"contextTokensUsed": 1_342, "contextWindowTokens": 256_000})
+    grok_engine.record_session_binding(fake_ctx["DATA"], GROK_SID, cwd)     # the cockpit's witness
+    return GROK_SID
+
+
+async def test_grok_after_a_reload_shows_the_last_request_not_its_signals_file(
+        aiohttp_client, fake_ctx, app, grok_on, grok_session):
+    _seed(fake_ctx, _chat(provider="grok", grok_session_id=grok_session))
+    context_meter.remember(fake_ctx["DATA"], "grok", grok_session, tokens=13_792, window=256_000,
+                           model="grok-4.7")
+    client = await aiohttp_client(app)
+    body = await _history(client, fake_ctx)
+    assert (body["context_tokens"], body["context_window"]) == (13_792, 256_000)
+    assert body["feed_id"] == "grok:chat" and [m["role"] for m in body["messages"]] == ["user", "assistant"]
+
+
 async def test_grok_without_a_session_is_zero(aiohttp_client, fake_ctx, app, grok_on):
     _seed(fake_ctx, _chat(provider="grok"))
     client = await aiohttp_client(app)
@@ -512,6 +539,8 @@ async def test_a_session_gone_since_ends_the_turn_and_the_engine_is_not_called(
         return None
 
     monkeypatch.setattr(_webapp, "_live_resume_id", gone)
+    pack: list = []
+    monkeypatch.setattr(_webapp._context_pack, "assemble", lambda *a, **k: pack.append(a[2]) or "PACK")
     client = await aiohttp_client(app)
     if lane == "direct":
         events = await _turn(client, fake_ctx, "/compact", chat_id=CHAT_ID)
@@ -521,6 +550,7 @@ async def test_a_session_gone_since_ends_the_turn_and_the_engine_is_not_called(
         await _drain(fake_ctx, "/compact", "after it")
     ring = list(_webapp._live_turns[SESSION_KEY]["events"])
     assert not fake_ctx["running"].get(SESSION_KEY)
+    assert not [p for p in pack if p.startswith("/compact")]
     if lane == "direct":
         assert not log
         assert [e["code"] for e in ring if e.get("type") == "error"] == ["nothing_to_compact"]
@@ -529,6 +559,25 @@ async def test_a_session_gone_since_ends_the_turn_and_the_engine_is_not_called(
         assert [k["prompt"] for k in log if k["prompt"] == "/compact"] == []
         assert len(log) == 1 and log[0]["prompt"].endswith("after it")
     assert fake_ctx["pending_handoff"].get(SESSION_KEY) == (None if lane == "queue" else "PENDING-SUMMARY")
+
+
+async def test_a_chat_deleted_while_its_compact_is_being_accepted_compacts_nothing(
+        aiohttp_client, fake_ctx, app, monkeypatch):
+    log: list = []
+    fake_ctx["run_engine"] = _engine(log, _result())
+    fake_ctx["sessions"][SESSION_KEY] = "other-chats-session"
+    _seed(fake_ctx, _chat(session_id=SID), _chat(OTHER_CHAT, session_id="other-chats-session"),
+          active=OTHER_CHAT)
+
+    async def delete_meanwhile(*a, **k):        # an await between the refusal check and the run
+        _seed(fake_ctx, _chat(OTHER_CHAT, session_id="other-chats-session"))
+        return "", ""
+
+    monkeypatch.setattr(_webapp, "_resolve_run_backend", delete_meanwhile)
+    client = await aiohttp_client(app)
+    events = await _turn(client, fake_ctx, "/compact", chat_id=CHAT_ID)
+    assert not log
+    assert [e["code"] for e in events if e.get("type") == "error"] == ["nothing_to_compact"]
 
 
 async def test_compact_is_never_steered_into_a_running_turn(aiohttp_client, fake_ctx, app):
@@ -835,8 +884,19 @@ async def test_early_compaction_does_not_repeat_when_the_fixed_part_fills_a_smal
 
     fake_ctx["running"][SESSION_KEY] = True            # keep the queued item where it is
     assert reading(after + 100)["context_early_at"] == after
-    assert await check(after + 100) == [], "past the early point but hardly grown since the compaction"
+    # a quarter of the compaction point over the fixed part, but only 2.5K since the last compaction
+    assert await check(after + 2_500) == [], "past the early point but hardly grown since the compaction"
     assert await check(after + 17_000) == ["/compact"]
+    assert _webapp._chat_queue_get(SESSION_KEY)[0]["early"] is True
+
+
+async def test_one_chats_pending_compaction_does_not_hold_back_another(fake_ctx):
+    reading = context_meter.reading("claude", 800_000, 1_000_000)
+    fake_ctx["running"][SESSION_KEY] = True
+    for chat_id in (CHAT_ID, OTHER_CHAT, CHAT_ID):
+        await _webapp._maybe_auto_rotate(fake_ctx, {"id": PROJECT_ID}, SESSION_KEY, reading, opt_in=True,
+                                         chat_id=chat_id, prompt="work")
+    assert sorted(i["chat_id"] for i in _webapp._chat_queue_get(SESSION_KEY)) == [CHAT_ID, OTHER_CHAT]
 
 
 async def test_a_codex_chat_gets_the_setting_as_an_engine_argument(
@@ -866,8 +926,6 @@ async def test_a_grok_chat_is_compacted_early_through_the_queue(
         aiohttp_client, fake_ctx, app, grok_on, monkeypatch):
     monkeypatch.setattr(_webapp._grok_history, "session_exists", lambda *a, **k: True)
     monkeypatch.setattr(_webapp._grok_history, "resumable", lambda *a, **k: True)
-    monkeypatch.setitem(providers.get("grok").capabilities(), "compact", True)
-    monkeypatch.setattr(_webapp._grok, "capabilities", lambda: {"compact": True})
     log: list = []
 
     async def engine(**kwargs):
@@ -981,4 +1039,5 @@ async def test_an_adapter_digest_that_cannot_be_built_changes_nothing(
     client = await aiohttp_client(app)
     status, body = await _rotate(client, fake_ctx)
     assert status == 409 and "still active" in body["error"]
+    assert body["error"].startswith("Could not prepare" if how == "raises" else "No history")
     _untouched(fake_ctx, evicted, field, "keep-me-123456")

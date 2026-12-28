@@ -14129,7 +14129,8 @@ def _history_messages_for_display(messages: list[dict]) -> list[dict]:
 
 async def _grok_session_messages(ctx: dict, cwd: str, session_id: str, *,
                                  limit: int = _grok_history.MAX_MESSAGES) -> "tuple[list[dict], dict]":
-    """Display-ready rows of one Grok session plus its context numbers (spec-095 P3).
+    """Display-ready rows of one Grok session plus `{context_window, feed_id}` (spec-095 P3; `feed_id`
+    names the file the rows were read from, spec-102 §5.3).
 
     The disk reads are blocking, so they run in the executor. `user` rows are tagged `verified`
     against the cockpit's own send ledger BEFORE the display cleanup (the ledger holds the raw
@@ -14140,9 +14141,9 @@ async def _grok_session_messages(ctx: dict, cwd: str, session_id: str, *,
     data_dir = ctx["DATA"]
 
     def _read():
-        rows = _grok_history.history_messages(
+        rows, feed_id = _grok_history.history_feed(
             session_id, cwd, grok_home=home, limit=limit, format_tool=_format_tool, data_dir=data_dir)
-        info = _grok_history.session_context(session_id, cwd, grok_home=home)
+        info = {**_grok_history.session_context(session_id, cwd, grok_home=home), "feed_id": feed_id}
         return rows, info, _grok_sends.sent_fingerprints(data_dir, session_id)
 
     rows, info, sent = await asyncio.get_running_loop().run_in_executor(None, _read)
@@ -16154,7 +16155,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             # A pending rotation summary is Claude's, so only a Claude run may consume it. This
             # used to count only the default provider's id, which let ANY adapter chat — resumed
             # or fresh — take (and delete) a summary written for the Claude session.
-            if spec.is_default and not _q_compact:
+            if spec.is_default:
                 effective_prompt, _injected = _inject_pending_handoff(
                     ctx, session_key, prompt, resume_id)
                 if _injected:
