@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import grok_engine
 import grok_history
+import context_meter
 import grok_sends
 import grok_usage
 import handoff as hf
@@ -120,9 +121,11 @@ async def test_history_of_an_active_grok_chat_is_read_from_disk_and_tags_user_ro
     body = await resp.json()
     assert resp.status == 200
     assert {k: v for k, v in body.items() if k != "messages"} == {
-        # spec-102: the size no longer comes from signals.json (4321); webapp takes it from context_meter
-        "session_id": None, "grok_session_id": SID1, "provider": "grok", "context_tokens": 0,
-        "context_window": 256000, "last_cache_hit_pct": None}
+        # spec-102: the size no longer comes from signals.json (4321) but from context_meter, which
+        # has measured nothing for this session; the window is the file's
+        "session_id": None, "grok_session_id": SID1, "provider": "grok",
+        **context_meter.reading("grok", None, 256000), "feed_id": "grok:chat",
+        "last_cache_hit_pct": None}
     msgs = body["messages"]
     assert [(m["role"], m["text"]) for m in msgs] == [
         ("user", "do not touch webapp.py"), ("assistant", "done"),
@@ -167,7 +170,7 @@ async def test_history_with_a_project_directory_the_reader_rejects_is_a_400_not_
     def reject(*a, **k):
         raise ValueError("invalid cwd: an absolute path is required")
 
-    monkeypatch.setattr(grok_history, "history_messages", reject)
+    monkeypatch.setattr(grok_history, "history_feed", reject)
     _seed_chat(fake_ctx, provider="grok", grok_session_id=SID1)
     client = await aiohttp_client(app)
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history", headers=_auth(fake_ctx))
@@ -179,13 +182,13 @@ async def test_history_reads_run_off_the_event_loop(
 ):
     import threading
     seen = []
-    real = grok_history.history_messages
+    real = grok_history.history_feed
 
     def spy(*a, **k):
         seen.append(threading.current_thread() is threading.main_thread())
         return real(*a, **k)
 
-    monkeypatch.setattr(grok_history, "history_messages", spy)
+    monkeypatch.setattr(grok_history, "history_feed", spy)
     put_session(home, cwd, SID1, chat=[q("hello")])
     _seed_chat(fake_ctx, provider="grok", grok_session_id=SID1)
     client = await aiohttp_client(app)
@@ -203,7 +206,7 @@ async def test_history_explicit_codex_id_wins_over_an_active_grok_chat(
         return {"thread": {}}
 
     monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
-    monkeypatch.setattr(_webapp._codex, "history_messages", lambda payload: [])
+    monkeypatch.setattr(_webapp._codex, "history_messages", lambda payload, ledger=None: [])
     client = await aiohttp_client(app)
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history?codex_thread_id=thread-zzzz9999",
                             headers=_auth(fake_ctx))
@@ -217,7 +220,7 @@ async def test_history_grok_without_a_session_is_the_empty_grok_shape(
     client = await aiohttp_client(app)
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history", headers=_auth(fake_ctx))
     assert await resp.json() == {"messages": [], "session_id": None, "grok_session_id": None,
-                                 "provider": "grok", "context_tokens": 0}
+                                 "provider": "grok", **context_meter.reading("grok", 0, None)}
 
 
 @pytest.mark.parametrize("bad", ["not-a-uuid", "../../etc/passwd", "01A00000-0000-7000-8000-0000000000A1"])
@@ -251,7 +254,7 @@ async def test_history_grok_unknown_session_is_an_empty_list_not_an_error(
     client = await aiohttp_client(app)
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history", headers=_auth(fake_ctx))
     body = await resp.json()
-    assert resp.status == 200 and body["messages"] == [] and body["context_tokens"] == 0
+    assert resp.status == 200 and body["messages"] == [] and body["context_tokens"] is None
 
 
 async def test_history_grok_runs_the_display_cleanup_and_keeps_the_trust_tag(
@@ -1570,7 +1573,7 @@ async def test_a_grok_rotate_without_the_handoff_flag_is_a_blank_reset(
     assert rec["grok_session_id"] is None and rec["runtime_handoff"] == {"text": "OLD"}
 
 
-async def test_a_grok_rotate_whose_history_cannot_be_read_still_resets(
+async def test_a_grok_rotate_whose_history_cannot_be_read_changes_nothing(
     aiohttp_client, rotate_ctx, app, grok_on, monkeypatch, capsys
 ):
     ctx = rotate_ctx
@@ -1581,10 +1584,11 @@ async def test_a_grok_rotate_whose_history_cannot_be_read_still_resets(
 
     monkeypatch.setattr(_webapp, "_grok_session_messages", boom)
     client = await aiohttp_client(app)
-    assert await _rotate(client, ctx, handoff=True) == (200, {"ok": True, "reset": True, "handoff": False})
+    status, body = await _rotate(client, ctx, handoff=True)
+    assert status == 409 and "still active" in body["error"]
     rec = _chat_record(ctx)
-    assert rec["grok_session_id"] is None and "runtime_handoff" not in rec
-    assert "[grok] rotate: handoff build failed (continuing with a blank reset)" in capsys.readouterr().out
+    assert rec["grok_session_id"] == SID1 and "runtime_handoff" not in rec and "rotated_from" not in rec
+    assert "[grok] rotate: handoff build failed, nothing changed" in capsys.readouterr().out
 
 
 async def test_rotating_a_codex_chat_clears_the_codex_thread_and_arms_its_own_block(

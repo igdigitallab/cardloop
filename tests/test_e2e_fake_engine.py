@@ -8,7 +8,10 @@ its event contract matches engine.run_engine's real schema (see engine.py's
 Part of the default suite (not marked e2e) — this module ships production code
 (wired into bot.py._build_ctx when E2E_FAKE_ENGINE=1) and deserves regular coverage,
 independent of the (opt-in, browser-driven) tests/e2e/ Playwright suite.
+
+spec-102: every script adds a `context` event before its first output and before its result.
 """
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -18,7 +21,9 @@ import pytest
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
+import context_meter  # noqa: E402
 import e2e_fake_engine  # noqa: E402
+import transcript_stats  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -51,8 +56,8 @@ async def _collect(prompt: str, **kwargs):
 async def test_e2e_text_scenario():
     events = await _collect("e2e:text")
     types = [e["type"] for e in events]
-    assert types == ["text_delta", "text_delta", "text_delta", "text", "result"]
-    assert events[-2]["text"] == "Hello, this is a scripted e2e reply."
+    assert types == ["context", "text_delta", "text_delta", "text_delta", "text", "context", "result"]
+    assert events[-3]["text"] == "Hello, this is a scripted e2e reply."
     assert events[-1]["type"] == "result"
     assert events[-1]["session_id"]
 
@@ -60,9 +65,9 @@ async def test_e2e_text_scenario():
 async def test_e2e_tool_scenario():
     events = await _collect("e2e:tool")
     types = [e["type"] for e in events]
-    assert types == ["tool", "text_delta", "text", "result"]
-    assert events[0]["name"] == "Bash"
-    assert events[0]["input"]["command"] == "echo e2e"
+    assert types == ["context", "tool", "text_delta", "text", "context", "result"]
+    assert events[1]["name"] == "Bash"
+    assert events[1]["input"]["command"] == "echo e2e"
 
 
 async def test_e2e_slow_scenario_has_a_gap():
@@ -71,9 +76,9 @@ async def test_e2e_slow_scenario_has_a_gap():
     events = await _collect("e2e:slow")
     elapsed = time.monotonic() - t0
     types = [e["type"] for e in events]
-    assert types == ["text_delta", "text_delta", "text", "result"]
+    assert types == ["context", "text_delta", "text_delta", "text", "context", "result"]
     assert elapsed >= e2e_fake_engine._SLOW_GAP_SEC
-    assert events[2]["text"] == "starting slow scenario... done after the long silence."
+    assert events[3]["text"] == "starting slow scenario... done after the long silence."
 
 
 async def test_e2e_hold_scenario_keeps_the_turn_running(monkeypatch):
@@ -86,8 +91,8 @@ async def test_e2e_hold_scenario_keeps_the_turn_running(monkeypatch):
     events = await _collect("e2e:hold")
     elapsed = time.monotonic() - t0
     types = [e["type"] for e in events]
-    assert types == ["text_delta", "text_delta", "text", "result"]
-    assert events[0]["text"].startswith("holding")
+    assert types == ["context", "text_delta", "text_delta", "text", "context", "result"]
+    assert events[1]["text"].startswith("holding")
     assert elapsed >= 0.4
 
 
@@ -101,8 +106,8 @@ async def test_e2e_error_scenario():
 async def test_e2e_default_scenario():
     events = await _collect("anything unscripted")
     types = [e["type"] for e in events]
-    assert types == ["text_delta", "text", "result"]
-    assert "anything unscripted" in events[1]["text"]
+    assert types == ["context", "text_delta", "text", "context", "result"]
+    assert "anything unscripted" in events[2]["text"]
 
 
 async def test_e2e_resume_session_id_is_reused():
@@ -158,3 +163,106 @@ async def test_e2e_accepts_full_run_engine_kwargs():
         disallowed_tools_extra=None,
     )
     assert events[-1]["type"] == "result"
+
+
+# ─────────────────────────── spec-102: context and compaction ───────────────────────────
+
+
+async def _scripted(tmp_path, monkeypatch, prompt, **kwargs):
+    """(events, transcript path) of one turn, with the pauses shrunk."""
+    monkeypatch.setattr(e2e_fake_engine, "_COMPACT_SEC", 0.05)
+    cwd = str(tmp_path / "project")
+    events = await _collect(prompt, cwd=cwd, **kwargs)
+    sid = events[-1]["session_id"]
+    return events, e2e_fake_engine._transcript_path(cwd, sid)
+
+
+def _ctx(tmp_path, noted):
+    return {"DATA": tmp_path, "MODELS": {}, "running": {"k": True},
+            "note_compaction": lambda *a: noted.append(a)}
+
+
+async def test_a_session_grows_and_a_reload_shows_the_same_size(tmp_path, monkeypatch):
+    first, path = await _scripted(tmp_path, monkeypatch, "e2e:text")
+    second, _ = await _scripted(tmp_path, monkeypatch, "e2e:text",
+                                resume_session_id=first[-1]["session_id"])
+    assert [first[-1]["context_tokens"], second[-1]["context_tokens"]] == [42_000, 45_000]
+    assert first[-2] == {"type": "context", **{k: first[-1][k] for k in first[-2] if k != "type"}}
+    assert transcript_stats.stats(path)["context_tokens"] == 45_000
+    assert first[-1]["fresh_tokens"] + first[-1]["cache_read_tokens"] == 42_000
+
+
+async def test_compact_reports_the_compaction_and_writes_what_the_cli_writes(tmp_path, monkeypatch):
+    noted: list = []
+    big, path = await _scripted(tmp_path, monkeypatch, "e2e:bigctx", ctx=_ctx(tmp_path, noted))
+    assert big[-1]["context_tokens"] == 612_000
+    sid = big[-1]["session_id"]
+    events, _ = await _scripted(tmp_path, monkeypatch, "/compact", resume_session_id=sid,
+                                ctx=_ctx(tmp_path, noted))
+    assert [e["type"] for e in events] == ["compact_start", "compact", "context", "context", "result"]
+    done = events[1]
+    assert (done["pre_tokens"], done["post_tokens"], done["post_approx"]) == (612_000, 72_000, False)
+    assert events[-1]["context_tokens"] == 72_000 and events[-1]["fresh_tokens"] == 0
+    assert [(a[0], a[1], a[2]["item_id"]) for a in noted] == [("k", "claude", done["item_id"])]
+    stats = transcript_stats.stats(path)
+    (found,) = stats["compactions"]
+    assert (found["anchor"], found["pre"], found["post_cli"]) == (done["item_id"], 612_000, 14_000)
+    record = context_meter.recall(tmp_path, "claude", sid)
+    assert (record["tokens"], record["after_compact"]) == (72_000, 72_000)
+    assert record["ts"] * 1000 >= transcript_stats._ts_ms(found["ts"]), "a reload trusts the stored size"
+
+
+async def test_stop_ends_a_compaction_as_cancelled_and_keeps_the_size(tmp_path, monkeypatch):
+    ctx = _ctx(tmp_path, [])
+    monkeypatch.setattr(e2e_fake_engine, "_COMPACT_SEC", 5.0)
+    events = []
+    async for event in e2e_fake_engine.run_engine(
+            project_name="p", cwd=str(tmp_path), prompt="/compact", session_key="k",
+            resume_session_id="s-stop", ctx=ctx):
+        events.append(event)
+        if event["type"] == "compact_start":
+            asyncio.get_running_loop().call_later(
+                0.05, lambda: asyncio.ensure_future(ctx["running"]["k"].interrupt()))
+    assert [e["type"] for e in events] == ["compact_start", "compact_failed", "context", "result"]
+    assert events[1]["cancelled"] is True and events[-1]["context_tokens"] == 42_000
+    assert ctx["running"]["k"] is True, "the slot is handed back"
+
+
+@pytest.mark.parametrize("prompt,trigger", [("/compact e2e:compactfail", "manual"),
+                                            ("e2e:compactfail", "auto")])
+async def test_compactfail_starts_and_fails(tmp_path, monkeypatch, prompt, trigger):
+    events, _ = await _collect_compaction(tmp_path, monkeypatch, prompt)
+    start, failed = [e for e in events if e["type"].startswith("compact")]
+    assert (start["type"], failed["type"]) == ("compact_start", "compact_failed")
+    assert (start["trigger"], failed["trigger"], failed["cancelled"]) == (trigger, trigger, False)
+    assert events[-1]["type"] == "result"
+    assert events[-1]["context_tokens"] == 42_000
+
+
+async def _collect_compaction(tmp_path, monkeypatch, prompt):
+    return await _scripted(tmp_path, monkeypatch, prompt, ctx=_ctx(tmp_path, []))
+
+
+async def test_autocompact_compacts_between_a_tool_and_the_answer(tmp_path, monkeypatch):
+    events, path = await _scripted(tmp_path, monkeypatch, "e2e:autocompact", ctx=_ctx(tmp_path, []))
+    assert [e["type"] for e in events if e["type"] != "context"] == \
+        ["tool", "compact_start", "compact", "text_delta", "text", "result"]
+    assert events[0]["context_tokens"] == 42_000 and events[-1]["context_tokens"] == 72_000
+    stats = transcript_stats.stats(path)
+    assert stats["context_tokens"] == 72_000 and stats["compactions"][0]["post_real"] == 72_000
+
+
+async def test_the_first_turn_after_a_compaction_is_the_compacted_size(tmp_path, monkeypatch):
+    """History reads the size after a compaction off that request: it must match the live event,
+    and a later compaction in the same turn must not rewrite the earlier one's."""
+    ctx = _ctx(tmp_path, [])
+    big, path = await _scripted(tmp_path, monkeypatch, "e2e:bigctx", ctx=ctx)
+    sid = big[-1]["session_id"]
+    await _scripted(tmp_path, monkeypatch, "/compact", resume_session_id=sid, ctx=ctx)
+    # a failed `/compact` makes no request, so the next one is still the first after the compaction
+    await _scripted(tmp_path, monkeypatch, "/compact e2e:compactfail", resume_session_id=sid, ctx=ctx)
+    after, _ = await _scripted(tmp_path, monkeypatch, "e2e:autocompact", resume_session_id=sid, ctx=ctx)
+    assert after[0]["context_tokens"] == 72_000
+    assert [c["post_real"] for c in transcript_stats.stats(path)["compactions"]] == [72_000, 72_000]
+    later, _ = await _scripted(tmp_path, monkeypatch, "e2e:text", resume_session_id=sid, ctx=ctx)
+    assert later[-1]["context_tokens"] == 75_000

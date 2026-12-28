@@ -52,7 +52,7 @@ async def test_history_codex_active_chat_shape(aiohttp_client, fake_ctx, app, co
                                           "total": {"totalTokens": 45000}, "modelContextWindow": 9000}}}
 
     monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
-    monkeypatch.setattr(_webapp._codex, "history_messages", lambda payload: [
+    monkeypatch.setattr(_webapp._codex, "history_messages", lambda payload, ledger=None: [
         {"role": "user", "text": "hi <system-reminder>x</system-reminder>", "tools": []},
         {"role": "assistant", "text": "<system-reminder>kept</system-reminder>", "tools": []},
     ])
@@ -64,7 +64,9 @@ async def test_history_codex_active_chat_shape(aiohttp_client, fake_ctx, app, co
                      {"role": "assistant", "text": "<system-reminder>kept</system-reminder>", "tools": [], "idx": 1}],
         "session_id": None, "codex_thread_id": "thread-abc12345", "provider": "codex",
         "context_tokens": 321, "context_window": 9000, "last_cache_hit_pct": None,
-        "context_warn_at": 6750, "context_warn_red": 8100,
+        "context_compact_at": 8526, "context_early_at": 7200, "context_warn_at": 6821,
+        "context_warn_red": 8100, "context_warn_basis": "capacity", "context_fixed": None,
+        "context_approx": False,
     }
     assert seen["tid"] == "thread-abc12345"
 
@@ -74,7 +76,7 @@ async def test_history_codex_explicit_thread_wins_even_on_a_claude_chat(
 ):
     _seed_chat(fake_ctx, provider="claude")
     monkeypatch.setattr(_webapp._codex, "read_thread", lambda tid: _async({"thread": {}}))
-    monkeypatch.setattr(_webapp._codex, "history_messages", lambda payload: [])
+    monkeypatch.setattr(_webapp._codex, "history_messages", lambda payload, ledger=None: [])
     client = await aiohttp_client(app)
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history?codex_thread_id=thread-zzzz9999",
                             headers=_auth(fake_ctx))
@@ -86,6 +88,13 @@ async def _async(value):
     return value
 
 
+def _no_reading(**known):
+    """A ContextReading with every field unknown except `known`."""
+    return {"context_tokens": None, "context_window": None, "context_compact_at": None,
+            "context_early_at": None, "context_warn_at": None, "context_warn_red": None,
+            "context_warn_basis": None, "context_fixed": None, "context_approx": False, **known}
+
+
 async def test_history_codex_without_a_thread_is_the_empty_codex_shape(
     aiohttp_client, fake_ctx, app, codex_on
 ):
@@ -93,7 +102,7 @@ async def test_history_codex_without_a_thread_is_the_empty_codex_shape(
     client = await aiohttp_client(app)
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history", headers=_auth(fake_ctx))
     assert await resp.json() == {"messages": [], "session_id": None, "codex_thread_id": None,
-                                 "provider": "codex", "context_tokens": 0}
+                                 "provider": "codex", **_no_reading(context_tokens=0)}
 
 
 async def test_history_codex_invalid_thread_is_400_and_read_failure_is_502(
@@ -121,11 +130,17 @@ async def test_history_claude_branches(aiohttp_client, fake_ctx, app, tmp_path, 
     fake_ctx["sessions"].clear()
     client = await aiohttp_client(app)
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history", headers=_auth(fake_ctx))
-    assert await resp.json() == {"messages": [], "session_id": None, "context_tokens": 0,
-                                 "last_cache_hit_pct": None, "prev_session": None}
+    # a fresh Claude chat: size 0, no guessed window, the operator's cost limits
+    cost = _no_reading(context_warn_at=500_000, context_warn_red=700_000, context_early_at=750_000,
+                       context_warn_basis="cost")
+    assert await resp.json() == {"messages": [], "session_id": None, **cost, "context_tokens": 0,
+                                 "last_cache_hit_pct": None, "last_cache_ttl_sec": None,
+                                 "prev_session": None}
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history?session_id=abc",
                             headers=_auth(fake_ctx))
-    assert await resp.json() == {"messages": [], "session_id": "abc"}
+    # a session without a transcript and without a stored reading: nothing measured
+    assert await resp.json() == {"messages": [], "session_id": "abc", **cost, "context_tokens": None,
+                                 "last_cache_hit_pct": None, "last_cache_ttl_sec": None}
     resp = await client.get(f"/api/projects/{PROJECT_ID}/session-history?session_id=..",
                             headers=_auth(fake_ctx))
     assert resp.status == 400 and await resp.json() == {"error": "invalid session_id"}

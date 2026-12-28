@@ -29,17 +29,29 @@ Script selection is a marker substring in the prompt (checked in order below):
                  flight — e.g. that Stop stays reachable)
   "e2e:text"  -> three text_delta chunks + a final text + result (tests plain
                  streaming: no duplicate/chopped bubbles)
-  "e2e:bigctx" -> one reply whose result reports a 612K context (a session ready to compact)
-  "/compact"  -> what the real engine emits for a native /compact: a `compact` event (612K ->
-                 14K), a silent stretch, then the CLI's transcript lines (boundary, summary,
-                 local-command stdout) and a result that reports the size after it
+  "e2e:bigctx" -> one reply at a 612K context (a session ready to compact)
+  "e2e:compactfail" -> a compaction that fails: `compact_start`, a pause, `compact_failed`; the old
+                 size stays (typed as `/compact e2e:compactfail` it is the manual one)
+  "/compact"  -> what the real engine emits for a native /compact: `compact_start`, a pause, a
+                 `compact` event (612K -> 72K; the CLI's own `postTokens` is 14K), a silent
+                 stretch, then the CLI's transcript lines (boundary, summary, local-command
+                 stdout) and a result that reports the size after it. Stop ends it in a
+                 cancelled `compact_failed`
+  "e2e:autocompact" -> tool, `compact_start`, a long pause, `compact`, then the answer
   anything else -> one short text + result (default ack, e.g. queued busy-path sends)
+
+Context meter (spec-102): every script emits `context` events and puts the same reading on its
+`result`; a new session is 42K and each further turn adds 3K. The transcript lines carry matching
+usage, so a reload shows the same numbers. A compaction also does what the real engine does with
+it: tells ctx["note_compaction"] and stores the new size.
 
 Event schema mirrors engine.py's real contract exactly (see its "ENGINE" docstring):
   {"type": "text_delta", "text": str}
   {"type": "text",       "text": str}
   {"type": "tool",       "name": str, "input": dict}
-  {"type": "result",     "session_id": str|None, "cost_usd": float|None}
+  {"type": "context",    **ContextReading}
+  {"type": "compact_start" | "compact" | "compact_failed", ...}
+  {"type": "result",     "session_id": str|None, "cost_usd": float|None, **ContextReading, ...}
   {"type": "error",      "exc": BaseException}
 
 Transcript bookkeeping: after each turn this ALSO appends a minimal, real-shaped SDK
@@ -60,11 +72,15 @@ import json
 import os
 import re
 import struct
+import time
 import uuid
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator
+
+import context_meter
+import ollama_backend
 
 # Gap (seconds) between the two text_delta events in the "e2e:slow" scenario.
 # Kept short by default so the local/CI suite stays fast; override via env if a
@@ -80,6 +96,109 @@ _HOLD_SEC = float(os.environ.get("E2E_HOLD_SEC", "25.0"))
 # busy-path scenario (two sends back-to-back) a real window where the session is
 # genuinely still running when the second send arrives.
 _DELTA_GAP_SEC = float(os.environ.get("E2E_DELTA_GAP_SEC", "0.3"))
+
+# How long a scripted compaction runs: long enough for a test to see "compacting".
+_COMPACT_SEC = float(os.environ.get("E2E_COMPACT_SEC", "2.0"))
+
+# The context of the scripted sessions (spec-102): session id -> size of its last request.
+_SIZE: "dict[str, int]" = {}
+_JUST_COMPACTED: "set[str]" = set()     # the next request holds exactly the compacted size
+_FIRST_TOKENS, _TURN_TOKENS = 42_000, 3_000
+_BIG_TOKENS = 612_000
+_COMPACTED_TOKENS = 72_000      # what the next request holds after a compaction
+_CLI_POST_TOKENS = 14_000       # the CLI's own `postTokens`: the summary without the fixed part
+_FIXED_TOKENS = _COMPACTED_TOKENS - _CLI_POST_TOKENS
+_WINDOW, _LOCAL_WINDOW = 1_000_000, 131_072
+
+
+def _usage(size: int) -> dict:
+    """The usage of one request of `size` prompt tokens, as the CLI writes it."""
+    return {"input_tokens": 12, "cache_creation_input_tokens": 988,
+            "cache_read_input_tokens": size - 1_000, "output_tokens": 5,
+            "cache_creation": {"ephemeral_1h_input_tokens": 988, "ephemeral_5m_input_tokens": 0}}
+
+
+def _reading(size: int, model: "str | None", backend: str) -> dict:
+    window = (ollama_backend.context_window(model) or _LOCAL_WINDOW) if backend else _WINDOW
+    return context_meter.reading("claude", size, window, local=bool(backend), fixed=_FIXED_TOKENS)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class _Interrupt:
+    """What Stop calls on the running client."""
+
+    def __init__(self) -> None:
+        self.stopped = asyncio.Event()
+
+    async def interrupt(self) -> None:
+        self.stopped.set()
+
+
+async def _pause_stoppable(ctx: "dict | None", session_key: str, seconds: float) -> bool:
+    """Wait `seconds`, as a running client a Stop can reach. True when stopped."""
+    client, running = _Interrupt(), (ctx or {}).get("running")
+    held = running is not None and running.get(session_key) is not None
+    if held:
+        running[session_key] = client
+    try:
+        await asyncio.wait_for(client.stopped.wait(), seconds)
+        return True
+    except asyncio.TimeoutError:
+        return False
+    finally:
+        if held and running.get(session_key) is client:
+            running[session_key] = True
+
+
+def _compacted(ctx: "dict | None", session_key: str, sid: str, model: "str | None", backend: str,
+               trigger: str, pre: int) -> "tuple[dict, str, str]":
+    """Finish a scripted compaction as the real engine does. -> (the `compact` event, the uuid of
+    the boundary line, the time of the boundary)."""
+    at = _now_iso()              # the boundary's time, before the size is stored
+    boundary, summary = str(uuid.uuid4()), str(uuid.uuid4())
+    _SIZE[sid] = _COMPACTED_TOKENS
+    _JUST_COMPACTED.add(sid)
+    event = {"type": "compact", "trigger": trigger, "pre_tokens": pre,
+             "post_tokens": _COMPACTED_TOKENS, "post_approx": False,
+             "duration_ms": int(_COMPACT_SEC * 1000), "item_id": summary}
+    note = (ctx or {}).get("note_compaction")
+    if note is not None:
+        note(session_key, "claude", dict(event))
+    reading = _reading(_COMPACTED_TOKENS, model, backend)
+    context_meter.remember(
+        (ctx or {}).get("DATA"), "claude", sid, tokens=_COMPACTED_TOKENS,
+        window=reading["context_window"], compact=reading["context_compact_at"],
+        fixed=_FIXED_TOKENS, model=model, local=bool(backend), after_compact=_COMPACTED_TOKENS)
+    return event, boundary, at
+
+
+def _compact_lines(event: dict, boundary: str, at: str) -> "list[dict]":
+    """The CLI's transcript lines of one compaction."""
+    return [
+        {"type": "system", "subtype": "compact_boundary", "uuid": boundary, "timestamp": at,
+         "compactMetadata": {"trigger": "manual" if event["trigger"] != "auto" else "auto",
+                             "preTokens": event["pre_tokens"], "postTokens": _CLI_POST_TOKENS,
+                             "durationMs": event["duration_ms"],
+                             "preservedSegment": {"anchorUuid": event["item_id"]}}},
+        {"type": "user", "uuid": event["item_id"], "parentUuid": boundary, "isCompactSummary": True,
+         "timestamp": at,
+         "message": {"content": "This session is being continued from a previous conversation."
+                                "\n\nE2E_COMPACT_SUMMARY: the big context work."}},
+    ]
+
+
+def _write_lines(cwd: str, sid: str, lines: "list[dict]") -> None:
+    """Append transcript lines. Best-effort: a failure must never break the event stream."""
+    try:
+        path = _transcript_path(cwd, sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("".join(json.dumps(x) + "\n" for x in lines))
+    except Exception:
+        pass
 
 
 def _stable_session_id(session_key: str, resume_session_id: str | None) -> str:
@@ -105,22 +224,16 @@ def _append_transcript(cwd: str, sid: str, prompt: str, reply_text: str,
     """Appends a minimal user+assistant line pair in the real SDK transcript shape
     (see webapp.py:_session_history for the exact fields it parses). Best-effort —
     a failure here must never break the fake engine's actual event stream."""
-    try:
-        path = _transcript_path(cwd, sid)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        now_iso = datetime.now(timezone.utc).isoformat()
-        content: list[dict] = []
-        for t in (tool_calls or []):
-            content.append({"type": "tool_use", "name": t["name"], "input": t.get("input", {})})
-        content.append({"type": "text", "text": reply_text})
-        lines = [
-            json.dumps({"type": "user", "message": {"content": prompt}, "timestamp": now_iso}),
-            json.dumps({"type": "assistant", "message": {"content": content, "usage": {}}, "timestamp": now_iso}),
-        ]
-        with open(path, "a", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-    except Exception:
-        pass
+    now_iso = _now_iso()
+    content: list[dict] = []
+    for t in (tool_calls or []):
+        content.append({"type": "tool_use", "name": t["name"], "input": t.get("input", {})})
+    content.append({"type": "text", "text": reply_text})
+    _write_lines(cwd, sid, [
+        {"type": "user", "message": {"content": prompt}, "timestamp": now_iso},
+        {"type": "assistant", "timestamp": now_iso,
+         "message": {"content": content, "usage": _usage(_SIZE.get(sid, _FIRST_TOKENS))}},
+    ])
 
 
 def _append_transcript_blocks(cwd: str, sid: str, prompt: str, blocks: "list[dict]",
@@ -128,18 +241,12 @@ def _append_transcript_blocks(cwd: str, sid: str, prompt: str, blocks: "list[dic
     """Like _append_transcript, but one assistant line per content block and with the model
     named — the way the CLI writes a turn. A thinking block with text is a progress note only
     in that shape (webapp._history_line_msg). Best-effort, same as above."""
-    try:
-        path = _transcript_path(cwd, sid)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        now_iso = datetime.now(timezone.utc).isoformat()
-        lines = [json.dumps({"type": "user", "message": {"content": prompt}, "timestamp": now_iso})]
-        lines += [json.dumps({"type": "assistant", "timestamp": now_iso,
-                              "message": {"model": model, "content": [blk], "usage": {}}})
-                  for blk in blocks]
-        with open(path, "a", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-    except Exception:
-        pass
+    now_iso = _now_iso()
+    usage = _usage(_SIZE.get(sid, _FIRST_TOKENS))
+    _write_lines(cwd, sid, [{"type": "user", "message": {"content": prompt}, "timestamp": now_iso}] + [
+        {"type": "assistant", "timestamp": now_iso,
+         "message": {"model": model, "content": [blk], "usage": usage}}
+        for blk in blocks])
 
 
 def _one_pixel_png() -> bytes:
@@ -164,6 +271,57 @@ async def run_engine(
     skip_conductor_prompt: bool = False,
     *,
     ctx: "dict | None" = None,
+    **kwargs: Any,
+) -> AsyncGenerator[dict, None]:
+    """Scripted fake for engine.run_engine — same call signature/kwargs, zero SDK/network calls.
+    See module docstring for the script table. Adds the context meter to whatever the script says:
+    a `context` event before its first output and before its result, and the reading on the result."""
+    sid = _stable_session_id(session_key, resume_session_id)
+    backend = kwargs.get("backend") or ""
+    model = ((ctx or {}).get("MODELS") or {}).get(model, model)
+    previous = _SIZE.get(sid)
+    # a turn adds 3K, except the first one after a compaction: history reads the size after a
+    # compaction off that request, and it must be the number the live event showed
+    command = context_meter.is_compact_command(prompt)      # makes no request of its own
+    grows = 0 if command or sid in _JUST_COMPACTED else _TURN_TOKENS
+    _SIZE[sid] = previous + grows if previous else _FIRST_TOKENS
+    if not command:
+        _JUST_COMPACTED.discard(sid)
+    said = False
+    async for event in _script(
+            project_name, cwd, prompt, session_key, model, system_prompt, env, sid, agents,
+            skip_conductor_prompt, ctx=ctx, **kwargs):
+        kind = event["type"]
+        if kind == "result":
+            reading = _reading(_SIZE[sid], model, backend)
+            yield {"type": "context", **reading}
+            # a turn that only compacted made no request of its own, and says so with zeros
+            read = event.get("cache_read_tokens", _SIZE[sid] - 1_000)
+            fresh = event.get("fresh_tokens", 1_000)
+            event = {**event, **reading, "cache_read_tokens": read, "fresh_tokens": fresh,
+                     "prompt_tokens": _SIZE[sid], "cache_hit_pct": round(read / _SIZE[sid] * 100),
+                     "cache_ttl_sec": 3600, "model_requested": model}
+        elif kind == "context":
+            said = True
+        elif not said and kind != "error" and not kind.startswith("compact"):
+            said = True
+            yield {"type": "context", **_reading(_SIZE[sid], model, backend)}
+        yield event
+
+
+async def _script(
+    project_name: str = "",
+    cwd: str = "",
+    prompt: str = "",
+    session_key: str = "",
+    model: str | None = None,
+    system_prompt: dict | None = None,
+    env: dict | None = None,
+    resume_session_id: str | None = None,
+    agents: "dict | None" = None,
+    skip_conductor_prompt: bool = False,
+    *,
+    ctx: "dict | None" = None,
     ephemeral: bool = False,
     output_format: "dict | None" = None,
     effort: "str | None" = None,
@@ -174,10 +332,10 @@ async def run_engine(
     disallowed_tools_extra: "list | None" = None,
     **_ignored: Any,
 ) -> AsyncGenerator[dict, None]:
-    """Scripted fake for engine.run_engine — same call signature/kwargs, zero
-    SDK/network calls. See module docstring for the script table."""
+    """The scripts. `resume_session_id` is the session id of this turn, minted by the caller."""
     sid = _stable_session_id(session_key, resume_session_id)
     prompt = prompt or ""
+    backend = _ignored.get("backend") or ""
 
     if "e2e:error" in prompt:
         yield {"type": "error", "exc": RuntimeError("e2e scripted failure")}
@@ -212,48 +370,75 @@ async def run_engine(
 
     if "e2e:bigctx" in prompt:
         text = "e2e big context reply."
+        _SIZE[sid] = _BIG_TOKENS
         yield {"type": "text", "text": text}
-        try:  # the usage the real CLI writes, so a history read also sees the 612K
-            path = _transcript_path(cwd, sid)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            now_iso = datetime.now(timezone.utc).isoformat()
-            usage = {"input_tokens": 12, "cache_read_input_tokens": 611_988,
-                     "cache_creation_input_tokens": 0, "output_tokens": 5}
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"type": "user", "timestamp": now_iso,
-                                    "message": {"role": "user", "content": prompt}}) + "\n")
-                f.write(json.dumps({"type": "assistant", "timestamp": now_iso,
-                                    "message": {"role": "assistant", "model": "claude-opus-5-5",
-                                                "content": [{"type": "text", "text": text}],
-                                                "usage": usage}}) + "\n")
-        except Exception:
-            pass
-        yield {"type": "result", "session_id": sid, "cost_usd": 0.0, "context_tokens": 612_000}
+        _append_transcript(cwd, sid, prompt, text)
+        yield {"type": "result", "session_id": sid, "cost_usd": 0.0}
         return
 
-    if prompt.strip() == "/compact":
+    if "e2e:autocompact" in prompt:
+        tool_call = {"name": "Bash", "input": {"command": "echo big", "description": "e2e autocompact"}}
+        text = "e2e autocompact scenario done."
+        before = _SIZE[sid]      # the request that asked for the tool; its output is what fills the window
+        yield {"type": "tool", **tool_call}
         await asyncio.sleep(_DELTA_GAP_SEC)
-        yield {"type": "compact", "trigger": "manual", "pre_tokens": 612_000, "post_tokens": 14_000}
+        yield {"type": "compact_start", "trigger": "auto", "pre_tokens": _BIG_TOKENS,
+               "started_at": time.time()}
+        await asyncio.sleep(_COMPACT_SEC + _SLOW_GAP_SEC)
+        done, boundary, at = _compacted(ctx, session_key, sid, model, backend, "auto", _BIG_TOKENS)
+        _JUST_COMPACTED.discard(sid)      # this turn's own answer is that first request
+        yield done
+        yield {"type": "context", **_reading(_SIZE[sid], model, backend)}
+        yield {"type": "text_delta", "text": text}
+        yield {"type": "text", "text": text}
+        _write_lines(cwd, sid, [
+            {"type": "user", "message": {"content": prompt}, "timestamp": at},
+            {"type": "assistant", "timestamp": at,
+             "message": {"content": [{"type": "tool_use", **tool_call}], "usage": _usage(before)}},
+            *_compact_lines(done, boundary, at),
+            {"type": "assistant", "timestamp": _now_iso(),
+             "message": {"content": [{"type": "text", "text": text}], "usage": _usage(_SIZE[sid])}},
+        ])
+        yield {"type": "result", "session_id": sid, "cost_usd": 0.0}
+        return
+
+    if "e2e:compactfail" in prompt:
+        manual = context_meter.is_compact_command(prompt)
+        yield {"type": "compact_start", "trigger": "manual" if manual else "auto",
+               "pre_tokens": _SIZE[sid], "started_at": time.time()}
+        stopped = await _pause_stoppable(ctx, session_key, _COMPACT_SEC)
+        yield {"type": "compact_failed", "trigger": "manual" if manual else "auto",
+               "error": "e2e scripted compaction failure", "cancelled": stopped}
+        if not manual:
+            text = "e2e answer after a failed compaction."
+            yield {"type": "text", "text": text}
+            _append_transcript(cwd, sid, prompt, text)
+            yield {"type": "result", "session_id": sid, "cost_usd": 0.0}
+            return
+        yield {"type": "result", "session_id": sid, "cost_usd": 0.0,
+               "cache_read_tokens": 0, "fresh_tokens": 0}
+        return
+
+    if context_meter.is_compact_command(prompt):
+        yield {"type": "compact_start", "trigger": "manual", "pre_tokens": _BIG_TOKENS,
+               "started_at": time.time()}
+        if await _pause_stoppable(ctx, session_key, _COMPACT_SEC):
+            yield {"type": "compact_failed", "trigger": "manual", "error": None, "cancelled": True}
+            yield {"type": "result", "session_id": sid, "cost_usd": 0.0,
+                   "cache_read_tokens": 0, "fresh_tokens": 0}
+            return
+        done, boundary, at = _compacted(ctx, session_key, sid, model, backend, "manual", _BIG_TOKENS)
+        yield done
+        yield {"type": "context", **_reading(_SIZE[sid], model, backend)}
         # The divider has to come from the stream: the transcript is written only after this.
         await asyncio.sleep(_SLOW_GAP_SEC)
-        try:
-            path = _transcript_path(cwd, sid)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            now_iso = datetime.now(timezone.utc).isoformat()
-            lines = [
-                {"type": "system", "subtype": "compact_boundary", "timestamp": now_iso,
-                 "compactMetadata": {"trigger": "manual", "preTokens": 612_000, "postTokens": 14_000}},
-                {"type": "user", "isCompactSummary": True, "timestamp": now_iso,
-                 "message": {"content": "This session is being continued from a previous "
-                                        "conversation.\n\nE2E_COMPACT_SUMMARY: the big context work."}},
-                {"type": "user", "timestamp": now_iso,
-                 "message": {"content": "<local-command-stdout>Compacted </local-command-stdout>"}},
-            ]
-            with open(path, "a", encoding="utf-8") as f:
-                f.write("\n".join(json.dumps(x) for x in lines) + "\n")
-        except Exception:
-            pass
-        yield {"type": "result", "session_id": sid, "cost_usd": 0.0, "context_tokens": 14_000}
+        _write_lines(cwd, sid, [
+            *_compact_lines(done, boundary, at),
+            {"type": "user", "timestamp": at,
+             "message": {"content": "<local-command-stdout>Compacted </local-command-stdout>"}},
+        ])
+        yield {"type": "result", "session_id": sid, "cost_usd": 0.0,
+               "cache_read_tokens": 0, "fresh_tokens": 0}
         return
 
     if "e2e:toolonly" in prompt:
