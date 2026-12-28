@@ -289,8 +289,10 @@ Events of a compaction the Claude CLI runs between turns carry `bg: true`.
 ### `compact` rows in `session-history`
 
 `{role:"compact", text, uuid, ts, trigger, pre_tokens, post_tokens, post_approx, duration_ms}`. A value
-that is not known is `null`. `text` is the summary where the engine keeps one. A Claude response also
-carries `last_cache_ttl_sec` (`3600`, `300` or `null`).
+that is not known is `null`. `text` is the summary where the engine keeps one. A compaction the cockpit
+saw reads as it did live (from its `session_compacted` timeline row); the others (made in a terminal,
+older, or trimmed from the timeline) come from the engine's own files. A Claude response also carries
+`last_cache_ttl_sec` (`3600`, `300` or `null`).
 
 ### `/compact`
 

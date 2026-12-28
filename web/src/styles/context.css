@@ -196,5 +196,6 @@
 /* ── The compaction row ── on top of .chat-session-break (chat.css). */
 .chat-compact-row { font-variant-numeric: tabular-nums; }
 .chat-compact-row .chat-session-break-body > span { min-width: 0; overflow-wrap: anywhere; }
-.ctx-row-failed .chat-session-break-body > span:first-child { color: color-mix(in srgb, var(--red) 75%, var(--text)); }
+.ctx-row-failed .ctx-outcome-text { color: color-mix(in srgb, var(--red) 75%, var(--text)); }
+.ctx-outcome-time { margin-left: 6px; white-space: nowrap; }
 .ctx-summary-text { white-space: pre-wrap; overflow-wrap: anywhere; }

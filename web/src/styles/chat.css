@@ -176,9 +176,14 @@
   }
   .chat-session-right {
     max-width: 100%;
+    min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
   }
+  /* Out of room, the model pill gives way (ellipsis), as in the phone composer: the meter and
+     the two chat buttons keep their size and stay in view. */
+  .chat-session-right .composer-modelthink { min-width: 0; }
+  .chat-session-right .composer-modelthink-btn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 }
 
 /* Prevent any direct child of the session bar from shrinking to nothing —
@@ -2309,6 +2314,17 @@
   color: var(--text3, #888);
   font-size: 11.5px;
   text-align: center;
+}
+/* A phone: a boxed button under a thin divider is the loudest thing in the feed. Text only,
+   and the padding keeps the touch target. */
+@media (max-width: 768px) {
+  .chat-session-break-body { row-gap: 0; }
+  .chat-session-break .chat-session-break-body .chat-board-event-btn {
+    min-height: 40px;
+    padding: 13px 12px;
+    border: 0;
+    background: transparent;
+  }
 }
 .chat-session-break-handoff {
   margin-top: 8px;
