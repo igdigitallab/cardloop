@@ -26,8 +26,9 @@ dir) and checks, against what the CLI wrote to its own transcript:
                     request is within 15 % of the size reported (spec-102 A4)
   7. chats          two chats of one project share one live client: while the first one's
                     sub-agent works, the second one's message waits and says why; the first
-                    chat answers its sub-agent before the client is taken; the second is
-                    answered in its own conversation
+                    chat answers its sub-agent before the client is taken, and a message sent
+                    to it meanwhile reaches that self-started turn; the second is answered in
+                    its own conversation
   8. codex          only with --codex: one short real Codex thread the same way (turn,
                     `/compact`, a question that needs the summary)
 
@@ -320,7 +321,8 @@ async def _two_chat_checks(c: Cockpit) -> "list[tuple[str, str, str]]":
     ev = await c.turn(
         "Start ONE sub-agent of type quick in the background (run_in_background: true) with exactly this prompt: "
         "'Run the Bash command `sleep 15` once, then reply with the single word pong.' Do not wait for it. End your "
-        "turn right away with the single word WAITING. When it finishes, reply with the single word HERON.",
+        "turn right away with the single word WAITING. When it finishes, run the Bash command `sleep 12` in the "
+        "foreground, then reply with the word HERON and with any extra word I have given you by then.",
         chat_id=first)
     why = _failed(ev)
     add("the first one leaves a sub-agent running", not why, why)
@@ -328,6 +330,14 @@ async def _two_chat_checks(c: Cockpit) -> "list[tuple[str, str, str]]":
                       "the single word NONE.", chat_id=second)
     ack = next((e for e in ev if e.get("type") == "queued"), {})
     add("the second one waits and says why", "background task" in (ack.get("reason") or ""), f"got {str(ev)[:200]}")
+    deadline = time.time() + 90
+    live: dict = {}
+    while time.time() < deadline and not (live.get("running") and live.get("chat_id") == first):
+        await asyncio.sleep(1)
+        live = await c.get(f"{api}/live")
+    ev = await c.turn("The extra word is OSPREY.", chat_id=first)
+    add("a message goes into the turn the first one started itself", [e.get("type") for e in ev] == ["steered"],
+        f"got {str(ev)[:200]}")
     theirs: dict = {}
     deadline = time.time() + 150
     while time.time() < deadline and not says(theirs):
@@ -337,6 +347,8 @@ async def _two_chat_checks(c: Cockpit) -> "list[tuple[str, str, str]]":
     heron = next((m for m in reversed(says(ours)) if "HERON" in m["text"].upper()), None)
     asked = next((m for m in theirs.get("messages") or [] if m.get("role") == "user"), None)
     add("the first one's answer to its sub-agent was not cut off", heron is not None,
+        f"it said {[m['text'][:40] for m in says(ours)[-3:]]}")
+    add("and it has heard the message", any("OSPREY" in m["text"].upper() for m in says(ours)),
         f"it said {[m['text'][:40] for m in says(ours)[-3:]]}")
     add("that answer came before the second one took the client",
         bool(heron and asked and heron.get("ts") and asked.get("ts") and heron["ts"] <= asked["ts"]),
