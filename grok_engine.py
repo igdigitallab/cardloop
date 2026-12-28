@@ -25,6 +25,11 @@ How a turn runs (spec-095 §5.1 + the §10 corrections):
   re-verified against what the agent itself reports on ``authenticate``. An API key is never
   passed and never accepted.
 
+The context meter and compaction (spec-102): the size of each model request of our session goes out as
+a ``context`` event and on ``result``; the CLI's ``auto_compact_*`` notifications become
+``compact_start`` / ``compact`` / ``compact_failed``. The prompt ``/compact`` compacts in place; the CLI
+announces no start for it, so the engine does.
+
 Everything the engine decides is journaled with a ``[grok]`` prefix: key NAMES, never values.
 """
 from __future__ import annotations
@@ -33,6 +38,7 @@ import asyncio
 import collections
 import fnmatch
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -48,6 +54,7 @@ from pathlib import Path
 from typing import AsyncGenerator, Callable, NamedTuple
 
 import adapter_env
+import context_meter
 import fsutil
 import grok_jsonl
 import runtime_secrets as _rs
@@ -1218,7 +1225,7 @@ def capabilities() -> dict:
 def _capabilities() -> dict:
     return {
         "chat": True, "board": True, "history": True, "search": True, "usage": True,
-        "interrupt": True, "multi_agent": True,
+        "interrupt": True, "multi_agent": True, "compact": True, "early_compact": True,
         "ask_mode": False, "plan_mode": False, "skills": False, "plugins": False,
     }
 
@@ -2053,20 +2060,114 @@ def _num(x) -> int:
     return int(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else 0
 
 
+def _size(x) -> "int | None":
+    """A token count that means something: a positive int, else None."""
+    return x if isinstance(x, int) and not isinstance(x, bool) and x > 0 else None
+
+
+def compaction_id(meta) -> "str | None":
+    """The id of one finished compaction, the same from the wire and from ``updates.jsonl``: the
+    notification's ``eventId`` plus its time. The id alone is not unique — the CLI counts events per
+    PROCESS, and every turn is a new one."""
+    if not isinstance(meta, dict) or not isinstance(meta.get("eventId"), str) or not meta["eventId"]:
+        return None
+    at = meta.get("agentTimestampMs")
+    return f"{meta['eventId']}@{at}" if isinstance(at, int) and not isinstance(at, bool) else meta["eventId"]
+
+
+_XAI_METHODS = ("_x.ai/session_notification", "_x.ai/session/update")
+_COMPACTION_KINDS = ("auto_compact_started", "auto_compact_completed",
+                     "auto_compact_failed", "auto_compact_cancelled")
+SUBAGENT_SIZE_STEP = 1000     # a sub-agent's size is reported again when it moved by more than this
+
+
 class _Mapper:
     """Turns wire notifications into Cardloop events, keeping assembled-text + usage state.
 
     Only updates of OUR session are mapped: a sub-agent runs as a second session whose own
     `session/update`s (text, tool calls) arrive on the same stdio with the child's sessionId."""
 
-    def __init__(self, session_id: str):
+    def __init__(self, session_id: str, *, tokens: "int | None" = None, window: "int | None" = None,
+                 approx: bool = False, compact_command: bool = False,
+                 stopping: "Callable[[], bool]" = lambda: False):
         self.session_id = session_id
         self.text_parts: list[str] = []
         self.seen_calls: set[str] = set()
         self.deferred: dict[str, str] = {}      # toolCallId -> tool name, input arrives later
         self.subagents: dict[str, str] = {}     # subagent_id -> description
+        self.subagent_sizes: dict[str, int] = {}    # subagent_id -> the size last reported
         self.completed_usage: list[dict] = []   # one per model call of OUR session
         self.foreign_updates = 0
+        # ---- the context meter (spec-102) ----
+        self.tokens = tokens                    # size of the last request; before one, what was recorded
+        self.approx = approx
+        self.window = window
+        self.reported = tokens                  # what the last `context` event said
+        self.measured = False                   # did THIS turn learn a new size
+        self.last_request: "dict | None" = None     # usage of the last request that was not a compaction's
+        self.after_compact: "int | None" = None
+        self.compact_command = compact_command  # this turn's prompt is `/compact`
+        self.compacting: "dict | None" = None   # {"trigger", "pre", "t0"} between start and end
+        self.compaction_done = False            # ... and whether one finished / failed this turn
+        self.compaction_failed = False
+        self._stopping = stopping               # has the operator pressed Stop
+
+    def reading(self) -> dict:
+        return context_meter.reading(PROVIDER, self.tokens, self.window, approx=self.approx)
+
+    def context_event(self) -> dict:
+        self.reported = self.tokens
+        return {"type": "context", **self.reading()}
+
+    def measure_from(self, response_meta: dict) -> None:
+        """A turn with no per-request notification at all: the response's own `inputTokens`."""
+        if not (self.completed_usage or self.compact_command or self.compaction_done):
+            size = _size(response_meta.get("inputTokens"))
+            if size:
+                self.tokens, self.approx, self.measured = size, False, True
+
+    def start_compaction(self, pre: "int | None" = None) -> list[dict]:
+        if self.compacting is not None:
+            return []
+        pre = pre or self.tokens
+        trigger = "manual" if self.compact_command else "auto"
+        self.compacting = {"trigger": trigger, "pre": pre, "t0": time.monotonic()}
+        return [{"type": "compact_start", "trigger": trigger, "pre_tokens": pre, "started_at": time.time()}]
+
+    def fail_compaction(self, error: "str | None" = None, cancelled: bool = False) -> list[dict]:
+        """End an open compaction without a result. Nothing was changed, so the old size stands."""
+        running = self.compacting
+        if running is None:
+            return []
+        self.compacting, self.compaction_failed = None, True
+        cancelled = cancelled or self._stopping()
+        return [{"type": "compact_failed", "trigger": running["trigger"], "cancelled": cancelled,
+                 "error": None if cancelled or error is None else _redact(str(error))[:500]}]
+
+    def _compaction(self, kind: str, update: dict, meta) -> list[dict]:
+        if kind == "auto_compact_started":
+            self.window = self.window or _size(update.get("context_window"))
+            return self.start_compaction(_size(update.get("tokens_used")))
+        # an end without a start still gets one: the events always come as a pair
+        out = self.start_compaction(_size(update.get("tokens_before")))
+        if kind == "auto_compact_failed":
+            return out + self.fail_compaction(update.get("error"))
+        if kind == "auto_compact_cancelled":
+            return out + self.fail_compaction(cancelled=True)
+        running, self.compacting = self.compacting, None
+        self.compaction_done = self.measured = True
+        post = _size(update.get("tokens_after"))
+        elapsed = update.get("elapsed_ms")
+        if not isinstance(elapsed, int) or isinstance(elapsed, bool) or elapsed < 0:
+            elapsed = int(1000 * (time.monotonic() - running["t0"]))
+        # `tokens_after` is the CLI's estimate; the old size is wrong now, so without it the size is unknown
+        self.tokens, self.approx, self.after_compact = post, post is not None, post
+        out.append({"type": "compact", "trigger": running["trigger"],
+                    "pre_tokens": _size(update.get("tokens_before")) or running["pre"],
+                    "post_tokens": post, "post_approx": True, "duration_ms": elapsed,
+                    "item_id": compaction_id(meta)})
+        out.append(self.context_event())
+        return out
 
     def flush_text(self) -> list[dict]:
         text = "".join(self.text_parts)
@@ -2089,16 +2190,28 @@ class _Mapper:
             return []
         kind = update.get("sessionUpdate")
         own = params.get("sessionId") in (None, self.session_id)
+        if method in _XAI_METHODS and kind in _COMPACTION_KINDS:
+            # a sub-agent compacts its own context: not ours, and not the parent's meter
+            return self._compaction(kind, update, params.get("_meta")) if own else []
         if method == "session/update":
             if not own:
                 self.foreign_updates += 1
                 return []
             return self._session_update(kind, update)
-        if method == "_x.ai/session_notification":
+        if method in _XAI_METHODS:
             if kind == "response_completed":
-                if own and isinstance(update.get("usage"), dict):
-                    self.completed_usage.append(update["usage"])
-                return []
+                usage = update.get("usage")
+                if not (own and isinstance(usage, dict)):
+                    return []
+                self.completed_usage.append(usage)
+                if self.compacting is not None:
+                    return []       # the summarizer's own request, not this conversation
+                size = (_num(usage.get("input_tokens")) + _num(usage.get("cache_read_input_tokens"))
+                        + _num(usage.get("cache_creation_input_tokens")))
+                if size <= 0:
+                    return []
+                self.tokens, self.approx, self.measured, self.last_request = size, False, True, usage
+                return [self.context_event()] if size != self.reported else []
             if kind in ("subagent_spawned", "subagent_progress", "subagent_finished"):
                 return self._subagent(kind, update)
         return []
@@ -2127,7 +2240,8 @@ class _Mapper:
         raw = update.get("rawInput")
         if isinstance(raw, dict) and raw.get("variant") == "WebSearch":
             return "web_search"  # a BACKEND tool: no x.ai/tool meta, title is "Web search:"
-        meta = (update.get("_meta") or {}).get("x.ai/tool")
+        meta = update.get("_meta")          # also read from session files, where the shape is not trusted
+        meta = meta.get("x.ai/tool") if isinstance(meta, dict) else None
         if isinstance(meta, dict) and meta.get("name"):
             return str(meta["name"])
         return str(update.get("title") or update.get("toolName") or "")
@@ -2174,11 +2288,18 @@ class _Mapper:
         desc = self.subagents.get(task_id, "subagent")
         if kind == "subagent_progress":
             tools = update.get("tools_used")
-            return [{"type": "subagent", "subtype": "progress", "task_id": task_id,
+            event = {"type": "subagent", "subtype": "progress", "task_id": task_id,
                      "description": desc, "status": "running",
                      "summary": f"{_num(update.get('turn_count'))} turns, "
                                 f"{_num(update.get('tool_call_count'))} tool calls",
-                     "last_tool_name": tools[-1] if isinstance(tools, list) and tools else None}]
+                     "last_tool_name": tools[-1] if isinstance(tools, list) and tools else None}
+            used = _size(update.get("tokens_used"))
+            if used and abs(used - self.subagent_sizes.get(task_id, 0)) > SUBAGENT_SIZE_STEP:
+                self.subagent_sizes[task_id] = event["context_tokens"] = used
+                window = _size(update.get("context_window_tokens"))
+                if window:
+                    event["context_window"] = window
+            return [event]
         ok = update.get("status") == "completed"
         out = update.get("output")
         return [{"type": "subagent", "subtype": "notification", "task_id": task_id,
@@ -2208,14 +2329,6 @@ class _Mapper:
             }
             usage["total"] = usage["input"] + usage["output"]
         return usage
-
-    def context_tokens(self, response_meta: dict) -> int:
-        """Size of the LAST request's prompt (fresh + cache read): what the context window holds."""
-        if self.completed_usage:
-            last = self.completed_usage[-1]
-            return (_num(last.get("input_tokens")) + _num(last.get("cache_read_input_tokens"))
-                    + _num(last.get("cache_creation_input_tokens")))
-        return _num(response_meta.get("inputTokens"))
 
 
 # ------------------------------------------------------------------------------------------
@@ -2299,6 +2412,33 @@ def _model_window(models_block, model_id: str | None) -> int | None:
     return None
 
 
+def _old_reading(data: Path, session_id: "str | None", model: str) -> "tuple[dict, int | None]":
+    """What is known BEFORE the turn: the recorded size of the resumed session (the session files cannot
+    answer that) and the window of this model. ``({}, None)`` when nothing is."""
+    record = context_meter.recall(data, PROVIDER, session_id) or {}
+    window = _window_cache.get(model) or (context_meter.limits_for(data, PROVIDER, session_id, model)
+                                          or {}).get("window")
+    return record, window
+
+
+def _remember(data: Path, session_id: str, model: str, mapper: "_Mapper") -> None:
+    context_meter.remember(data, PROVIDER, session_id, tokens=mapper.tokens, window=mapper.window,
+                           approx=mapper.approx, model=model, after_compact=mapper.after_compact)
+
+
+async def _note_compaction(ctx: "dict | None", session_key: str, event: dict) -> None:
+    """Tell the cockpit a compaction finished (spec-102 §6.3), when it listens."""
+    note = (ctx or {}).get("note_compaction")
+    if note is None:
+        return
+    try:
+        result = note(session_key, PROVIDER, event)
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:  # noqa: BLE001 - bookkeeping must not end the turn
+        _log(f"note_compaction failed: {exc!r}")
+
+
 async def run_grok_engine(
     *, project_name: str, cwd: str, prompt: str, session_key: str, model: str | None = None,
     resume_session_id: str | None = None, ctx: dict | None = None, ephemeral: bool = False,
@@ -2362,6 +2502,22 @@ async def _run_turn(
     prompt_t0: "float | None" = None
     final_meta: dict = {}                # the prompt response's own `_meta` (the aggregate usage), when it came
     usage_written = False
+    size_recorded = False
+    compact_command = context_meter.is_compact_command(prompt)
+    old, window = _old_reading(data, resume_session_id, selected_model)
+
+    def closing(session_id: "str | None", duration_ms: int, usage: dict) -> list[dict]:
+        """The end of every turn that ends cleanly: the size, then the result that carries it too."""
+        nonlocal size_recorded
+        meter = mapper or _Mapper("", tokens=_size(old.get("tokens")), window=window,
+                                  approx=bool(old.get("approx")))
+        if meter.measured and session_id:
+            _remember(data, session_id, selected_model, meter)
+            size_recorded = True
+        return [meter.context_event(),
+                _result_event(session_id, selected_model, duration_ms, usage, meter.reading(),
+                              meter.last_request)]
+
     try:
         binary = grok_bin()
         if not binary:
@@ -2463,18 +2619,21 @@ async def _run_turn(
             raise await _exit_error(acp, "during startup") from exc
         if acp.fatal:
             raise acp.fatal
-        window = _model_window(session.get("models"), selected_model)
-        if window:
-            _window_cache[selected_model] = window
-        else:
-            window = _window_cache.get(selected_model)
+        reported_window = _model_window(session.get("models"), selected_model)
+        if reported_window:
+            _window_cache[selected_model] = window = reported_window
         acp.discard_notes()
         if acp.isolation:   # seen during setup: refuse BEFORE the model gets a prompt
             raise GrokIsolationError(acp.isolation)
 
         # ---- the prompt ----
-        mapper = _Mapper(session_id)
+        mapper = _Mapper(session_id, tokens=_size(old.get("tokens")), window=window,
+                         approx=bool(old.get("approx")), compact_command=compact_command,
+                         stopping=lambda: turn.cancel_requested)
         prompt_t0 = time.monotonic()
+        if compact_command:       # the CLI announces no start for a manual compaction (M15)
+            for ev in mapper.start_compaction():
+                yield ev
         try:
             await acp.start_prompt({"sessionId": session_id,
                                     "prompt": [{"type": "text", "text": prompt}]})
@@ -2492,6 +2651,9 @@ async def _run_turn(
                 if tap is not None:
                     tap(msg)
                 for ev in mapper.feed(msg):
+                    if ev["type"] == "compact":
+                        _remember(data, session_id, selected_model, mapper)
+                        await _note_compaction(ctx, session_key, ev)
                     yield ev
                 continue
             if kind == "response":
@@ -2509,11 +2671,10 @@ async def _run_turn(
                 _capture_limit_error(data, source="exit", text=text, session_id=session_id,
                                      project_name=project_name, model=selected_model)
                 raise await _exit_error(acp, "before answering the prompt")
-            for ev in mapper.finish():
+            for ev in mapper.finish() + mapper.fail_compaction(cancelled=True):
                 yield ev
-            yield _result_event(session_id, selected_model, int(1000 * (time.monotonic() - prompt_t0)),
-                                {"input": 0, "output": 0, "cached": 0, "reasoning": 0, "total": 0,
-                                 "notional_usd": 0.0}, 0, window)
+            for ev in closing(session_id, int(1000 * (time.monotonic() - prompt_t0)), _no_usage()):
+                yield ev
             return
         if "error" in response:
             err = response["error"] if isinstance(response["error"], dict) else {"message": str(response["error"])}
@@ -2546,19 +2707,35 @@ async def _run_turn(
                       session_key=session_key, entrypoint=entrypoint, usage=usage,
                       duration_ms=duration_ms)
         usage_written = True
-        yield _result_event(session_id, selected_model, duration_ms, usage,
-                            mapper.context_tokens(meta), window)
+        mapper.measure_from(meta)
+        # the turn is over: a compaction that is still open will not finish
+        for ev in mapper.fail_compaction("Grok ended the turn without reporting the compaction",
+                                         cancelled=stop == "cancelled"):
+            yield ev
+        for ev in closing(session_id, duration_ms, usage):
+            yield ev
     except _Stopped:
         _log(f"{session_key}: stopped before the prompt produced a response — clean end")
-        yield _result_event(turn.session_id, selected_model, int(1000 * (time.monotonic() - t_start)),
-                            {"input": 0, "output": 0, "cached": 0, "reasoning": 0, "total": 0,
-                             "notional_usd": 0.0}, 0, None)
-    except GrokAuthError as exc:
-        mark_unavailable(str(exc))
-        yield {"type": "error", "exc": exc}
+        for ev in mapper.fail_compaction(cancelled=True) if mapper else []:
+            yield ev
+        for ev in closing(turn.session_id, int(1000 * (time.monotonic() - t_start)), _no_usage()):
+            yield ev
     except Exception as exc:
-        yield {"type": "error", "exc": exc}
+        if isinstance(exc, GrokAuthError):
+            mark_unavailable(str(exc))
+        for ev in mapper.fail_compaction(exc) if mapper else []:
+            yield ev
+        if mapper is not None and mapper.compact_command and mapper.compaction_failed:
+            # A manual compaction that failed lost nothing: the failed row says why, the turn ends normally.
+            _log(f"{session_key}: compaction failed — {_redact(str(exc))[:200]}")
+            for ev in closing(turn.session_id, int(1000 * (time.monotonic() - t_start)), _no_usage()):
+                yield ev
+        else:
+            yield {"type": "error", "exc": exc}
     finally:
+        if mapper is not None and mapper.measured and not size_recorded and turn.session_id:
+            # the turn ended some other way, but the requests were made: after a reload the meter shows them
+            _remember(data, turn.session_id, selected_model, mapper)
         if mapper is not None and not usage_written:
             # The model ran, then the turn ended some other way: rpc error, an unprompted cancel, max_tokens /
             # refusal, EOF, an operator stop with no response. The tokens were spent all the same, and the 5 h /
@@ -2653,16 +2830,28 @@ async def _exit_error(acp: _Acp, when: str) -> Exception:
     return GrokProtocolError(f"Grok exited {when} (code {code}){tail_txt}")
 
 
-def _result_event(session_id: "str | None", model: str, duration_ms: int, usage: dict, ctx_tokens: int,
-                  window: int | None) -> dict:
+def _no_usage() -> dict:
+    return {"input": 0, "output": 0, "cached": 0, "reasoning": 0, "total": 0, "notional_usd": 0.0}
+
+
+def _result_event(session_id: "str | None", model: str, duration_ms: int, usage: dict, meter: dict,
+                  last_request: "dict | None" = None) -> dict:
+    """`meter` is the ContextReading; `last_request` the usage of the turn's last model request (the
+    cache line under an answer), None when the turn made none."""
+    read = fresh = prompt = hit = None
+    if last_request is not None:
+        read = _num(last_request.get("cache_read_input_tokens"))
+        fresh = _num(last_request.get("input_tokens")) + _num(last_request.get("cache_creation_input_tokens"))
+        prompt = read + fresh
+        hit = round(read / prompt * 100) if prompt > 0 else None
     return {
         "type": "result", "provider_session_id": session_id, "thread_id": None, "session_id": None,
-        "model": model, "duration_ms": duration_ms, "context_tokens": ctx_tokens,
-        "context_window": window,
+        "model": model, "duration_ms": duration_ms, **meter,
+        "prompt_tokens": prompt, "cache_read_tokens": read, "fresh_tokens": fresh, "cache_hit_pct": hit,
         "usage": {
             "input_tokens": usage["input"], "output_tokens": usage["output"],
             "cached_input_tokens": usage["cached"], "reasoning_output_tokens": usage["reasoning"],
-            "total_tokens": usage["total"], "context_window": window,
+            "total_tokens": usage["total"], "context_window": meter.get("context_window"),
             "notional_usd": usage["notional_usd"],
         },
     }
