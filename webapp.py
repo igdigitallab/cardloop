@@ -15899,8 +15899,12 @@ def _not_for_own_turn(ctx, session_key: str, entry, chat_id: "str | None") -> "s
         return "chat_mismatch"
     if getattr(getattr(getattr(entry, "client", None), "_cardloop_context", None), "compacting", None):
         return "compacting"
-    if any(it.get("chat_id") == chat_id and not it.get("needs_client") for it in _chat_queue_get(session_key)):
-        return "queued_before"      # an earlier message of this chat waits: this one goes behind it
+    if any(it.get("chat_id") == chat_id and not it.get("needs_client")
+           and not (it.get("text") or "").startswith(_BG_CONTINUE_PREFIX)
+           for it in _chat_queue_get(session_key)):
+        # an earlier message of this chat waits: this one goes behind it (the cockpit's own wake is
+        # no message, and it stays in the queue for as long as this turn runs)
+        return "queued_before"
     return None
 
 
@@ -15955,7 +15959,7 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
         return False
     # a turn that names no chat (a deferred run) is in the conversation the client is on
     turn_chat = (_live_turns.get(session_key) or {}).get("chat_id") or getattr(entry, "chat_id", "")
-    if turn_chat and chat_id and turn_chat != chat_id:
+    if not into_own and turn_chat and chat_id and turn_chat != chat_id:
         _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id,
                     why="chat_mismatch", turn_chat=turn_chat)
         return False

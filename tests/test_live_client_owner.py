@@ -389,9 +389,11 @@ async def test_the_operator_can_talk_to_a_turn_the_cli_started_itself(aiohttp_cl
 
 
 @pytest.mark.parametrize("provider", ["codex", "claude"])
-async def test_no_message_goes_into_another_chats_own_turn(aiohttp_client, world, no_wake, engines, provider):
+async def test_no_message_goes_into_another_chats_own_turn(
+        aiohttp_client, world, no_wake, engines, monkeypatch, provider):
     """Chat A's turn begins while chat B is being answered, so the live buffer still names B: B's next
     message was written into A's Claude session, and B never answered."""
+    monkeypatch.setenv("CODEX_ENABLED", "true")
     client, first = await _busy_a(aiohttp_client, world)
     data = _webapp._load_chats(world.ctx)
     data[PROJECT_ID]["chats"][1]["provider"] = provider
@@ -409,6 +411,10 @@ async def test_no_message_goes_into_another_chats_own_turn(aiohttp_client, world
     assert first.queries == ["apple"] and [t for _, t in _queued()] == ["for b only", "b again"]
     assert {i["blocked_reason"] for i in await _listed(client, world.ctx)} == {
         f"Waiting for chat «{CHAT_A}» to finish its answer"}
+    # chat A itself is heard, with the cockpit's own wake for it in the queue too
+    _webapp._chat_queue_enqueue(SESSION_KEY, f"{_webapp._BG_CONTINUE_PREFIX} a1 is done", CHAT_A, PROJECT_ID)
+    assert await _send(client, world.ctx, "for a", CHAT_A) == [{"type": "steered"}]
+    assert first.queries == ["apple", "for a"]
 
 
 async def test_no_message_goes_into_an_own_turn_that_compacts(aiohttp_client, world, no_wake):
@@ -540,7 +546,8 @@ async def test_another_session_of_the_same_chat_is_named_as_such(aiohttp_client,
         "Waiting for 1 background task of this chat's other session")
 
 
-async def test_other_engines_do_not_wait_for_the_claude_client(aiohttp_client, world, engines):
+async def test_other_engines_do_not_wait_for_the_claude_client(aiohttp_client, world, engines, monkeypatch):
+    monkeypatch.setenv("CODEX_ENABLED", "true")
     client, first = await _busy_a(aiohttp_client, world)
     data = _webapp._load_chats(world.ctx)
     data[PROJECT_ID]["chats"].append({"id": "cccccc", "name": "codex", "provider": "codex", "model": "gpt"})
