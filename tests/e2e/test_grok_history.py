@@ -25,11 +25,6 @@ pytestmark = pytest.mark.e2e
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "grok_history"
 
-if not gs.webapp_serves("_grok_history.history_messages"):   # pragma: no cover - the wiring has landed
-    pytestmark = [pytest.mark.e2e, pytest.mark.skip(
-        reason="UNWIRED: webapp.py does not read Grok history yet (spec-095 P3 wiring)")]
-
-
 # ── on-disk sessions ───────────────────────────────────────────────────────────────────────────
 
 def session_dir(srv, project_id: str, session_id: str) -> Path:
@@ -118,7 +113,9 @@ def test_a_grok_chat_shows_its_session_file_after_a_reload(e2e_grok_server, grok
     status, body = api(page, srv, "/api/projects/g-hist/session-history")
     assert status == 200 and body["provider"] == "grok" and body["grok_session_id"] == sid, body
     assert [m["role"] for m in body["messages"]] == ["user", "assistant", "assistant", "user", "assistant"]
-    assert body["context_tokens"] == 11922 and body["context_window"] == 256000, body
+    # The size is that of the last model request of the turn that ran (the recorded wire: 1000 input +
+    # 400 read from cache), never `signals.json`'s 11922, which the real CLI reports about 10x too low (M18).
+    assert body["context_tokens"] == 1400 and body["context_window"] == 256000, body
 
 
 def test_the_grok_session_picker_lists_switches_and_loads_the_other_session(e2e_grok_server, grok_page):

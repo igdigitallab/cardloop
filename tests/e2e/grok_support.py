@@ -76,6 +76,16 @@ def write_fake_cli(bindir: Path) -> Path:
         "def rewrite(self, raw):\n"
         "    return re.sub(r'SESSION_\\d+', lambda m: self.sid_map.setdefault(m.group(0), str(uuid.uuid4())), raw)\n"
         "mod.Fake.rewrite = rewrite\n"
+        # Scenario mode only: a turn whose meter climbs while it runs (two requests, 5 s apart).
+        "plain_prompt = mod.Scenario.prompt\n"
+        "def prompt(self, mid, text):\n"
+        "    if 'grok:climb' in text:\n"
+        "        for size in (150000, 180000):\n"
+        "            self.request(size)\n"
+        "            self.pause(5)\n"
+        "        self.state['size'] = 180000\n"
+        "    return plain_prompt(self, mid, text)\n"
+        "mod.Scenario.prompt = prompt\n"
         "mod.main()\n"
     )
     wrapper.write_text(body)
@@ -138,13 +148,6 @@ def usage_row(*, session_id: str, project: str, model: str = "grok-4.7", input: 
             "session_key": f"{project}:1", "entrypoint": "chat", "model": model, "input": input,
             "output": output, "cached": cached, "reasoning": reasoning, "total": input + output,
             "duration_ms": 1500, "notional_usd": notional_usd}
-
-
-def webapp_serves(*names: str) -> bool:
-    """Has the cockpit's API layer been wired to these Grok readers yet (spec-095 P3/P4 wiring)?
-    The tests that need them skip with a marker until it has; they lift on their own after."""
-    text = (REPO_ROOT / "webapp.py").read_text(encoding="utf-8")
-    return all(n in text for n in names)
 
 
 def wait_until_available(server_log: Path, timeout: float = 40.0) -> None:

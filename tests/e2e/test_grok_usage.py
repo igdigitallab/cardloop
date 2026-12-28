@@ -12,15 +12,10 @@ import re
 import pytest
 from playwright.sync_api import expect
 
-from . import grok_support as gs
 from .conftest import open_project
 from .grok_ui import api
 
 pytestmark = pytest.mark.e2e
-
-if not gs.webapp_serves("_grok_usage.summary"):   # pragma: no cover - the wiring has landed
-    pytestmark = [pytest.mark.e2e, pytest.mark.skip(
-        reason="UNWIRED: /api/usage/dashboard does not serve providers.grok yet (spec-095 P4 wiring)")]
 
 
 def _keys(obj, path=""):

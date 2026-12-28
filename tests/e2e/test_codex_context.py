@@ -27,7 +27,8 @@ def context_server(tmp_path_factory):
         f.write("""
 async def provider_info(**kwargs):
     return {"provider": "codex", "enabled": True, "available": True, "authenticated": True,
-            "models": [{"value": "gpt-test", "label": "GPT Test"}], "capabilities": {"chat": True}}
+            "models": [{"value": "gpt-test", "label": "GPT Test"}], "capabilities": {"chat": True, "compact": True, "early_compact": True}}
+import time
 def refresh_rate_limits(*a, **kw):
     pass
 async def list_threads(**kw):
@@ -40,9 +41,12 @@ async def run_codex_engine(**kw):
     yield {"type": "context", **context_fields(240000, 258400)}
     await asyncio.sleep(2)
     yield {"type": "context", **context_fields(24218, 258400)}
-    yield {"type": "compact", "trigger": "auto", "post_tokens": None, "pre_tokens": None}
+    yield {"type": "compact_start", "trigger": "auto", "pre_tokens": 240000, "started_at": time.time()}
+    yield {"type": "compact", "trigger": "auto", "post_tokens": 24218, "pre_tokens": 240000,
+           "post_approx": False, "duration_ms": 1000, "item_id": "compaction-1"}
     await asyncio.sleep(2)
-    items.extend([{"type": "contextCompaction"}, {"type": "agentMessage", "text": "Finished."}])
+    items.extend([{"type": "contextCompaction", "id": "compaction-1", "startedAtMs": 1000, "completedAtMs": 2000},
+                  {"type": "agentMessage", "text": "Finished."}])
     _append_usage(kw["ctx"]["DATA"], thread_id="test-thread", model="gpt-test", project_name="demo",
                   entrypoint="chat", session_key="demo", duration_ms=4000,
                   usage={"total_tokens": 24218, "context_window": 258400})
@@ -64,11 +68,13 @@ def test_codex_meter_survives_reload_and_drops_mid_turn(context_server, page):
     page.set_default_timeout(10000)
     _login(page, context_server)
     open_project(page, "demo")
-    meter = page.locator(".chat-session-health")
+    meter = page.locator("[data-testid=context-meter]:visible")
     expect(meter).to_contain_text("221K / 258K · 86%")
     assert meter.evaluate("e => e.getBoundingClientRect().right <= innerWidth")
-    title = meter.locator("[title]").first.get_attribute("title")
-    assert "221,473 tokens of 258,400 (86%)" in title and "36,927 tokens free" in title
+    meter.click()
+    panel = page.locator("[data-testid=context-panel]")
+    expect(panel.locator(".ctx-row", has_text="Free")).to_contain_text("37K")          # 258,400 - 221,473
+    page.keyboard.press("Escape")
     expect(page.get_by_text("86% of context used", exact=False)).to_be_visible()
     if os.environ.get("E2E_SHOTS"):
         page.locator(".chat-session-bar").screenshot(path=os.path.join(os.environ["E2E_SHOTS"], "codex-meter.png"))
@@ -76,19 +82,18 @@ def test_codex_meter_survives_reload_and_drops_mid_turn(context_server, page):
     expect(page.locator(".session-dropdown-item.active")).to_contain_text("221K")
     page.keyboard.press("Escape")
     page.click(".chat-session-reset:visible")
-    expect(page.get_by_text("Codex automatically compacts", exact=False)).to_be_visible()
+    expect(page.get_by_text("Codex summarizes the earlier messages", exact=False)).to_be_visible()
     page.get_by_role("button", name="Cancel", exact=True).click()
 
     page.set_viewport_size({"width": 360, "height": 740})
-    button = page.locator(".composer-meta-ctx:visible")
-    expect(button).to_contain_text("86%")
-    button.click()
-    popup = page.locator(".composer-meta-popover")
-    expect(popup).to_contain_text("221,473 tokens")
-    box = popup.bounding_box()
+    expect(meter).to_contain_text("86%")
+    meter.click()
+    expect(panel).to_contain_text("221K / 258K · 86%")
+    box = page.locator(".ctx-pop").bounding_box()
     assert box and box["x"] >= 0 and box["x"] + box["width"] <= 360
     if os.environ.get("E2E_SHOTS"):
         page.screenshot(path=os.path.join(os.environ["E2E_SHOTS"], "codex-mobile.png"))
+    page.keyboard.press("Escape")
 
     page.set_viewport_size({"width": 1280, "height": 800})
     expect(meter).to_contain_text("221K / 258K · 86%")
@@ -96,6 +101,7 @@ def test_codex_meter_survives_reload_and_drops_mid_turn(context_server, page):
     expect(meter).to_contain_text("240K / 258K · 93%")
     expect(meter).to_contain_text("24K / 258K · 9%")
     expect(page.locator(".chat-compact-row")).to_have_count(1)
+    expect(page.locator(".chat-compact-row")).to_contain_text("240K → 24K · freed 90%")
     expect(page.get_by_text("of context used", exact=False)).to_have_count(0)
     expect(page.locator(".chat-msg-body", has_text="Finished.")).to_be_visible()
     page.reload()

@@ -190,6 +190,7 @@ function toSubagentEvent(raw: Record<string, unknown>): ActivityEventSubagent | 
     run_id: (raw['run_id'] as string | null) ?? null,
     type: raw['type'] as string | undefined,
     subtype: raw['subtype'] as ActivityEventSubagent['subtype'],
+    task_type: raw['task_type'] as string | null | undefined,
     task_id: (raw['task_id'] as string) ?? '',
     description: (raw['description'] as string | null) ?? null,
     status: (raw['status'] as string | null) ?? null,
