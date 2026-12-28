@@ -303,6 +303,9 @@ in front of the command (no context pack, no handoff; a pending one stays for th
 - A session found to be gone after the request was accepted, or by the queue, ends the turn with an
   `error` event carrying the same `code`.
 
+While a compaction runs (a `/compact` turn, or an automatic one inside a turn) nothing is steered into
+the turn: `POST /chat` and `/chat/steer` queue the message, and it gets a turn of its own.
+
 ### Early compaction
 
 Off by default. It is on when the chat has `early_compact: true` (`PATCH` on the chat) or the send carries
@@ -313,6 +316,16 @@ first one, over `context_fixed`). For Codex the setting is passed to the thread 
 the turn. Card runs never use it.
 
 ### Reset (`POST /api/projects/{id}/rotate`)
+
+Body `{"chat_id"?, "handoff"?, "force"?}`. `chat_id` names the chat to reset; without it, the project's
+active chat. `404` for an unknown chat, `400` for a malformed id. The `session_rotated` event carries the
+`chat_id` that was reset. Resetting a chat that is not the active one leaves the active chat's session
+alone, ends the live CLI client only if that chat's turn was the last to run on it (the `409` for running
+background tasks applies only then), and keeps its handoff on that chat.
+
+`GET /api/projects/{id}/session-history` takes the same `?chat_id=`: the chat whose history, meter and
+reset mark are read (absent or unknown = the active chat). A chat that was just reset has no session id to
+ask for, so without it the answer is the active chat's.
 
 The next send starts a new session or thread. With `{"handoff":true}` a digest is prepared first; if that
 is not possible the answer is `409` and nothing changes, on every engine. A local-backend Claude chat

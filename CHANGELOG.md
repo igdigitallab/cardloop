@@ -22,6 +22,13 @@ Versions follow semver-like conventions (0.x while the project is under active d
   meter read about ten times too low.
 - Fixed: a handoff that could not be prepared still reset a Claude or Grok chat, leaving it blank. Now
   nothing changes.
+- Fixed: with two windows on two chats of one project, "New session" could reset the chat of the other
+  window, and every window dropped its session. It now resets the chat you are looking at, and its handoff
+  goes to that chat only.
+- A message sent while a compaction runs is queued and answered in its own turn.
+- Fixed: a message queued for a chat that was deleted while it waited ran in another chat's session. It is
+  now refused.
+- Fixed: "Stop & send" could list the command twice in the queue.
 
 ### Added — a local model that can do what a subscription does
 - **Its real context window.** A chat on the local backend was drawn against the cloud window ("60K / 1M"),
