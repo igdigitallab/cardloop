@@ -1721,14 +1721,14 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       let changed = false
       const next = prev.map(m => {
         if (m.role !== 'user') return m
-        const shouldBeQueued = isStillQueued(m, queueItems)
+        const shouldBeQueued = isStillQueued(m, queueItems, effectiveChatId)
         if (!!m.queued === shouldBeQueued) return m
         changed = true
         return { ...m, queued: shouldBeQueued }
       })
       return changed ? next : prev
     })
-  }, [queueItems])
+  }, [queueItems, effectiveChatId])
   const streamingRef = useRef(false)
   // spec-063 Stage 2a: highest seq already APPLIED to the canvas. The activity stream is the
   // single render source for every turn (own sends included); this ref is the only dedup —
@@ -2710,7 +2710,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   useProjectActivity(evt => {
     if (isDroppedCatchUp(evt, streamingRef.current)) return
     // A row that waits for background tasks says how many: a task event may change that.
-    if (evt.kind === 'monitor' && queueItems.some(i => i.blocked_reason)) drainQueue()
+    if (evt.kind === 'monitor' && queueItems.some(i => i.blocked_reason)) drainQueueSoon()
     // Liveness stamp for the stream-death repair in the /live poll. Stamped before every
     // filter below, so even an event this tab discards still proves the stream is alive.
     lastBusEventAtRef.current = Date.now()
@@ -2725,8 +2725,15 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       if (evt.kind === 'run_start') {
         setChatActivity(prev => ({ ...prev, [evtChatId]: 'running' }))
       } else if (evt.kind === 'run_end') {
-        setChatActivity(prev => ({ ...prev, [evtChatId]: 'ready' }))
+        setChatActivity(prev => {
+          if (evt.outcome !== 'requeued') return { ...prev, [evtChatId]: 'ready' }
+          const rest = { ...prev }
+          delete rest[evtChatId]
+          return rest
+        })
       }
+      // the strip lists the whole project's queue: its rows leave and move on with these turns too
+      if (evt.kind === 'run_start' || evt.kind === 'run_end') drainQueue()
       return
     }
 
@@ -3163,16 +3170,26 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   // deliverer.  This function only refreshes the queue display so the panel stays in
   // sync as the backend drains queued items.  Called from sendMessage finally, bus
   // run_end, and /live poll completion — same call sites as before.
+  const queueReadRef = useRef(0)
   const drainQueue = useCallback(() => {
     const currentProjectId = projectIdRef.current
+    const read = ++queueReadRef.current
     api.chatQueue(currentProjectId)
       .then(res => {
-        if (projectIdRef.current === currentProjectId) {
+        // a slower, older answer must not put back a row that has left
+        if (projectIdRef.current === currentProjectId && read === queueReadRef.current) {
           setQueueItems(res.items)
         }
       })
       .catch(() => {/* non-critical — stale display is acceptable */})
   }, [])
+  // For events that come in bursts (every step of a background agent): one read a second at most.
+  const queueTimerRef = useRef<number | null>(null)
+  const drainQueueSoon = useCallback(() => {
+    if (queueTimerRef.current !== null) return
+    queueTimerRef.current = window.setTimeout(() => { queueTimerRef.current = null; drainQueue() }, 1_000)
+  }, [drainQueue])
+  useEffect(() => () => { if (queueTimerRef.current !== null) window.clearTimeout(queueTimerRef.current) }, [])
 
   // `bare`: a cockpit-issued prompt (Compact now, Recap) — sent without the composer's
   // per-turn modes, which belong to the operator's next real message (plan/ask mode would gate or

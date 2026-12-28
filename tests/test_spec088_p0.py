@@ -106,6 +106,32 @@ def test_crash_recovery_and_stale_stopped_wake(wake_capture):
 
 # ─────────────────────────── (3) health sees CLI-autonomous turns ───────────────────────────
 
+async def test_health_deep_sees_a_turn_the_cli_has_just_started(aiohttp_client, monkeypatch):
+    """Before the model says anything there is no marker, and after 30 min of work the marker reads
+    stale. A deploy that asks "is anyone working?" must be told yes in both cases."""
+    entry = engine._LiveEntry(client=None, fingerprint="f", last_used=0.0, idle_task=None, session_key="p:1")
+    ctx = {"running": {}, "live_clients": {"p:1": entry}}
+    monkeypatch.setattr(webapp, "_WEBAPP_CTX", ctx)
+    monkeypatch.setattr(webapp, "_bg_run_ids", {})
+    monkeypatch.setattr(webapp, "_bg_run_started", {})
+    app = webapp.web.Application()
+    app["ctx"] = ctx
+    app.router.add_get("/api/health", webapp.api_health)
+    client = await aiohttp_client(app)
+
+    async def bg_turns():
+        return (await (await client.get("/api/health?deep=1")).json())["bg_turns"]
+
+    assert await bg_turns() == 0
+    entry.own_turn, entry.last_message = True, webapp.time.monotonic()
+    assert await bg_turns() == 1
+    webapp._bg_run_ids["p:1"] = "run"
+    webapp._bg_run_started["p:1"] = webapp.time.monotonic() - 2 * webapp._BG_RUN_STALE_SEC
+    assert await bg_turns() == 1 and webapp._bg_turn_active("p:1")
+    entry.own_turn = False
+    assert await bg_turns() == 0, "a leaked marker nobody vouches for"
+
+
 @pytest.mark.asyncio
 async def test_health_deep_reports_bg_turns(aiohttp_client, monkeypatch):
     app = webapp.web.Application()

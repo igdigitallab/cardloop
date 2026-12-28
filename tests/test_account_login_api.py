@@ -315,9 +315,12 @@ def test_evict_after_login_takes_only_idle_clients_of_that_account(monkeypatch):
             "w-subagents": entry("w-subagents", "work"),
             "m-idle": entry("m-idle", "main"),
             "m-legacy": entry("m-legacy", ""),
+            "w-answering": entry("w-answering", "work"),
         },
         "running": {"w-busy": True},
     }
+    answering = ctx["live_clients"]["w-answering"]      # a finished agent woke the model
+    answering.own_turn, answering.last_message = True, engine.time.monotonic()
     out = asyncio.new_event_loop().run_until_complete(engine.evict_idle_clients_for_account("work", ctx))
     assert out == ["w-idle"] and evicted == ["w-idle"]
     evicted.clear()

@@ -160,6 +160,7 @@ export const en = {
   'timeline.event_run_start': 'Run started',
   'timeline.event_run_end_ok': 'Completed successfully',
   'timeline.event_run_end_fail': 'Completed with error',
+  'timeline.event_run_end_requeued': 'Went back to the queue',
   'timeline.event_text': 'Agent response',
   'timeline.event_tool': 'Tool',
   'timeline.event_rotated_auto': 'Session auto-rotated to cap cost — context {ctx} ≥ {cap}',

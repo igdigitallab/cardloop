@@ -24,7 +24,7 @@ interface Props {
 function kindIcon(evt: TimelineEvent): string {
   switch (evt.kind) {
     case 'run_start': return '▶'
-    case 'run_end':   return evt.outcome === 'ok' ? '✅' : '❌'
+    case 'run_end':   return evt.outcome === 'ok' ? '✅' : evt.outcome === 'requeued' ? '⏳' : '❌'
     case 'tool':      return '🔧'
     case 'text':      return '💬'
     case 'context_pack': return '🧠'
@@ -57,7 +57,8 @@ function eventDescription(evt: TimelineEvent): string {
       return p.length > 120 ? p.slice(0, 120) + '…' : p
     }
     case 'run_end':
-      return evt.outcome === 'ok' ? t['timeline.event_run_end_ok'] : t['timeline.event_run_end_fail']
+      return evt.outcome === 'ok' ? t['timeline.event_run_end_ok']
+        : evt.outcome === 'requeued' ? t['timeline.event_run_end_requeued'] : t['timeline.event_run_end_fail']
     case 'text': {
       const txt = evt.text ?? ''
       return txt.length > 200 ? txt.slice(0, 200) + '…' : txt

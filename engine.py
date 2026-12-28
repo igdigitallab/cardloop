@@ -945,7 +945,38 @@ class _LiveEntry:
     # The chat whose turn last ran on this client ("" = not said). A client is one conversation:
     # see _other_conversation.
     chat_id: str = ""
+    # When this CLI was connected (wall clock): a background task older than that ran elsewhere.
+    connected_at: float = dataclasses.field(default_factory=time.time)
+    # The CLI starts turns of its own: a finished background task or a monitor's event wakes the
+    # model. `own_turn` marks one from its request to its result (kept by the between-turns drain,
+    # the stream's only reader then), `turn_due` is the deadline for one to begin after a task
+    # ended, `last_message` the stream's last sign of life (both monotonic).
+    own_turn: bool = False
+    turn_due: float = 0.0
+    last_message: float = 0.0
 
+    def on_own_turn(self, due: bool = True) -> bool:
+        """The CLI is on a turn it started itself or, with `due`, about to start one for a task that
+        has just ended. Closing the client now would lose the model's answer."""
+        now = time.monotonic()
+        if self.own_turn:
+            return now - self.last_message < OWN_TURN_SILENT_SEC
+        return due and now < self.turn_due
+
+
+# Measured on CLI 2.1.358: ~30 ms after the notification of a finished task come `init` and a
+# `requesting` status, the first assistant message only when the model has thought. The silence bound
+# frees a client whose turn died without a result; a healthy one is never quiet for longer than a
+# single tool call.
+OWN_TURN_DUE_SEC = 10.0
+OWN_TURN_SILENT_SEC = float(os.getenv("BG_RUN_STALE_SEC", "1800"))
+
+
+def _note_task_end(entry: "_LiveEntry | None", delta: "dict | None") -> None:
+    """A finished task wakes the model: unless a running turn takes it in, the CLI starts one on it
+    in a moment. A task that was stopped wakes nobody."""
+    if entry is not None and delta and delta.get("status") != "stopped":
+        entry.turn_due = time.monotonic() + OWN_TURN_DUE_SEC
 
 _live_clients: "dict[str, _LiveEntry]" = {}  # session_key -> _LiveEntry
 
@@ -1919,8 +1950,9 @@ def _plan_client_fingerprint_ok(ctx: "dict | None", session_key: str, opts,
         return True  # never block on safeguard errors; worst case is pre-fix behavior
 
 
-def _session_has_live_subagents(session_key: str) -> bool:
-    """True if a background sub-agent (Agent tool) for this session is still running.
+def _session_has_live_subagents(session_key: str, entry: "_LiveEntry | None" = None) -> bool:
+    """True if a background sub-agent (Agent tool) for this session is still running; with `entry`,
+    one that runs on that very client (rows outlive the process that ran them).
 
     spec-069 f9d60d: RC#1 stopped eviction from killing the MAIN turn, but background
     sub-agents are subprocesses of the same live client and outlive the turn — when the
@@ -1929,9 +1961,20 @@ def _session_has_live_subagents(session_key: str) -> bool:
     lost work). Eviction guards call this to keep the client alive while sub-agents run.
     Best-effort: any failure → False (never block eviction on a predicate error)."""
     try:
-        return bool(_has_live_subagents_cb and _has_live_subagents_cb(session_key))
+        if _has_live_subagents_cb is None:
+            return False
+        return bool(_has_live_subagents_cb(session_key) if entry is None
+                    else _has_live_subagents_cb(session_key, entry))
     except Exception:
         return False
+
+
+def _client_busy(session_key: str, registry: "dict[str, _LiveEntry]", running_dict: dict) -> bool:
+    """Would closing this session's live client end work: the operator's turn, a turn the CLI
+    started itself, or background sub-agents? The one question every eviction asks."""
+    entry = registry.get(session_key)
+    return (session_key in running_dict or (entry is not None and entry.on_own_turn())
+            or _session_has_live_subagents(session_key))
 
 
 def session_has_live_subagents(session_key: str) -> bool:
@@ -2622,7 +2665,7 @@ async def evict_idle_clients_for_account(account_id: str, ctx: "dict | None") ->
             continue
         # Asked right before each eviction: closing the previous client takes seconds, and by now this
         # chat may run a turn or hold a new client under the same key.
-        if registry.get(k) is not e or k in _running_dict or _session_has_live_subagents(k):
+        if registry.get(k) is not e or _client_busy(k, registry, _running_dict):
             continue
         print(f"[live-client] {k}: evicting after a login to {account_id or 'main'!r}")
         evicted.append(k)
@@ -2742,8 +2785,7 @@ async def _enforce_memory_headroom(registry: dict, ctx: "dict | None", running_d
     if frac is None:
         return
     while frac > LIVE_CLIENT_MEM_GUARD:
-        idle_keys = [k for k in registry
-                     if k not in running_dict and not _session_has_live_subagents(k)]
+        idle_keys = [k for k in registry if not _client_busy(k, registry, running_dict)]
         if not idle_keys:
             print(f"[live-client] memory at {frac:.0%} of cgroup limit but every client is busy "
                   f"— cannot free headroom, proceeding")
@@ -2784,9 +2826,14 @@ def _owned(delta: dict, chat_id: "str | None", session_id: "str | None") -> dict
     return {**delta, **{name: value for name, value in known.items() if value}}
 
 
-class _LiveClientPinned(RuntimeError):
-    """The live client is on another conversation whose background tasks are alive. The cockpit
-    keeps such a turn in the chat queue (webapp._live_client_wait); this is the race behind it."""
+class TurnMustWait(RuntimeError):
+    """The one live client cannot take this turn now, and closing it would end the work it holds.
+    Nothing was sent: the chat queue puts such a message back instead of losing it."""
+
+
+class _LiveClientPinned(TurnMustWait):
+    """The live client is working for another conversation. The cockpit keeps such a turn in the
+    chat queue (webapp._live_client_wait); this is the race behind it."""
 
 
 async def _get_or_create_live_client(
@@ -2809,8 +2856,9 @@ async def _get_or_create_live_client(
     - The call site explicitly requests ephemeral isolation (_run_card)
     - ctx is None (ctx-less test/legacy callers; they use the standard `async with` path)
 
-    Raises _LiveClientPinned when the entry holds another conversation whose sub-agents are alive:
-    it is neither killed nor written to, and nothing runs beside it.
+    Raises _LiveClientPinned when the entry holds another conversation that is still at work (its
+    sub-agents, or its own answer to one that finished): it is neither killed nor written to, and
+    nothing runs beside it.
 
     On flag-ON + non-ephemeral:
     - Existing matching entry → cancel idle timer, bump last_used, return client.
@@ -2835,12 +2883,12 @@ async def _get_or_create_live_client(
     _foreign = (_other_conversation(existing, chat_id, getattr(opts, "resume", None))
                 if existing is not None else None)
     if _foreign:
-        if _session_has_live_subagents(session_key):
-            print(f"[live-client] {session_key}: the client {_foreign} and sub-agents are live — "
+        if existing.on_own_turn() or _session_has_live_subagents(session_key, existing):
+            print(f"[live-client] {session_key}: the client {_foreign} and is working — "
                   f"refusing the turn")
             raise _LiveClientPinned(
-                "This chat cannot start yet: the live Claude client is running background tasks "
-                "of another chat. Send the message again when they finish.")
+                "This chat cannot start yet: the live Claude client is working for another chat. "
+                "Send the message again when it finishes.")
         print(f"[live-client] {session_key}: the client {_foreign} — evicting and reconnecting")
         _left = existing.chat_id
         await _evict_live_client(session_key, ctx)
@@ -2851,7 +2899,8 @@ async def _get_or_create_live_client(
             except Exception as exc:
                 print(f"[live-client] {session_key}: could not report the replaced client: {exc!r}")
     if existing is not None:
-        if existing.fingerprint != fingerprint and not _session_has_live_subagents(session_key):
+        if (existing.fingerprint != fingerprint and not existing.on_own_turn(due=False)
+                and not _session_has_live_subagents(session_key)):
             print(f"[live-client] fingerprint changed for {session_key} — evicting and reconnecting")
             await _evict_live_client(session_key, ctx)
             # Fall through to create a new entry.
@@ -2877,10 +2926,8 @@ async def _get_or_create_live_client(
     # temporary overflow rather than kill a live turn (the next idle turn-end brings the count down).
     _running_dict = ctx.get("running", running)
     while len(registry) >= LIVE_CLIENT_MAX:
-        # spec-069 P1 (RC#1) + f9d60d: a client is "busy" if its turn is in-flight OR it still
-        # has background sub-agents running — evicting either would SIGTERM live work.
-        idle_keys = [k for k in registry
-                     if k not in _running_dict and not _session_has_live_subagents(k)]
+        # spec-069 P1 (RC#1) + f9d60d: evicting a busy client would SIGTERM live work.
+        idle_keys = [k for k in registry if not _client_busy(k, registry, _running_dict)]
         if not idle_keys:
             print(f"[live-client] registry at {LIVE_CLIENT_MAX} but all clients busy — deferring LRU evict")
             break
@@ -2928,21 +2975,27 @@ def _schedule_idle_eviction(session_key: str, ctx: "dict | None") -> "asyncio.Ta
     orchestration that legitimately ran past the TTL was SIGTERMed mid-turn and died silently.
     """
     _running_dict = (ctx or {}).get("running", running)
+    registry: "dict[str, _LiveEntry]" = (ctx or {}).get("live_clients", _live_clients)
 
     async def _idle_waiter():
         deferred_sec = 0
+        looked = time.monotonic()
         try:
             while True:
                 await asyncio.sleep(LIVE_CLIENT_TTL_SEC)
-                if session_key in _running_dict or _session_has_live_subagents(session_key):
-                    # A turn is still running, OR background sub-agents are still working —
-                    # never evict a live client while either holds live work. Evicting would
-                    # disconnect() → SIGTERM the sub-agent subprocesses. (RC#1 + f9d60d)
+                if _client_busy(session_key, registry, _running_dict):
+                    # Never evict a live client that holds live work: disconnect() would SIGTERM
+                    # the turn or the sub-agent subprocesses. (RC#1 + f9d60d) A turn the CLI
+                    # started itself counts: one was cut off after 22 min of work (2026-12-27).
                     # spec-071: but a pin that outlives any legitimate run is a stuck flag
                     # (observed: a dead turn held 'in-flight' 14 h and pinned the client all
                     # night). Past LIVE_CLIENT_MAX_PIN_SEC, presume stuck: clear the flag and
-                    # evict loudly instead of deferring forever.
-                    deferred_sec += LIVE_CLIENT_TTL_SEC
+                    # evict loudly instead of deferring forever. The cap counts silence: a
+                    # stream that moved since the last look starts it again.
+                    entry = registry.get(session_key)
+                    moved = entry is not None and entry.last_message > looked
+                    looked = time.monotonic()
+                    deferred_sec = LIVE_CLIENT_TTL_SEC + (0 if moved else deferred_sec)
                     if deferred_sec >= LIVE_CLIENT_MAX_PIN_SEC:
                         print(f"[live-client] {session_key}: pinned {deferred_sec}s (> {LIVE_CLIENT_MAX_PIN_SEC}s cap) — presuming stuck, force-evicting")
                         # spec-080: a plan approval parked past the pin cap dies with the
@@ -3188,6 +3241,7 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
 
     def _open_run() -> None:
         nonlocal bg_open
+        _own_turn_began()
         if not bg_open and _bg_run_cb:
             _bg_run_cb(session_key, "start")
             bg_open = True
@@ -3206,6 +3260,7 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
     def _close_run(error: "str | None" = None, cancelled: bool = False) -> None:
         nonlocal bg_open, moved
         _emit(meter.compaction_failed(error, cancelled))
+        entry.own_turn = False
         if moved and bg_open:
             _emit(meter.event())
         if bg_open and _bg_run_cb:
@@ -3215,10 +3270,16 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                 pass
         bg_open = moved = False
 
+    def _own_turn_began() -> None:
+        entry.own_turn, entry.turn_due = True, 0.0
+
+    entry.own_turn = False
     try:
         async for msg in client.receive_messages():
+            entry.last_message = time.monotonic()
             if isinstance(msg, (TaskNotificationMessage, TaskUpdatedMessage)):
                 delta = _notification_monitor_delta(msg)
+                _note_task_end(entry, delta)
                 if delta and _monitor_update_cb:
                     print(f"[live-drain] {session_key}: task-notification id={delta['id']} → {delta['status']}")
                     try:
@@ -3238,6 +3299,10 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                     except Exception:
                         pass
                 continue
+            if isinstance(msg, SystemMessage) and getattr(msg, "subtype", None) == "init":
+                # A turn opens with it; that one has begun is certain once the model is asked.
+                entry.turn_due = entry.last_message + OWN_TURN_DUE_SEC
+                continue
             if isinstance(msg, SystemMessage) and getattr(msg, "subtype", None) == "background_tasks_changed":
                 # spec-089 §6: rows the CLI no longer lists are dead — flip them now instead of
                 # waiting minutes for the staleness sweep (see _gone_agent_deltas).
@@ -3255,6 +3320,9 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
             # Sub-agent traffic (parent_tool_use_id set) — never surfaced in the chat lane;
             # the monitors panel is fed by the PostToolUse hook + transcript sweeper instead.
             if getattr(msg, "parent_tool_use_id", None):
+                continue
+            if isinstance(msg, StreamEvent):
+                _own_turn_began()
                 continue
             if isinstance(msg, UserMessage):
                 # A peer/channel delivery that landed while NO turn was running. The mid-turn
@@ -3314,6 +3382,8 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                 # spec-102: a compaction the CLI runs between turns. It opens the background run
                 # itself, so the cockpit reads the CLI as busy and queues what is sent meanwhile.
                 if msg.subtype == "status":
+                    if (msg.data or {}).get("status") == "requesting":
+                        _own_turn_began()       # the model is thinking, nothing said yet
                     _kind, _err = _compaction_status(msg)
                     if _kind == "compacting":
                         _emit(meter.compaction_started("auto"))
@@ -3354,6 +3424,8 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
         if isinstance(exc, (ProcessError, CLIConnectionError)):
             entry.gone = f"CLI process died between turns ({exc!r})"
         print(f"[live-drain] {session_key}: reader stopped ({exc!r})")
+    finally:
+        entry.own_turn = False      # nobody reads the stream now
 
 
 def _start_drain(entry: "_LiveEntry", ctx: "dict | None") -> None:
@@ -4629,6 +4701,9 @@ async def run_engine(  # type: ignore[return]
     async def _process_messages(client):
         """Read messages from `client` and yield engine events."""
         nonlocal last_usage, _turn_start_ms
+        _own_entry = (ctx or {}).get("live_clients", _live_clients).get(session_key)
+        if getattr(_own_entry, "client", None) is not client:
+            _own_entry = None       # a card runs on a client of its own
         _turn_start_ms = __import__("time").monotonic() * 1000
         served_model: "str | None" = None  # FIX 1: populated from SDK init SystemMessage
         _mark_pending_new = False
@@ -4996,6 +5071,7 @@ async def run_engine(  # type: ignore[return]
                             _inflight_deferring.discard(_nd["id"])  # root-fix A4
                         if getattr(msg, "task_id", None):
                             _inflight_deferring.discard(msg.task_id)
+                        _note_task_end(_own_entry, _nd)
                         if _monitor_update_cb and _nd:
                             print(f"[monitor] task-notification id={_nd['id']} tool_use_id={_nd.get('tool_use_id')} → {_nd['status']}")
                             _monitor_update_cb(session_key, _nd, only_existing=True)
@@ -5027,6 +5103,7 @@ async def run_engine(  # type: ignore[return]
                             _inflight_deferring.discard(_nd["id"])  # root-fix A4
                         if getattr(msg, "task_id", None):
                             _inflight_deferring.discard(msg.task_id)
+                        _note_task_end(_own_entry, _nd)
                         if _monitor_update_cb and _nd:
                             print(f"[monitor] task-updated id={_nd['id']} → {_nd['status']}")
                             _monitor_update_cb(session_key, _nd, only_existing=True)
@@ -5176,7 +5253,7 @@ async def run_engine(  # type: ignore[return]
         _mode_name = "Plan mode" if plan_mode else "Ask mode"
         print(f"[{'plan' if plan_mode else 'ask'}-gate] {session_key}: live client pinned by "
               f"running background tasks — aborting gated turn instead of running ungated")
-        yield {"type": "error", "exc": RuntimeError(
+        yield {"type": "error", "exc": TurnMustWait(
             f"{_mode_name} could not activate: this session's client is pinned by still-running "
             f"background tasks and cannot be reconnected. Wait for them to finish "
             "(or stop them) and resend the message.")}
@@ -5199,6 +5276,8 @@ async def run_engine(  # type: ignore[return]
         _running[session_key] = live
         try:
             async for event in _process_messages(live):
+                if _lc_entry is not None:
+                    _lc_entry.last_message = time.monotonic()
                 yield event
         except ProcessError as exc:
             if exc.exit_code == 143:

@@ -450,6 +450,7 @@ export default function App() {
         if (!proj) return
         // Clear working indicator
         setRunningIds(prev => { if (!prev.has(proj.id)) return prev; const n = new Set(prev); n.delete(proj.id); return n })
+        if ((payload as { outcome?: string }).outcome === 'requeued') return  // nothing finished
         // "Your turn" chime — plays whether or not the tab is visible (opt-out in
         // Settings → Notifications; throttled + silent when audio never unlocked).
         playChime(((payload as { outcome?: string }).outcome ?? 'ok') === 'ok' ? 'ok' : 'fail')

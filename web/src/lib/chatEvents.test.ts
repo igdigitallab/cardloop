@@ -19,6 +19,15 @@ test('a queued item the strip already fetched is not listed twice', () => {
   assert.deepEqual(addQueueItem(items, { id: '2', text: 'x' }).map(i => i.id), ['1', '2'])
 })
 
+test('a bubble is queued only by an item of its own chat', () => {
+  const items = [{ text: 'continue', chat_id: 'bbbbbb' }]
+  assert.equal(isStillQueued({ text: 'continue' }, items, 'aaaaaa'), false)
+  assert.equal(isStillQueued({ text: 'continue' }, items, 'bbbbbb'), true)
+  // an item that names no chat, or a tab that does not know its own yet: the text decides
+  assert.equal(isStillQueued({ text: 'continue' }, [{ text: 'continue' }], 'aaaaaa'), true)
+  assert.equal(isStillQueued({ text: 'continue' }, items), true)
+})
+
 test('Stop drops the messages of its own chat and keeps the ones other chats wait with', () => {
   const items = [{ id: '1', chat_id: 'aaaaaa' }, { id: '2', chat_id: 'bbbbbb' }, { id: '3' }]
   const { dropped, kept } = queueAfterStop(items, 'aaaaaa')

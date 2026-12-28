@@ -62,11 +62,14 @@ export function openQueuedTurn<T extends BubbleRow>(
   return [...opts.close([...rows.slice(0, at), ...rows.slice(at + 1)]), opened, { ...opts.answer(), ...tag }]
 }
 
-/** Is this user bubble still waiting in the queue? By its id where both sides have one. */
+/** Is this user bubble of `chatId` still waiting in the queue? By its id where both sides have one.
+ *  The queue is the project's: another chat's "continue" says nothing about this one's. */
 export function isStillQueued(
-  row: { text: string; msgId?: string }, items: readonly { text: string; msg_id?: string }[],
+  row: { text: string; msgId?: string }, items: readonly { text: string; msg_id?: string; chat_id?: string }[],
+  chatId = '',
 ): boolean {
-  return items.some(item => (row.msgId && item.msg_id ? item.msg_id === row.msgId : item.text === row.text))
+  return items.some(item => (!item.chat_id || !chatId || item.chat_id === chatId)
+    && (row.msgId && item.msg_id ? item.msg_id === row.msgId : item.text === row.text))
 }
 
 /** The "carried over from previous session" summary to show in `chatId`: the project has one slot

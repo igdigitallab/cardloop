@@ -85,18 +85,38 @@ def test_stop_survives_queueing_a_message(logged_in_page):
     expect(page.locator(".chat-send-btn:has-text('Send')")).to_have_count(0)
 
 
+def _two_chats(page, server, pid: str) -> tuple:
+    """(the project's API root, the chat on screen, a second chat of the project)."""
+    open_project(page, pid)
+    # the API names a project by its folder's basename, not by its topics key
+    topics = json.loads((server["app_dir"] / "data" / "topics.json").read_text())
+    api = f"{server['base_url']}/api/projects/{Path(topics[pid]['cwd']).name}"
+    chats = page.request.get(f"{api}/chats").json()
+    other = page.request.post(f"{api}/chats", data={"name": "other"}).json()["id"]
+    return api, chats.get("active") or chats["chats"][0]["id"], other
+
+
+def test_the_strip_lets_go_of_another_chats_message_when_it_runs(logged_in_page, e2e_server):
+    """Only the other chat runs, so this tab ignores every event of it: its row stayed for a minute."""
+    page = logged_in_page
+    api, _mine, other = _two_chats(page, e2e_server, "e2e-other-queue")
+    page.evaluate("""([url, chat]) => { fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'e2e:hold', chat_id: chat }) }) }""", [f"{api}/chat", other])
+    page.wait_for_timeout(800)
+    r = page.request.post(f"{api}/chat/queue", data={"text": "other waits", "chat_id": other})
+    assert r.status == 201, r.text()
+    page.reload()
+    expect(page.locator(".chat-queue-row")).to_have_count(1, timeout=10_000)
+    page.wait_for_timeout(1_500)        # the event stream of the reloaded tab is up
+    page.request.post(f"{api}/chat/stop")
+    expect(page.locator(".chat-queue-row")).to_have_count(0, timeout=8_000)
+
+
 def test_stop_drops_only_its_own_chats_queue(logged_in_page, e2e_server):
     """The strip lists the queue of the whole project. Stop used to delete all of it, with the
     message a second chat of the project was waiting to run."""
     page = logged_in_page
-    pid = "e2e-stop-queue"
-    open_project(page, pid)
-    # the API names a project by its folder's basename, not by its topics key
-    topics = json.loads((e2e_server["app_dir"] / "data" / "topics.json").read_text())
-    api = f"{e2e_server['base_url']}/api/projects/{Path(topics[pid]['cwd']).name}"
-    chats = page.request.get(f"{api}/chats").json()
-    mine = chats.get("active") or chats["chats"][0]["id"]
-    other = page.request.post(f"{api}/chats", data={"name": "other"}).json()["id"]
+    api, mine, other = _two_chats(page, e2e_server, "e2e-stop-queue")
 
     def replies(chat_id: str) -> str:
         return json.dumps(page.request.get(f"{api}/session-history", params={"chat_id": chat_id}).json())

@@ -589,7 +589,9 @@ def _bus_publish(session_key: str, event: dict, persist: bool = True) -> None:
     # run_end → project is now awaiting operator attention.
     # run_start → new run started, clear any previous awaiting marker.
     kind = event.get("kind")
-    if kind == "run_end":
+    if kind == "run_end" and event.get("outcome") == "requeued":
+        pass        # the message went back to the queue: nothing finished, nobody is needed
+    elif kind == "run_end":
         _awaiting[session_key] = time.time()
         # spec-053 Phase B: fire Web Push to subscribers (app may be closed).
         # Guard with get_event_loop check — _bus_publish is occasionally called
@@ -762,6 +764,10 @@ def _monitor_update(session_key: str, delta: dict, only_existing: bool = False) 
             rec["chat_id"] = delta["chat_id"]
         elif new_row:
             rec["chat_id"] = _work_owner(session_key, delta.get("session_id"))
+        if new_row and delta.get("session_id"):
+            rec["session_id"] = delta["session_id"]
+        if new_row or (not _was_running and rec.get("status") in ("running", "stopping")):
+            rec["alive_since"] = now    # a resumed agent runs on the client of now: _client_tasks
         rec["ts"] = now
         # spec-069 P2 v2 (spec-071): the running→terminal transition IS the completion event.
         # Every detection path (in-turn notification, the between-turns drain, the sweeper,
@@ -827,10 +833,24 @@ _bg_run_started: "dict[str, float]" = {}  # session_key → monotonic start of t
 _BG_RUN_STALE_SEC = float(os.environ.get("BG_RUN_STALE_SEC", "1800"))
 
 
+def _own_turn(session_key: str) -> bool:
+    """The live Claude client is on a turn it started itself. The engine reads its stream, so this is
+    true from the turn's start, before the model has said anything the cockpit could show."""
+    on = getattr(((_WEBAPP_CTX or {}).get("live_clients") or {}).get(session_key), "on_own_turn", None)
+    return bool(on and on(due=False))
+
+
+def _cli_taken(session_key: str) -> bool:
+    """An autonomous turn owns the CLI, shown on screen already or not: nothing else may start on it."""
+    return _bg_turn_active(session_key) or _own_turn(session_key)
+
+
 def _bg_turn_active(session_key: str) -> bool:
     """True while a drain-surfaced autonomous turn owns the CLI (stale markers ignored)."""
     if not _bg_run_ids.get(session_key):
         return False
+    if _own_turn(session_key):
+        return True
     started = _bg_run_started.get(session_key)
     if started is not None and (time.monotonic() - started) > _BG_RUN_STALE_SEC:
         return False
@@ -943,6 +963,9 @@ def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
             # spec-088: seq-tagged like the chat lane, so a client that reconnects mid-run
             # replays the bracket instead of waiting for the 5 s /live poll to notice.
             owner = _bg_run_chat.get(session_key)
+            for row in _client_tasks(session_key):
+                if row.get("kind") == "monitor":
+                    row["ts"] = time.time()     # its events reach us only as the turns they start
             _bus_publish(session_key, _live_turn_append(session_key, {
                 "kind": "run_start", "source": "bg", "prompt": "", "run_id": run_id,
                 **({"chat_id": owner[1]} if owner else {})}))
@@ -994,18 +1017,23 @@ def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
             if _bg_run_buffered.pop(session_key, False):
                 _live_turn_finish(session_key, "done")
             _bus_publish(session_key, _end_ev)
+            if _WEBAPP_CTX is not None and _chat_queue_get(session_key):
+                # what was waiting for this answer goes now, not at the next look of the backstop
+                _spawn_bg(_chat_queue_redrain_soon(_WEBAPP_CTX, session_key))
     except Exception:
         pass
 
 
 def _client_replaced(session_key: str, left: "str | None", asking: "str | None") -> None:
     """engine: the live client left chat `left`'s conversation for `asking`'s. Its background
-    shells ended with it: mark them stopped and tell the operator which and why."""
+    shells ended with it: mark them stopped and tell the operator which and why. So did a task the
+    sweeper has just presumed dead: that is what let the other chat go."""
     try:
-        dead = [dict(r) for r in _monitors.get(session_key, {}).values()
-                if r.get("kind") == "bash" and r.get("status") in ("running", "stopping")
-                and r.get("chat_id") in (None, left)]
-        if not dead:
+        rows = [dict(r) for r in _monitors.get(session_key, {}).values() if r.get("chat_id") in (None, left)]
+        dead = [r for r in rows if r.get("kind") == "bash" and r.get("status") in ("running", "stopping")]
+        silent = [r for r in rows if r.get("kind") != "bash" and r.get("stale")
+                  and r.get("status") == "stopped" and time.time() - (r.get("ts") or 0) < 60]
+        if not dead and not silent:
             return
         owner = _chat_name(_WEBAPP_CTX, left) if _WEBAPP_CTX else None
         other = _chat_name(_WEBAPP_CTX, asking) if _WEBAPP_CTX and asking != left else None
@@ -1014,11 +1042,12 @@ def _client_replaced(session_key: str, left: "str | None", asking: "str | None")
         for row in dead:
             _monitor_update(session_key, {"id": row["id"], "status": "stopped",
                                           "tail": f"stopped: {why}"}, only_existing=True)
-        commands = ", ".join(str(r.get("label") or r["id"])[:80] for r in dead[:5])
+        names = ", ".join([str(r.get("label") or r["id"])[:80] for r in dead[:5]]
+                          + [f"{str(r.get('label') or r['id'])[:80]} (no sign of life)" for r in silent[:5]])
         _bus_publish("__notify__", {
             "kind": "notification", "level": "info",
-            "text": "Background command stopped in " + (f"chat «{owner}»" if owner else "another chat")
-                    + f": {commands} — {why}. Start it again if it is still needed.",
+            "text": "Background work stopped in " + (f"chat «{owner}»" if owner else "another chat")
+                    + f": {names} — {why}. Start it again if it is still needed.",
         }, persist=False)
     except Exception as exc:  # noqa: BLE001
         print(f"[live-client] {session_key}: could not report the stopped shells: {exc!r}")
@@ -1072,8 +1101,32 @@ def _monitor_dismiss(session_key: str, mid: str) -> bool:
     return existed
 
 
-def _has_live_agent_monitors(session_key: str) -> bool:
-    """True if any background child monitor (agent / workflow / monitor kind) is still 'running'.
+def _client_tasks(session_key: str, entry=None) -> "list[dict]":
+    """The agents, workflows and monitors still at work; with `entry`, those that run on that live
+    client. A row outlives the process that ran it (the CLI was killed, the conversation rewound, a
+    card's own client closed) and reads `running` until the sweeper gives it up: such a row is no
+    reason to wait for the client of now."""
+    rows = [r for r in list((_monitors.get(session_key) or {}).values())
+            if r.get("kind") in ("agent", "workflow", "monitor")
+            and r.get("status") in ("running", "stopping")]
+    if entry is None:
+        return rows
+    held = getattr(getattr(getattr(entry, "client", None), "_cardloop_context", None), "session_id", None)
+    chat, since = getattr(entry, "chat_id", ""), getattr(entry, "connected_at", 0.0)
+
+    def _ours(row: dict) -> bool:
+        if (row.get("alive_since") or row.get("started") or 0) < since:
+            return False
+        if row.get("session_id") and held:
+            return row["session_id"] == held
+        return not (row.get("chat_id") and chat) or row["chat_id"] == chat
+
+    return [r for r in rows if _ours(r)]
+
+
+def _has_live_agent_monitors(session_key: str, entry=None) -> bool:
+    """True if any background child monitor (agent / workflow / monitor kind) is still 'running';
+    with `entry`, one that runs on that live client (_client_tasks).
 
     spec-069 f9d60d: engine's live-client eviction guards call this (wired via
     _register_webapp_callbacks) so a client is never evicted/SIGTERMed while its background
@@ -1091,12 +1144,7 @@ def _has_live_agent_monitors(session_key: str) -> bool:
     yet (only asked to), so evicting/rotating out from under it now would turn a graceful
     TaskStop into the same SIGTERM this guard exists to prevent."""
     try:
-        bucket = _monitors.get(session_key)
-        if not bucket:
-            return False
-        return any(r.get("kind") in ("agent", "workflow", "monitor")
-                   and r.get("status") in ("running", "stopping")
-                   for r in bucket.values())
+        return bool(_client_tasks(session_key, entry))
     except Exception:
         return False
 
@@ -1407,11 +1455,10 @@ def _reconcile_monitors_from_transcript(ctx: dict, session_key: str, project_id:
         session_id = _active_chat_session_id(ctx, project_id)
         if not session_id:
             session_id = ctx.get("sessions", {}).get(session_key)
-        if not session_id:
-            return
-
-        jsonl_path = _sdk_sessions_dir(cwd) / f"{session_id}.jsonl"
-        _scan_transcript_for_notifications(session_key, jsonl_path)
+        # The work may belong to another chat of the project than the active one.
+        sessions = {session_id, *(r.get("session_id") for r in _client_tasks(session_key))} - {None, ""}
+        for sid in sessions:
+            _scan_transcript_for_notifications(session_key, _sdk_sessions_dir(cwd) / f"{sid}.jsonl")
     except Exception:
         pass  # best-effort — never propagate on the hot path
 
@@ -3803,7 +3850,7 @@ async def api_health(req: web.Request) -> web.Response:
         # the CLI without appearing in ctx["running"] — this was the one busy-check never
         # patched to see them, and a deploy restarted mid-turn on 2026-09-01 (a Bash call
         # inside the turn came back exit 137). spec-088.
-        _bg_turns = sum(1 for _sk in list(_bg_run_ids) if _bg_turn_active(_sk))
+        _bg_turns = sum(1 for _sk in {*_bg_run_ids, *(ctx.get("live_clients") or {})} if _cli_taken(_sk))
         return web.json_response({"ok": True, "running": len(running),
                                   "agents": _live_agent_monitor_count(),
                                   "bg_turns": _bg_turns,
@@ -10791,8 +10838,8 @@ async def _deferred_loop(ctx: dict) -> None:
                 if not fire_now:
                     continue
 
-                if _deferred_wait(ctx, record):
-                    continue    # another chat's tasks hold the live client: not an attempt
+                if _deferred_wait(ctx, record) or _cli_taken(record["session_key"]):
+                    continue    # the live client is at work: not an attempt
 
                 # Check if session is busy
                 k = record["session_key"]
@@ -12815,7 +12862,7 @@ def _runtime_switch_blocked_reason(ctx: dict, session_key: str) -> "str | None":
     """
     if ctx["running"].get(session_key) is not None:
         return "a turn is in flight for this chat's session"
-    if _bg_turn_active(session_key):
+    if _cli_taken(session_key):
         return "a background turn owns this chat's session"
     if _has_live_agent_monitors(session_key):
         return "background sub-agents are still running for this chat's session"
@@ -13793,7 +13840,7 @@ async def _forget_one(ctx: dict, project: dict, adapter, session_id: str,
         taken.append(k)
     try:
         for k in sorted(keys):
-            if _bg_turn_active(k):
+            if _cli_taken(k):
                 raise _forget.ForgetError(409, "busy", "a background turn owns this chat's session")
             if _has_live_agent_monitors(k):
                 raise _forget.ForgetError(409, "subagents",
@@ -15415,20 +15462,30 @@ def _chat_queue_pop(session_key: str) -> "dict | None":
 def _live_client_wait(ctx: dict, session_key: str, chat_id: "str | None",
                       resume: "str | None") -> "str | None":
     """Why a Claude turn of this chat cannot start yet, or None. A project has one live client and
-    a client is one conversation: while it holds another one whose agents, workflows or monitors
-    are alive, the turn waits (engine._get_or_create_live_client refuses it otherwise)."""
+    a client is one conversation: while it is at work for another one (agents, workflows, monitors,
+    or the model's own answer to one that finished) the turn waits
+    (engine._get_or_create_live_client refuses it otherwise)."""
     entry = (ctx.get("live_clients") or {}).get(session_key)
-    if entry is None or not _has_live_agent_monitors(session_key):
+    if entry is None:
+        return None
+    n = len(_client_tasks(session_key, entry))
+    if not n and not _on_own_turn(entry):
         return None
     import engine as _eng   # late: the one rule of whose conversation a client holds
     if _eng._live_client_gone(entry) or _eng._other_conversation(entry, chat_id, resume) is None:
         return None
-    n = sum(1 for r in _monitors.get(session_key, {}).values()
-            if r.get("kind") in ("agent", "workflow", "monitor")
-            and r.get("status") in ("running", "stopping"))
-    name = _chat_name(ctx, getattr(entry, "chat_id", ""))
-    return (f"Waiting for {n} background task{'' if n == 1 else 's'} of "
-            + (f"chat «{name}»" if name else "another chat"))
+    held = getattr(entry, "chat_id", "")
+    name = _chat_name(ctx, held)
+    whose = ("this chat's other session" if held and held == chat_id
+             else f"chat «{name}»" if name else "another chat")
+    return (f"Waiting for {n} background task{'' if n == 1 else 's'} of {whose}" if n
+            else f"Waiting for {whose} to finish its answer")
+
+
+def _on_own_turn(entry) -> bool:
+    """`_LiveEntry.on_own_turn`, a turn about to start included."""
+    on = getattr(entry, "on_own_turn", None)
+    return bool(on and on())
 
 
 def _chat_name(ctx: dict, chat_id: "str | None") -> "str | None":
@@ -15439,8 +15496,12 @@ def _chat_name(ctx: dict, chat_id: "str | None") -> "str | None":
 
 
 def _queued_wait(ctx: dict, session_key: str, item: dict) -> "str | None":
-    """`_live_client_wait` for a queued item, resolved the way the drain will resolve it."""
-    if (ctx.get("live_clients") or {}).get(session_key) is None or not _has_live_agent_monitors(session_key):
+    """Why a queued item cannot run yet, resolved the way the drain will resolve it:
+    `_live_client_wait`, or the tasks the engine has refused this very turn for (`needs_client`: a
+    plan or ask turn cannot run on a client connected without its approval hook)."""
+    entry = (ctx.get("live_clients") or {}).get(session_key)
+    tasks = len(_client_tasks(session_key))
+    if entry is None or not (tasks or _on_own_turn(entry)):
         return None
     entry = _load_chats(ctx).get(item.get("project_id")) or {}
     chat = _find_chat(entry, item.get("chat_id"))
@@ -15448,7 +15509,10 @@ def _queued_wait(ctx: dict, session_key: str, item: dict) -> "str | None":
         return None     # no such chat: the drain says so
     if ((item.get("runtime") or {}).get("provider") or _chat_provider(chat)) != "claude":
         return None
-    return _live_client_wait(ctx, session_key, chat["id"], chat.get("session_id"))
+    why = _live_client_wait(ctx, session_key, chat["id"], chat.get("session_id"))
+    if not why and tasks and item.get("needs_client"):
+        why = f"Waiting for {tasks} background task{'' if tasks == 1 else 's'}: this turn needs a new client"
+    return why
 
 
 def _chat_queue_pop_ready(session_key: str, ctx: "dict | None" = None) -> "dict | None":
@@ -15888,7 +15952,7 @@ def _resolve_interruptible_client(ctx: dict, session_key: str):
     client entry when a bg turn is active and the running slot has nothing interruptible.
     """
     client = ctx["running"].get(session_key)
-    if not hasattr(client, "interrupt") and _bg_turn_active(session_key):
+    if not hasattr(client, "interrupt") and _cli_taken(session_key):
         _entry = (ctx.get("live_clients") or {}).get(session_key)
         _bg_client = getattr(_entry, "client", None)
         if _bg_client is not None:
@@ -16058,6 +16122,15 @@ async def api_chat_queue_delete(req: web.Request) -> web.Response:
 # ─────────────────────────── Chat queue backend drain ───────────────────────────
 # Spec-041 A3: backend-authoritative delivery of queued chat messages.
 # Mirrors _execute_deferred / _queue_drain_loop for the chat queue.
+
+
+_MUST_WAIT_RETRY_SEC = 5.0
+
+
+def _must_wait(exc) -> bool:
+    """engine.TurnMustWait: the live client could not take the turn, and nothing was sent."""
+    import engine as _eng
+    return isinstance(exc, _eng.TurnMustWait)
 
 
 async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
@@ -16532,6 +16605,8 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             )
         async for event in _queue_gen:
             etype = event["type"]
+            if etype == "error" and _must_wait(event.get("exc")):
+                raise event["exc"]      # nothing was sent: the message goes back to the queue
             if spec.is_default and etype != "error":
                 _claim_live_client(session_key, _project_id, _resolved_chat_id)
             if (_q_early and etype in ("compact_start", "compact", "compact_failed")
@@ -16630,13 +16705,21 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
 
     except Exception as e:
         print(f"[chat_queue] execute error for {session_key} item {item['id']}: {e}")
+        if _must_wait(e):
+            # Not tried again while what holds the client lives (_queued_wait), nor in a tight loop
+            # should the two ever disagree.
+            import engine as _eng
+            item.update(not_before=time.time() + _MUST_WAIT_RETRY_SEC,
+                        needs_client=not isinstance(e, _eng._LiveClientPinned))
+            _CHAT_QUEUE.setdefault(session_key, []).insert(0, item)
+            _chat_queue_flush()
         if isinstance(e, _QueueRunRefused):
             # The engine never ran, so no engine `error` event exists: put the reason on the
             # turn's own ring, or the operator sees a message that silently produced nothing.
             _refusal_ev = _live_turn_append(session_key, _error_event_payload(e))
             _bus_publish(session_key, ({**_refusal_ev, **_cid} if _cid else _refusal_ev), persist=False)
-        _live_turn_finish(session_key, "error")
-        _run_end_ev = _live_turn_append(session_key, {"kind": "run_end", "source": "chat", "outcome": "fail", "run_id": run_id, "provider": locals().get("provider", "claude"), "session_id": _q_run_sid, **_cid})
+        _live_turn_finish(session_key, "done" if _must_wait(e) else "error")
+        _run_end_ev = _live_turn_append(session_key, {"kind": "run_end", "source": "chat", "outcome": "requeued" if _must_wait(e) else "fail", "run_id": run_id, "provider": locals().get("provider", "claude"), "session_id": _q_run_sid, **_cid})
         _bus_publish(session_key, _run_end_ev)
 
     finally:
@@ -16687,7 +16770,7 @@ async def _chat_queue_drain_one(ctx: dict, session_key: str) -> bool:
     # Same reason as the /chat busy branch: a drain-surfaced bg turn owns the CLI without
     # appearing in ctx["running"].  Draining into it would read that turn's tail as this
     # message's answer.  Leave the item queued; the backstop loop retries after it ends.
-    if _bg_turn_active(session_key):
+    if _cli_taken(session_key):
         if _chat_queue_get(session_key):
             _chat_trace(session_key, "drain_blocked", why="bg_turn",
                         depth=len(_chat_queue_get(session_key)))
@@ -17486,7 +17569,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # cancels the drain, calls query(), and receive_response() then terminates on the BG turn's
     # ResultMessage — the operator's message gets the bg turn's tail as its "answer" and its own
     # answer is orphaned into the next bg run.  Treat it as busy and take the queue branch.
-    if ctx["running"].get(session_key) is not None or _bg_turn_active(session_key):
+    if ctx["running"].get(session_key) is not None or _cli_taken(session_key):
         resp = web.StreamResponse(
             status=200,
             headers={"Content-Type": "text/event-stream",
@@ -17500,11 +17583,13 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # the run/restart. Drop it if it matches the in-flight prompt or an already-queued
         # item; still emit {type:queued} so the client retracts its optimistic bubbles.
         _running_turn = _live_turns.get(session_key) or {}
+        if _running_turn.get("status", "running") != "running":
+            _running_turn = {}      # a turn of the CLI's own has begun; the buffer is the last one's
         _running_prompt = _running_turn.get("prompt", "")
 
         def _same_chat(other: "str | None") -> bool:
-            # "/compact" reads the same in every chat of the project; one chat's is not another's
-            return not _is_compact or not other or not _req_chat_id or other == _req_chat_id
+            # "continue" reads the same in every chat of the project; one chat's is not another's
+            return not other or not _req_chat_id or other == _req_chat_id
 
         _is_dup = (prompt == _running_prompt and _same_chat(_running_turn.get("chat_id"))) or any(
             it.get("text") == prompt and _same_chat(it.get("chat_id"))
@@ -17585,11 +17670,14 @@ async def api_project_chat(req: web.Request) -> web.Response:
         await resp.write(f"data: {payload}\n\n".encode())
         return resp
 
-    # The live client is another chat's and its background tasks are alive: the message waits in
-    # the queue, as a gated turn does above.
+    # The live client is at work for another chat: the message waits in the queue, as a gated turn
+    # does above. So does one that would overtake a message of this chat the queue is about to run.
     _wait = (_live_client_wait(ctx, session_key, _run_chat["id"], _spec.resume_id(_run_chat))
              if _spec.is_default and _run_chat else None)
-    if _wait:
+    _behind = bool(_run_chat) and any(
+        it.get("chat_id") == _run_chat["id"] and float(it.get("not_before") or 0) <= time.time()
+        and not _queued_wait(ctx, session_key, it) for it in _chat_queue_get(session_key))
+    if _wait or _behind:
         resp = web.StreamResponse(
             status=200,
             headers={"Content-Type": "text/event-stream",
@@ -17608,10 +17696,13 @@ async def api_project_chat(req: web.Request) -> web.Response:
                                        pinned_runtime=_runtime_pin(_provider_for_run, model, _run_account,
                                                                    _run_backend, _run_codex_account))
             _chat_trace(session_key, "queue", msg_id=_msg_id, chat_id=_run_chat["id"], text=prompt,
-                        item_id=(item or {}).get("id"), reason="live_client_pinned")
-            payload = ({"type": "queued", "item": {**item, "blocked_reason": _wait}, "reason": _wait}
+                        item_id=(item or {}).get("id"), reason="live_client_pinned" if _wait else "order")
+            _why = {"blocked_reason": _wait} if _wait else {}
+            payload = ({"type": "queued", "item": {**item, **_why}, **({"reason": _wait} if _wait else {})}
                        if item else {"type": "error", "error": "queue full"})
         await resp.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode())
+        if _behind:
+            _spawn_bg(_chat_queue_redrain_soon(ctx, session_key, 0))
         return resp
 
     # Reserve slot SYNCHRONOUSLY before first await

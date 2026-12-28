@@ -469,8 +469,8 @@ export interface TimelineEvent {
   text?: string
   /** tool: rich tool data */
   tool?: import('./types').RichTool
-  /** run_end: outcome */
-  outcome?: 'ok' | 'fail'
+  /** run_end: outcome (`requeued`: the turn could not start, its message is back in the queue) */
+  outcome?: 'ok' | 'fail' | 'requeued'
   /** context_pack: number of chars injected */
   chars?: number
   /** session_rotated / auto_rotated: why the session was rotated + the context at the time */
@@ -951,7 +951,7 @@ export interface ActivityEventTool {
 
 export interface ActivityEventRunEnd {
   kind: 'run_end'
-  outcome: 'ok' | 'fail'
+  outcome: 'ok' | 'fail' | 'requeued'
   run_id: string
   chat_id?: string
   /** Seq-tagged since spec (bus reconnect replay) — absent on older server builds. */

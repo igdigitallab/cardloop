@@ -63,9 +63,10 @@ async def test_evicts_lru_idle_client_when_over_the_guard():
 
 @pytest.mark.asyncio
 async def test_never_evicts_a_busy_client():
-    """A client whose turn is in flight, or which still has live sub-agents, is untouchable —
-    evicting it would disconnect() → SIGTERM live work."""
-    registry = _registry("running-one", "with-subagents")
+    """A client whose turn is in flight, which still has live sub-agents or which is answering by
+    itself is untouchable — evicting it would disconnect() → SIGTERM live work."""
+    registry = _registry("running-one", "with-subagents", "answering")
+    registry["answering"].own_turn, registry["answering"].last_message = True, time.monotonic()
     evict = AsyncMock()
 
     with patch.object(engine, "LIVE_CLIENT_MEM_GUARD", 0.75), \
@@ -75,7 +76,7 @@ async def test_never_evicts_a_busy_client():
         await engine._enforce_memory_headroom(registry, None, {"running-one": object()})
 
     evict.assert_not_awaited()
-    assert len(registry) == 2
+    assert len(registry) == 3
 
 
 @pytest.mark.asyncio

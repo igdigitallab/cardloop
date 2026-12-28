@@ -59,6 +59,57 @@ async def test_idle_eviction_deferred_while_turn_in_flight(monkeypatch):
             task.cancel()
 
 
+def _on_own_turn(entry):
+    """The CLI is answering by itself: `init` has come, the result has not."""
+    entry.own_turn, entry.last_message = True, engine.time.monotonic()
+    return entry
+
+
+@pytest.mark.asyncio
+async def test_idle_eviction_deferred_while_the_cli_is_on_a_turn_of_its_own(monkeypatch):
+    """A finished background agent wakes the model with no operator turn in `running`. That turn was
+    disconnected in the middle of a tool call when the timer of the last operator turn ran out."""
+    monkeypatch.setattr(engine, "LIVE_CLIENT_TTL_SEC", 0.02)
+    entry = _on_own_turn(_entry("chat:1"))
+    live = {"chat:1": entry}
+    entry.idle_task = engine._schedule_idle_eviction("chat:1", {"running": {}, "live_clients": live})
+    try:
+        await asyncio.sleep(0.12)
+        assert "chat:1" in live and not entry.client.disconnect.called
+        entry.own_turn = False
+        await asyncio.sleep(0.08)
+        assert "chat:1" not in live and entry.client.disconnect.called
+    finally:
+        entry.idle_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_the_pin_cap_counts_silence_not_work(monkeypatch):
+    monkeypatch.setattr(engine, "LIVE_CLIENT_TTL_SEC", 0.02)
+    monkeypatch.setattr(engine, "LIVE_CLIENT_MAX_PIN_SEC", 0.08)
+    entry = _on_own_turn(_entry("chat:1"))
+    live = {"chat:1": entry}
+    entry.idle_task = engine._schedule_idle_eviction("chat:1", {"running": {"chat:1": True}, "live_clients": live})
+    try:
+        for _ in range(20):                          # 0.2 s of work, over twice the cap
+            entry.last_message = engine.time.monotonic()
+            await asyncio.sleep(0.01)
+        assert "chat:1" in live
+        await asyncio.sleep(0.2)                     # nothing any more: a stuck flag
+        assert "chat:1" not in live
+    finally:
+        entry.idle_task.cancel()
+
+
+def test_an_own_turn_that_died_without_a_result_does_not_hold_the_client(monkeypatch):
+    entry = _on_own_turn(_entry("chat:1"))
+    assert entry.on_own_turn()
+    entry.last_message -= engine.OWN_TURN_SILENT_SEC + 1
+    assert not entry.on_own_turn()
+    entry.own_turn, entry.turn_due = False, engine.time.monotonic() + 5
+    assert entry.on_own_turn() and not entry.on_own_turn(due=False)
+
+
 @pytest.mark.asyncio
 async def test_idle_eviction_fires_when_never_in_flight(monkeypatch):
     """Baseline preserved: an idle client (never in `running`) is evicted after one TTL."""
@@ -93,8 +144,8 @@ async def test_lru_skips_in_flight_sessions(monkeypatch):
 
     monkeypatch.setattr(engine, "ClaudeSDKClient", _new_client)
 
-    running = {"a": True, "b": True}                                 # both existing clients BUSY
-    e_a, e_b = _entry("a", 1.0), _entry("b", 2.0)
+    running = {"a": True}                                            # both existing clients BUSY
+    e_a, e_b = _entry("a", 1.0), _on_own_turn(_entry("b", 2.0))
     live = {"a": e_a, "b": e_b}
     ctx = {"running": running, "live_clients": live}
     opts = MagicMock()

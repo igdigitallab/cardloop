@@ -88,8 +88,8 @@ E2E_PROJECT_IDS.append("e2e-draft-early")
 # A message queued while the answer is still being written (test_queued_bubble.py).
 E2E_PROJECT_IDS.append("e2e-queued-bubble")
 
-# Stop with a second chat's message in the queue (test_stop_button.py).
-E2E_PROJECT_IDS.append("e2e-stop-queue")
+# A second chat's message in the queue: Stop, and the strip of the chat on screen (test_stop_button.py).
+E2E_PROJECT_IDS += ["e2e-stop-queue", "e2e-other-queue"]
 
 
 def _free_port() -> int:
