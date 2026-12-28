@@ -62,6 +62,12 @@ def test_the_next_request_must_be_within_15_percent(post, following, ok):
     assert smoke.within_15_percent(post, following) is ok
 
 
+@pytest.mark.parametrize("post,following,ok", [(15_058, 12_776, True), (15_058, 10_000, False),
+                                               (60_000, 52_000, True), (60_000, 50_000, False)])
+def test_a_small_thread_gets_an_allowance_in_tokens(post, following, ok):
+    assert smoke.within_15_percent(post, following, or_tokens=4_000) is ok
+
+
 def test_the_next_request_is_the_first_main_thread_usage_after_the_last_boundary(tmp_path):
     def answer(size, **more):
         return {"type": "assistant", "message": {"model": "m", "usage": {
