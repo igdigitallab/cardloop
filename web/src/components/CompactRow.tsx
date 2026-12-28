@@ -15,7 +15,7 @@ export interface CompactRowProps {
   renderSummary?: (summary: string) => ReactNode
 }
 
-// A commanded one carries no label: Claude's transcript cannot tell an early one from one by hand
+// A commanded one carries no label: a transcript cannot always tell an early one from one by hand
 // after a reload, and "by hand" would then be false.
 const TRIGGERS = { auto: 'context.trigger_auto', early: 'context.trigger_early' } as const
 

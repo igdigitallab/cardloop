@@ -142,9 +142,7 @@
 .ctx-banner {
   display: flex;
   flex-shrink: 0;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
   gap: 8px;
   margin: 4px 0;
   padding: 6px 10px;
@@ -155,7 +153,7 @@
   line-height: 1.4;
   color: color-mix(in srgb, var(--ctx-level) 85%, var(--text));
 }
-.ctx-banner-text { flex: 1 1 200px; min-width: 0; }
+.ctx-banner-text { flex: 1 1 0; min-width: 0; }
 .ctx-banner-act, .ctx-banner-x {
   flex-shrink: 0;
   padding: 2px 7px;
@@ -171,6 +169,9 @@
 }
 .ctx-banner-act:disabled { opacity: 0.5; cursor: not-allowed; }
 .ctx-banner-x { border-color: transparent; }
+
+/* The phone's composer bar is one tight row: the chip gives its padding to the model pill. */
+.composer-meta .ctx-chip { gap: 4px; padding: 2px; }
 
 /* ── The session dialog ── (below 641px modal.css makes every modal a bottom sheet) */
 @media (min-width: 641px) {

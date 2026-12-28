@@ -568,7 +568,10 @@ function reconcileFinalText(messages: ChatMessage[], finalText: string): ChatMes
 
 // Progress notes (lib/progressNotes): sealed fragments, never merged into an open bubble.
 function appendNote(messages: ChatMessage[], text: string): ChatMessage[] {
-  return appendNoteWith(messages, text, nextId)
+  const out = appendNoteWith(messages, text, nextId)
+  // A note of a `/compact` turn (and the bubble it leaves open) stays part of that turn.
+  if (!messages[messages.length - 1]?.compactTurn) return out
+  return [...out.slice(0, -2), ...out.slice(-2).map(m => ({ ...m, compactTurn: true }))]
 }
 
 function finalizeStreaming(messages: ChatMessage[], err?: string): ChatMessage[] {
@@ -2288,7 +2291,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // the running turn — so none of the prompt matching below applies to it.
       const compactPrompt = isCompactCommand(livePrompt)
       const openAnswer = (): ChatMessage => ({ ...makeAssistantMsg(), ...(compactPrompt ? { compactTurn: true } : {}) })
-      const promptInHistory = compactPrompt || (
+      // A compaction between turns runs with no prompt at all: no '…' bubble for it either.
+      const promptInHistory = compactPrompt || (!livePrompt && liveRes.events.some(isCompactionEvent)) || (
         livePrompt.length > 0 &&
         histMsgs.length > 0 &&
         histMsgs[histMsgs.length - 1].role === 'user' &&
@@ -3318,9 +3322,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         })
       }
 
-      // Seq of the latest tool frame on this stream: a 'text' after it closes a NEW block (see
-      // the canonical-final repair below).
-      let lastPostToolSeq = -1
+      // Seq of the latest frame that ends a block on this stream (a tool, a compaction): a 'text'
+      // after it closes a NEW block (see the canonical-final repair below).
+      let lastBlockEndSeq = -1
       await readSseStream(
         res.body,
         (line) => {
@@ -3338,8 +3342,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             dispatchContext({ type: 'event', event: evt })
             setRun(r => r ? { ...r, lastEventAt: Date.now(), currentTool: null } : r)
           }
-          if (evt.type === 'tool' && typeof frameSeq === 'number') lastPostToolSeq = frameSeq
-          const toolSeqBefore = lastPostToolSeq
+          if ((evt.type === 'tool' || evt.type === 'compact' || evt.type === 'compact_failed')
+              && typeof frameSeq === 'number') lastBlockEndSeq = frameSeq
+          const blockEndBefore = lastBlockEndSeq
 
           const now = Date.now()
           if (evt.type === 'text_delta' || evt.type === 'text') {
@@ -3466,11 +3471,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                 // bubble, and the bus's own deltas for the same block, arriving after, opened a
                 // second bubble with the same text (visible until the completion reconcile;
                 // tests/e2e/test_bus_lag_no_duplicate.py). And it only repairs once the bus has
-                // drawn every tool before this block — until then the open bubble is the
-                // PREVIOUS block's.
+                // drawn every tool and compaction before this block — until then the open bubble is
+                // the PREVIOUS block's.
                 const last = prev[prev.length - 1]
                 return last?.role === 'assistant' && last.streaming && last.tools.length === 0 &&
-                  lastAppliedSeqRef.current >= toolSeqBefore && applySeq()
+                  lastAppliedSeqRef.current >= blockEndBefore && applySeq()
                   ? reconcileFinalText(prev, evt.text)
                   : prev
               }
@@ -3545,6 +3550,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         // recovery hydrate below is not blocked by our own streamingRef guard in hydrateFromServer.
         streamingRef.current = false
         setRun(null)
+        // A refused or failed turn is over: nothing of it is still compacting or being measured.
+        if (gotError) dispatchContext({ type: 'idle' })
         abortRef.current = null
         textareaRef.current?.focus()
         onProjectsReload()
@@ -3686,11 +3693,14 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       setChats(prev => prev.map(c => (c.id === chatId ? res.chat : c)))
       // Another engine or model: its numbers are not these. Re-read history for the new reading,
       // and only the reading — the feed stays as it is.
-      dispatchContext({ type: 'reset' })
-      const sid = isAdapterProvider(res.chat.provider) ? undefined : res.chat.session_id ?? undefined
-      api.sessionHistory(projectId, sid).then(h => {
-        if (effectiveChatIdRef.current === chatId) dispatchContext({ type: 'history', response: pickReading(h) })
-      }).catch(() => { /* the next turn's `context` event fills the meter */ })
+      // Not when the operator has moved to another chat meanwhile: that meter is not this one's.
+      if (effectiveChatIdRef.current === chatId) {
+        dispatchContext({ type: 'reset' })
+        const sid = isAdapterProvider(res.chat.provider) ? undefined : res.chat.session_id ?? undefined
+        api.sessionHistory(projectId, sid).then(h => {
+          if (effectiveChatIdRef.current === chatId) dispatchContext({ type: 'history', response: pickReading(h) })
+        }).catch(() => { /* the next turn's `context` event fills the meter */ })
+      }
       // A provider crossing starts a NEW thread on the other engine — its history store is
       // a different one (each provider keeps its own resume id) and no handoff summary is built yet
       // (spec-092 P2). Say so in the feed: an engine answering as if the chat began now,
@@ -4073,8 +4083,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     try {
       const data = await api.rotate(projectId, handoff)
       if (data.reset) {
-        // Backend confirmed a real eviction and fresh session start.
-        dispatchContext({ type: 'reset' })
+        // Backend confirmed a real eviction and fresh session start. The reset took a while:
+        // only the chat it was asked for may lose its meter.
+        if (effectiveChatIdRef.current === effectiveChatId) dispatchContext({ type: 'reset' })
         const toastMsg = data.handoff
           ? 'New session — prior context will be handed off'
           : t['chat.reset_done']
@@ -4381,7 +4392,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       sinceLastAnswer={sinceLastAnswer(chatContext)}
       lastAnswerAt={chatContext.lastAnswerAt}
       cacheTtlSec={chatContext.cacheTtlSec}
-      running={turnRunning}
+      running={turnRunning || rotating}
       compactSupported={compactSupported}
       earlySupported={earlySupported}
       earlyCompact={!!activeChat?.early_compact}
@@ -4771,10 +4782,13 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           // fragment of a run renders; the rest were already folded in below and bail
           // out here. A user/board/model_fallback message always ends a run.
           if (msg.role === 'assistant') {
-            const isRunStart = idx === 0 || feedMessages[idx - 1].role !== 'assistant'
+            // A `/compact` turn has no user row, so it is a group of its own: folded into the
+            // previous answer, its empty placeholder would hide that answer's actions for minutes.
+            const sameRun = (other: ChatMessage) => other.role === 'assistant' && !other.compactTurn === !msg.compactTurn
+            const isRunStart = idx === 0 || !sameRun(feedMessages[idx - 1])
             if (!isRunStart) return null
             let end = idx
-            while (end + 1 < feedMessages.length && feedMessages[end + 1].role === 'assistant') end++
+            while (end + 1 < feedMessages.length && sameRun(feedMessages[end + 1])) end++
             const groupMsgs = feedMessages.slice(idx, end + 1)
             // Drop fragments that would render nothing (mirrors the old single-message
             // isEmpty skip) — but keep them for the bgRun/timestamp aggregation below.
