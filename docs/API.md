@@ -131,17 +131,17 @@ Claude continuity is stored in `session_id`; Codex continuity is stored separate
 
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
-| `POST` | `/api/projects/{id}/chat` | Start agent task — returns `text/event-stream` SSE stream of `{type:"tool\|text\|result\|error", ...}`. Shared session + lock with board auto-runs. 409 if project is busy, or if the chat's provider is refused ("temporarily unavailable", plan/ask mode on a provider without it). The final `result` frame carries `provider`, the three continuity ids (`session_id`, `codex_thread_id`, `grok_session_id`) and `context_tokens` / `context_window` | Yes |
+| `POST` | `/api/projects/{id}/chat` | Start agent task — returns `text/event-stream` SSE stream of `{type:"tool\|text\|result\|error", ...}`. Shared session + lock with board auto-runs. 409 if project is busy, or if the chat's provider is refused ("temporarily unavailable", plan/ask mode on a provider without it). The final `result` frame carries `provider`, the three continuity ids (`session_id`, `codex_thread_id`, `grok_session_id`), the `ContextReading` fields and `cache_ttl_sec`. The stream also forwards `context`, `compact_start`, `compact` and `compact_failed` with their `seq`. A `/compact` prompt is a command with its own refusals: [Context and compaction](#context-and-compaction) | Yes |
 | `POST` | `/api/projects/{id}/chat/stop` | Interrupt the current agent run (`client.interrupt()`). Note: server-side generator runs to completion; only client fetch is disconnected | Yes |
 | `POST` | `/api/projects/{id}/agents/stop` | spec-089 §1: stop every running Workflow/sub-agent monitor row. Flips targets to `stopping` immediately, then stops them through the SDK (`stop_task` on the session's live client — no model turn); for an id that route cannot take, steers (or queues) a synthetic instruction asking the model to call `TaskStop`. A row still `stopping` after 60s is flipped to `stopped` without waking the orchestrator. No running rows → no-op. Returns `{ok, stopped:[ids], via:"sdk"\|"steer"\|"steer-bg"\|"queue"\|"none"}` (`"sdk+…"` when both routes were used) | Yes |
 | `GET` | `/api/projects/{id}/monitors/{mid}/tail?n=20` | spec-089 §7: last `n` (clamped 1-200, default 20) steps of one monitor row, for the panel's click-to-expand transcript peek. Agent rows tail the SDK transcript; Workflow rows summarise `journal.jsonl` instead (no transcript of their own). Returns `{kind, status, path, lines:[...]}`. 404 `{"error":"project not found"}` / `{"error":"monitor not found"}` / `{"error":"no transcript"}` (stream-only row, nothing ever written) | Yes |
-| `POST` | `/api/projects/{id}/chat/steer` | spec-086: inject `{text, chat_id?}` into the RUNNING turn (CLI steering, like typing mid-turn in the terminal). Returns `{steered:true}`, or falls back to the chat queue → `201 {steered:false, item}` when the turn is not steerable (plan/ask gate, codex, rotation, no live client). spec-089 §5: `{urgent:true}` takes a third path for local CLI commands that only take effect at a turn boundary (`/goal`, `/clear`, `/compact`, `/model`, `/effort`, `/mcp`) — interrupts the running turn (same as `/chat/stop`, recorded as the same `operator_stop` timeline event) and enqueues at the HEAD of the chat queue instead of the tail. Always `201 {steered:false, urgent:true, interrupted:<bool>, item}`; `interrupted:false` when the session was already idle (nothing to interrupt, item still queued at head) | Yes |
+| `POST` | `/api/projects/{id}/chat/steer` | spec-086: inject `{text, chat_id?}` into the RUNNING turn (CLI steering, like typing mid-turn in the terminal). Returns `{steered:true}`, or falls back to the chat queue → `201 {steered:false, item}` when the turn is not steerable (plan/ask gate, codex, rotation, no live client). spec-089 §5: `{urgent:true}` takes a third path for local CLI commands that only take effect at a turn boundary (`/goal`, `/clear`, `/compact`, `/model`, `/effort`, `/mcp`) — interrupts the running turn (same as `/chat/stop`, recorded as the same `operator_stop` timeline event) and enqueues at the HEAD of the chat queue instead of the tail. Always `201 {steered:false, urgent:true, interrupted:<bool>, item}`; `interrupted:false` when the session was already idle (nothing to interrupt, item still queued at head). A `/compact` sent without `urgent` is never steered into the turn; it takes the queue | Yes |
 | `GET` | `/api/projects/{id}/activity-stream` | SSE stream of board bus events for this project (`run_start / tool / text / run_end`), heartbeat 25s | Yes |
 | `GET` | `/api/activity-stream` | SSE stream of ALL projects' bus events (for unread indicators in sidebar) | Yes |
 | `GET` | `/api/agent-providers` | Provider availability, subscription auth status, discovered models, reasoning levels, and capabilities. The Grok row is listed **only while `GROK_ENABLED=true`** (a default install's payload is unchanged); its extras are `version`, `warnings[]` and `sandbox:{profile, deny_count, bwrap, probe}`, `plan_type` is the subscription tier. While the sandbox probe runs the row is `available:false` with an explanatory `error` (the call waits at most 4 s, never fails) | Yes |
 | `GET` | `/api/projects/{id}/chats` | List provider-pinned chats, including `provider`, `provider_status`, `model`, `session_id`, `codex_thread_id` and `grok_session_id` | Yes |
 | `POST` | `/api/projects/{id}/chats` | Create chat — optional `{"name":"...","provider":"claude\|codex\|grok","model":"...","session_id":"..."}`; defaults to Claude. `session_id` continues an existing Claude session of this project (or the only one whose id starts with it, 8+ characters; `404` otherwise) and returns the chat already holding it instead of a second one; use it for finished sessions — a chat learns its session id only when its first turn ends | Yes |
-| `PATCH` | `/api/projects/{id}/chats/{chat_id}` | Rename or activate a chat, or switch its runtime — `{name?, active?, provider?, model?, backend?, account?, codex_account?, expected_revision?}`. The switch is validated against the RESULTING state and applied as a compare-and-swap on `runtime_revision`: `409` while a turn is in flight or on a stale revision, `400` for an invalid combination, and `409` when the resulting provider is Grok in a project that is not opted in (a model-only patch cannot keep a chat on a provider the project no longer allows; moving off Grok is always allowed) | Yes |
+| `PATCH` | `/api/projects/{id}/chats/{chat_id}` | Rename or activate a chat, or switch its runtime — `{name?, active?, provider?, model?, backend?, account?, codex_account?, expected_revision?}`. The switch is validated against the RESULTING state and applied as a compare-and-swap on `runtime_revision`: `409` while a turn is in flight or on a stale revision, `400` for an invalid combination, and `409` when the resulting provider is Grok in a project that is not opted in (a model-only patch cannot keep a chat on a provider the project no longer allows; moving off Grok is always allowed). `early_compact` (bool, `400` otherwise) is the chat's "Compact early" switch: it changes no runtime, is accepted while a turn runs, and chat objects return it once it was set | Yes |
 | `DELETE` | `/api/projects/{id}/chats/{chat_id}` | Delete a non-final chat; provider threads/sessions are not deleted | Yes |
 | `POST` | `/api/projects/{id}/chats/{chat_id}/handoff` | spec-092 runtime handoff — `{messages:[{role,text,tools}], from_label, to_label, commit?, text?}`. `commit` false/absent previews `{handoff:{text, ...}}` and stores nothing; `commit:true` arms the (possibly edited) `text` on the chat as `runtime_handoff`, answered `{armed, handoff}`. When the chat being left is on **Grok** the server ignores the posted `messages`, re-reads the session file and builds from it: user rows not matching the send ledger are left out, the text carries `## Warning: N unverified user row(s) left out`, and the response `handoff.unverified` holds up to 5 previews (≤ 200 chars) for the operator only | Yes |
 
@@ -161,7 +161,7 @@ Off unless `GROK_ENABLED=true` (then the `/api/agent-providers` row exists and `
 
 - **No privacy gate.** Choosing Grok is the consent, exactly as for Codex and Claude: chat create, free-chat create, runtime PATCH, queue accept, chat POST, card create/edit/move and settings `board_provider` accept `grok` in any project, a chat rooted at `$HOME` included. (The former `409 grok is not enabled for this project`, the `grok_allowed` field and `GROK_ALLOW_ALL_PROJECTS` were removed 2026-10-03; a `grok_allowed` key in a settings POST is now an unknown key, `400`.) A run that cannot start (disabled, not signed in, login names a different account than the pinned one, sandbox check failed) is an `error` event / Failed card, never a run on another provider.
 - **Fields.** Projects (`GET /api/projects`, settings): `grok_model`. Chats and free chats: `grok_session_id`. Cards: `provider:"grok"`; `board_provider:"grok"`. The registry model list comes from `grok models`; `reasoning_levels` are `low|medium|high|xhigh`.
-- **Capabilities.** `chat, board, history, search, usage, interrupt, multi_agent` are true; `ask_mode, plan_mode, skills, plugins` are `false`. Plan or ask mode on a Grok chat is the usual capability conflict (`409` on the chat POST, cleared loudly at a queue drain) — never a silent downgrade.
+- **Capabilities.** `chat, board, history, search, usage, interrupt, multi_agent, compact, early_compact` are true; `ask_mode, plan_mode, skills, plugins` are `false`. Plan or ask mode on a Grok chat is the usual capability conflict (`409` on the chat POST, cleared loudly at a queue drain) — never a silent downgrade.
 - **Ledger and `verified`.** Grok's session file is writable by its own model, so the cockpit records a SHA-256 of every prompt it sends into `<DATA>/grok_sent/<session-id>`; a history row is `verified:true` only if its text matches. Assistant rows carry no tag. A handoff out of a Grok chat leaves unverified user rows out (see the handoff row above).
 - **Errors on the run path** arrive as SSE `error` events: `Grok sandbox check failed — refusing to run: …` (probe verdict `failed`; the registry row is `available:false`), `Grok sign-in expired — run tools/grok-acct login`, `refusing to run Grok in <dir>` (cwd is `$HOME` or above), `Grok does not support plan mode …`.
 
@@ -227,26 +227,97 @@ At the first row or immediately after a reset, `prev_session` can name the prece
 including across a switch to a fresh provider thread. Read it with its own provider's query
 parameter. A missing `prev_session.provider` means Claude. This link is for display only.
 The model receives a summary only through the separate handoff flow.
-
-Codex sends `type: "context"` during a turn. Each update, the final result and the history response
-report the same fields. `context_tokens` measures the last request in the thread. `context_window`
-is the capacity reported by Codex. An unavailable measurement is `null`. The two warning levels
-(`context_warn_at` and `context_warn_red`) are 75% and 90% of that window. Native compaction
-keeps the thread and appears as a `compact` row in history.
-
-For Codex, `POST /api/projects/{id}/rotate` starts a new thread on the next send.
-With `{"handoff":true}`, Cardloop prepares a local digest and returns 409 if it cannot prepare one,
-leaving the current thread active. With `{"handoff":false}`, the new thread starts without the digest.
-Both choices retain the previous thread for scroll-back.
+The context fields of a history response, and `compact` rows, are described under
+[Context and compaction](#context-and-compaction).
 
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
-| `GET` | `/api/projects/{id}/sessions` | List SDK sessions for project — `[{id, preview, ts}, ...]`. Grok chat: `{sessions:[{session_id, grok_session_id, provider:"grok", last_used, label, preview, message_count, context_tokens:null, is_active}], provider:"grok"}` — `message_count` is approximate or `null`; a failed read is `{sessions:[], provider:"grok", error}` | Yes |
+| `GET` | `/api/projects/{id}/sessions` | List SDK sessions for project — `[{id, preview, ts}, ...]`. Grok chat: `{sessions:[{session_id, grok_session_id, provider:"grok", last_used, label, preview, message_count, context_tokens, is_active}], provider:"grok"}` — `message_count` is approximate or `null`; `context_tokens` is the size the cockpit last measured for that session, or `null`; a failed read is `{sessions:[], provider:"grok", error}` | Yes |
 | `POST` | `/api/projects/{id}/sessions/{sid}/label` | Set human-readable label on a session | Yes |
 | `POST` | `/api/projects/{id}/session` | Switch active session — `{"action":"new\|resume", "session_id":"..."}`. 409 if project is busy. On a Grok chat `new` clears `grok_session_id` and `resume` needs a real session of THIS project's directory (`400 invalid Grok session id` / `400 session not found`) | Yes |
-| `GET` | `/api/projects/{id}/session-history` | Active provider history. Accepts `session_id` for Claude, `codex_thread_id` for Codex or `grok_session_id` for Grok (an explicit id wins over the chat's own; an explicit `codex_thread_id` beats an active Grok chat). Grok answer: `{messages, session_id:null, grok_session_id, provider:"grok", context_tokens, context_window}`; 100 rows by default, no timestamps; every `user` row carries `verified` (true only if the text matches a prompt this cockpit sent — see Grok below); no id → `messages:[]`, `grok_session_id:null`. `400 invalid grok_session_id`, `502 Grok history unavailable: …` | Yes |
+| `GET` | `/api/projects/{id}/session-history` | Active provider history. Accepts `session_id` for Claude, `codex_thread_id` for Codex or `grok_session_id` for Grok (an explicit id wins over the chat's own; an explicit `codex_thread_id` beats an active Grok chat). Grok answer: `{messages, session_id:null, grok_session_id, provider:"grok", ...ContextReading, feed_id}`; 100 rows by default; rows carry timestamps only for a session that was compacted (`feed_id:"grok:updates"`, otherwise `"grok:chat"`); every `user` row carries `verified` (true only if the text matches a prompt this cockpit sent — see Grok below); no id → `messages:[]`, `grok_session_id:null`. `400 invalid grok_session_id`, `502 Grok history unavailable: …` | Yes |
 | `GET` | `/api/search` | `?q=…&limit=30[&project=id]` — ranked hits across chat/timeline/board plus live Codex and Grok session hits. A Grok hit is `{project_id, project_name, source:"chat", provider:"grok", ts, snippet, ref:{grok_session_id, provider:"grok"}}`; Grok is scanned per project the gate allows, with a 2.5 s wall-clock budget, only while `GROK_ENABLED=true` | Yes |
 | `GET` | `/api/projects/{id}/session-context` | Current session context summary (Feature A — context read) | Yes |
+
+---
+
+## Context and compaction
+
+Every engine reports how full a chat is in the same shape and compacts the session in place
+(spec-102; the policy is `context_meter.py`).
+
+### `ContextReading`
+
+Flat fields, sent in each `context` event, in the final `result` frame and in every
+`session-history` response.
+
+| Field | Meaning |
+|-------|---------|
+| `context_tokens` | Size of the last request of the conversation (instructions, tools, messages, results). `null` = not measured, `0` = no session yet |
+| `context_window` | Usable window, or `null` |
+| `context_compact_at` | Where the engine compacts by itself, or `null` |
+| `context_early_at` | Where "Compact early" acts |
+| `context_warn_at`, `context_warn_red` | Yellow and red |
+| `context_warn_basis` | `"capacity"`, `"cost"` or `null`: why yellow starts there |
+| `context_fixed` | The part compaction cannot remove (Claude and local chats only), or `null` |
+| `context_approx` | `context_tokens` is an estimate |
+
+Yellow is 80 % and red 95 % of the way to `context_compact_at` (of 95 % of the window when that point is
+unknown), measured from `context_fixed` when it is known. "Compact early" is at 85 % of the same way; for
+Codex it is 80 % of the window. A cloud Claude chat also has the cost limits (`CONTEXT_WARN_YELLOW`,
+`CONTEXT_WARN_RED`, `CONTEXT_ROTATE_AT`, see `.env.example`); the lower value wins.
+
+### Events
+
+They are part of the turn's `seq`-tagged buffer (`/live` replays them) and of the activity stream.
+Events of a compaction the Claude CLI runs between turns carry `bg: true`.
+
+| Event | Fields |
+|-------|--------|
+| `context` | a `ContextReading` |
+| `compact_start` | `trigger`, `pre_tokens`, `started_at` (epoch seconds) |
+| `compact` | `trigger`, `pre_tokens`, `post_tokens`, `post_approx`, `duration_ms`, `item_id` (equals the `uuid` of the row in history) |
+| `compact_failed` | `trigger`, `error`, `cancelled` |
+
+- `trigger` is `"auto"`, `"manual"` or `"early"`.
+- A compaction is `compact_start`, then either `compact` followed by `context`, or `compact_failed`.
+- A failed or stopped **manual** compaction ends with `compact_failed` and a normal `result` with the old
+  size, not with an `error`. A failed automatic one that takes the turn down is followed by the `error`.
+- A `subagent` event of subtype `progress` may carry `context_tokens` and `context_window`: the
+  sub-agent's own context, not the chat's.
+
+### `compact` rows in `session-history`
+
+`{role:"compact", text, uuid, ts, trigger, pre_tokens, post_tokens, post_approx, duration_ms}`. A value
+that is not known is `null`. `text` is the summary where the engine keeps one. A Claude response also
+carries `last_cache_ttl_sec` (`3600`, `300` or `null`).
+
+### `/compact`
+
+`POST /api/projects/{id}/chat` with a prompt whose first word is `/compact` compacts the chat's session.
+Claude receives the text after it as instructions; Codex ignores it and says so in a note. Nothing is put
+in front of the command (no context pack, no handoff; a pending one stays for the next message).
+
+- `409 {"error","code":"nothing_to_compact"}`: the chat has no session.
+- `409 {"error","code":"compact_unsupported"}`: the engine cannot compact.
+- A session found to be gone after the request was accepted, or by the queue, ends the turn with an
+  `error` event carrying the same `code`.
+
+### Early compaction
+
+Off by default. It is on when the chat has `early_compact: true` (`PATCH` on the chat) or the send carries
+`auto_rotate: true`; `CONTEXT_ROTATION=0` switches it off for everyone. For Claude and Grok the cockpit
+puts a `/compact` at the head of the chat queue after a turn that passed `context_early_at`, and only if
+the session has grown by at least a quarter of `context_compact_at` since its last compaction (before the
+first one, over `context_fixed`). For Codex the setting is passed to the thread and Codex compacts inside
+the turn. Card runs never use it.
+
+### Reset (`POST /api/projects/{id}/rotate`)
+
+The next send starts a new session or thread. With `{"handoff":true}` a digest is prepared first; if that
+is not possible the answer is `409` and nothing changes, on every engine. A local-backend Claude chat
+refuses the digest, because its summarizer is a cloud model. With `{"handoff":false}` the new session starts
+without one. The previous session stays for scroll-back.
 
 ---
 

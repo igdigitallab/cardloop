@@ -90,12 +90,19 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
   that treats "user line with string content" as "the operator said this" is wrong after a
   compaction: the feed (`_history_line_msg` → a `compact` row), `history_index._is_prompt_line`
   and the rotation digest all skip/label it. The window it fires at is the CLI's
-  (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); the meter's `CONTEXT_WINDOW` follows it
-  (`webapp._context_window_from_env`). ⚠️ Unset is NOT the model's full window since CLI 2.1.346:
-  the CLI's "auto" default drops an Opus 5.5 session to 400K after its first reply (compaction at
-  ~367K) while the meter still divides by 1M. A fresh client's `get_context_usage()` says 967K —
-  measure AFTER one reply (2026-12-19: every chat from 2026-12-12 compacted at 361–381K, with the
-  window believed unset = 1M). `1M` keeps ~967K.
+  (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`). The meter takes window and threshold from
+  `get_context_usage()`; `CONTEXT_WINDOW` and that variable only serve a chat no turn has measured
+  (`_env_context_window` in `engine.py` and `webapp.py`). ⚠️ Unset is NOT the model's full window since
+  CLI 2.1.346: the CLI's "auto" default drops an Opus 5.5 session to 400K after its first reply
+  (compaction at ~367K). A fresh client's `get_context_usage()` says 967K, so measure AFTER one reply
+  (2026-12-19: every chat from 2026-12-12 compacted at 361–381K, with the window believed unset = 1M).
+  `1M` keeps ~967K.
+- **The CLI's `post_tokens` is not the size after a compaction.** It leaves out instructions, tools and
+  memory (a median 58K across 151 real compactions, spec-102). `engine.py` asks `get_context_usage()` at
+  the boundary; without an answer it adds the known fixed part and marks the size as an estimate.
+  ⚠️ That call sits in the message loop, so it stays bounded (3 s at a boundary, 1.5 s at a result). In
+  the between-turns drain nothing may be awaited between taking a `compact_boundary` and emitting its
+  event, because the drain can be cancelled at any await.
 - **Codex context after a reload.** On SDK 0.180, `thread/read` supplies the rollout path and
   `contextCompaction` items but omits `tokenUsage`. Use the last `token_count.info.last_token_usage.total_tokens`
   and `model_context_window` in that thread's rollout. The live equivalent is
@@ -103,35 +110,41 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
   repeated input. Counting visible characters misses tool results and includes compacted text.
   A post-compaction reading can have zero input and output but a positive total. Keep the most
   recent reading even when it shrinks. See `codex_engine.thread_contexts` and `tests/e2e/test_codex_context.py`.
-- **Codex CLI commands and app-server requests take different paths.** On 0.180, sending
-  `/compact` as `turn/start` text creates an ordinary user message. For in-place compaction
-  the SDK has `await thread.compact()` (`thread/compact/start`). Its empty reply only acknowledges
-  the request. Keep the client open for the matching thread's `contextCompaction` and terminal
-  turn status. The last usage update can precede the completed item. In a local replay,
-  `model_post_turn_compact_threshold_percent` in `thread/resume` config ran compaction after the
-  assistant message but **before** `turn/completed`. A second compact queued at that point
-  would summarize the result again. See the [app-server protocol](https://developers.openai.com/codex/app-server/)
+- **Codex compaction.** `/compact` sent as `turn/start` text is an ordinary user message; in place it is
+  `thread/compact/start`. Its empty ACK names no turn and the SDK's router drops events of a turn nobody
+  subscribed to, so subscribe before sending (`codex_engine._start_compaction`, built on private SDK
+  pieces: recheck on every SDK bump, `tests/test_codex_compaction_real.py`). Readings that arrive during a
+  compaction can be the summarizer's own request; only the last one before the item completes is the new
+  size (`_ContextTracker`). Codex reports 95 % of the model's window and compacts at 90 % of it, so the
+  threshold is exactly `reported × 18/19` (258,400 → 244,800).
+  `model_post_turn_compact_threshold_percent` compacts after the final answer, inside the same turn: never
+  queue a second `/compact` on top of it. See the [app-server protocol](https://developers.openai.com/codex/app-server/)
   and [configuration reference](https://developers.openai.com/codex/config-reference/).
-- **A Claude chat compacts in place; our handoff digest is for engine switches (2026-12-19).** The ↺
-  button of a Claude chat runs `/compact` and the opt-in auto-rotate toggle queues one
-  (`_maybe_auto_rotate`, three guards against compacting twice), instead of a new session seeded
-  with `_build_handoff`. Measured on five real compaction points: the CLI's summary kept 92% of
-  the facts the next turns needed (75% of what they actually used) against 69% (54%) for the
-  digest, which loses WHY things failed and the operator's own instructions. The digest and
-  `handoff.py` stay for Codex/Grok chats and runtime switches, where a native summary cannot
-  travel. The engine turns the CLI's `compact_boundary` into a `compact` record (feed divider
-  live, meter to `post_tokens`, `session_compacted` timeline row) and resets the turn's MAX usage
-  — before that a mid-turn compaction kept reporting the pre-compaction peak. ⚠️ Three traps a
-  review found: (1) the queue cannot say "a compaction is pending" — the drain removes the item as
-  it starts it, so a turn ending meanwhile queued a SECOND `/compact` (a summary of the summary);
-  `_compact_inflight` covers it, and auto-compaction is queued BEFORE the post-turn drain so it runs
-  ahead of a waiting message; (2) a `/compact` turn writes no assistant line, so
-  `transcript_stats` must read the `compact_boundary` line's `postTokens`, or the post-turn history
-  read puts the meter back at the pre-compaction size; (3) a `/compact` on a chat with no session
-  gets the context pack / a handoff prepended and stops being a command — the modal disables it
-  there. Eval: `docs/internal/audits/2026-12-19-compaction-vs-rotation/`. A compaction also resets what
-  the session was told with its turns (`engine.reset_turn_context`): the summary need not keep
-  the card list. ⚠️ A smaller window is a cost knob with a price in continuity: at `500k` one
+- **Grok's session files are no record of its context or, after a compaction, of the chat.**
+  `signals.json.contextTokensUsed` is about ten times too low, so the size comes from the wire and is
+  stored by `context_meter`. A compaction rewrites `chat_history.jsonl`, so a compacted session is read
+  from `updates.jsonl` (`grok_history._conversation`), and `forget_grok` reads both. The CLI counts event
+  ids per process, and every turn is a new process, so a compaction's id is `eventId` plus its time
+  (`grok_engine.compaction_id`).
+- **Every engine compacts in place; our handoff digest is for starting over and for engine switches.**
+  Measured on five real Claude compaction points (2026-12-19, not repeated on Codex or Grok): the CLI's
+  summary kept 92% of the facts the next turns needed (75% of what they actually used) against 69% (54%)
+  for the digest, which loses WHY things failed and the operator's own instructions.
+  Eval: `docs/internal/audits/2026-12-19-compaction-vs-rotation/`. A requested digest that cannot be
+  built refuses the reset (`409`); it never resets blank. A compaction also resets what the session was
+  told with its turns (`engine.reset_turn_context`): the summary need not keep the card list.
+- **`/compact` must reach the engine with nothing in front of it.** A context pack or a handoff prepended
+  to it makes it an ordinary message, so both lanes skip them, never steer it into a running turn, and
+  refuse it on a chat with no session.
+- **Early compaction (Claude, Grok) needs growth since the last one.** A window mostly filled by the
+  fixed part would otherwise compact after every answer (`context_meter.early_due`). Also: the queue
+  cannot say "a compaction is pending", because the drain removes the item as it starts it
+  (`_compact_inflight` covers that), and the `/compact` is queued BEFORE the post-turn drain so it runs
+  ahead of a waiting message. Codex compacts by its own threshold and has no growth guard of ours.
+- **The prompt cache lives an hour on a subscription, not five minutes** (measured 2026-12-27: every
+  cache write in the last 400 transcripts used the 1-hour TTL). Take the TTL from the usage
+  (`transcript_stats.cache_ttl_sec`), do not assume it.
+- ⚠️ A smaller window is a cost knob with a price in continuity: at `500k` one
   instance compacted 52 times in 21 days, each time from ~467K to a 12–29K summary, in the
   middle of long turns (median 63 tool calls); it was unset there on 2026-12-11.
 - **A project tab mounts its ProjectView the first time it is opened, not at page load (2026-10-20).** `App.tsx` keeps `mountedIds`; a saved tab never opened since the load renders nothing, an opened one stays mounted (streams, scroll, drafts). A cold load of the operator's 12-tab layout made ~280 requests, every tab fetching chat, sessions, board and health at once. Consequence: anything that must happen for EVERY open project — busy/reply-ready badges, run-end chimes and notifications — belongs to App's global `/api/activity-stream` and the `/api/projects` poll, never to a ProjectView or ChatTab effect, or it silently stops for tabs the operator has not opened yet (`tests/e2e/test_lazy_project_tabs.py` lights up a never-opened tab). A layout restored from the server with a different active tab than localStorage mounts both — harmless, do not "fix" it by delaying the first mount until `/api/ui-state` answers (the visible chat would wait on it).
@@ -227,9 +240,9 @@ Operator runbook → `docs/GROK.md`. Everything below was measured on grok 1.0.4
 - ⚠️ **A session directory proves nothing about which project it belongs to** (spec-096 P8): a turn in project B can create `sessions/<A's encoded cwd>/<id>/` — or copy B's own real session there — and A's list, search and history showed it. The engine records `<DATA>/grok_sessions/<id>` (one `{"cwd"}` line per cwd it started or resumed the session in; the send ledger's write path, written at the handshake) and `grok_history.vouched` lists/searches/reads a session only for one of those cwds; a session older than the record is vouched for by the send ledger. Hidden otherwise (also from `history_messages`: a pre-ledger session with no witness reads as empty). `session_exists` / `session_context` are NOT filtered — the resume decision must not follow a missing witness. The per-cwd window counts vouched sessions only, so planted future-dated ids cannot push real ones out. webapp passes no `data_dir`: the readers resolve it by convention (`_CARDLOOP_DATA_DIR`, else `<repo>/data` == `ctx["DATA"]`); a mismatch fails closed (nothing listed). Residual: a pre-record session id that the ledger knows can still be copied under another group until the engine next resumes it. **Resuming asks the same witness (spec-096 P9):** the Resume action and the run sites use `grok_history.resumable` (on disk AND vouched for this cwd), never bare `session_exists` — the engine binds whatever it resumes, so one resume of a planted id would have vouched for it for good. A stored id nobody vouches for is dropped loudly (`session_dropped` row) and a new session starts; the cost is that a session started outside the cockpit (no binding, no ledger row) cannot be resumed from it.
 - ⚠️ **`grok_jsonl` reads stop at the size measured at open.** The session file is written by the model's shell; a loop appending to it kept an executor thread reading to the CURRENT end forever (tail mode), and the chunked skip of an over-long line chased an unterminated line the same way.
 - **The usage ledger counts every turn the model ran,** not only the clean ones: rpc error, unprompted cancel, `max_tokens`/`refusal`, EOF after work and an operator stop with no response write their row from the generator's `finally` (the response's aggregate when it came, else the per-call `response_completed` sum). A turn that failed before the prompt writes none.
-- ⚠️ **`summary.json`, `signals.json` and `rewind_points.jsonl` sit in the same writable session directory:** usage is built only from the engine's ledger `grok_usage.jsonl` (outside the shell's reach), never from session files; `signals.json` is read only for context numbers.
+- ⚠️ **`summary.json`, `signals.json` and `rewind_points.jsonl` sit in the same writable session directory:** usage is built only from the engine's ledger `grok_usage.jsonl` (outside the shell's reach), never from session files; `signals.json` is read only for the context window, the compaction count and message counts (its context size is wrong, see §Misc).
 - **History row `uuid` is `<sessionId>:<byte offset>`** (no per-row id or timestamp exists); user rows carrying `synthetic_reason` are skipped even if they contain `<user_query>`; session ids are strictly lowercase UUIDs, so the fake ACP server's wrapper must hand out UUIDs for any test that goes through the history reader.
-- **Not inherited, on purpose:** Claude account pinning, ultracode, auto-rotate, the board reconciler and the flat `ctx["sessions"]` map stay `== "claude"`; any fallback that reads `ctx["sessions"]` is Claude-only; the pending rotation summary is consumed only by a Claude run. A refused or failed Grok card ends in **Failed** with the reason in its sidecar (there is no "blocked" column).
+- **Not inherited, on purpose:** Claude account pinning, ultracode, the board reconciler and the flat `ctx["sessions"]` map stay `== "claude"`; any fallback that reads `ctx["sessions"]` is Claude-only; the pending rotation summary is consumed only by a Claude run. A refused or failed Grok card ends in **Failed** with the reason in its sidecar (there is no "blocked" column).
 
 ---
 
