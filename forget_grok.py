@@ -299,10 +299,10 @@ def _dict(value) -> dict:
 
 def _update_ts(row: dict, meta: dict) -> "float | None":
     """Epoch SECONDS of one update (attribution matches a prompt only when it has a time)."""
-    ms, sec = meta.get("agentTimestampMs"), row.get("timestamp")
-    if isinstance(ms, int) and not isinstance(ms, bool):
+    ms, sec = grok_history._int(meta.get("agentTimestampMs")), grok_history._int(row.get("timestamp"))
+    if ms is not None:
         return ms / 1000
-    return float(sec) if isinstance(sec, int) and not isinstance(sec, bool) else None
+    return None if sec is None else float(sec)
 
 
 def _output_text(update: dict) -> str:
