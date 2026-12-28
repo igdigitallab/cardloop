@@ -651,3 +651,73 @@ async def test_a_turn_leaves_its_size_on_the_live_client_for_the_drain(world, mo
     await world.run(client, persistent=True)
     calls = await _drain(world, [_compacting(), _result()], monkeypatch, client._cardloop_context)
     assert calls[1][1]["pre_tokens"] == 42_000
+
+
+# ─────────────────────────────── review findings ─────────────────────────────────────────────
+
+def _summary_line():
+    return UserMessage(content="This session is being continued ...", uuid="summary-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail,item_id", [
+    ([_summary_line(), _result()], "summary-1"),
+    ([_result()], None),
+    ([], None),
+    ([RuntimeError("broke")], None),
+    ([ProcessError("terminated", exit_code=143)], None),
+], ids=["summary", "result", "stream end", "error", "terminated"])
+async def test_a_held_compaction_is_noted_once_with_the_id_it_goes_out_with(world, tail, item_id):
+    events = await world.run(_Client([_compacting(), _boundary("auto", anchor=None), *tail]))
+    assert [(a[1], a[2]["item_id"]) for a in world.noted] == [("claude", item_id)]
+    assert world.noted[0][2] == _one(events, "compact")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True], ids=["fresh", "live"])
+async def test_a_turn_cancelled_while_a_compaction_is_held_still_notes_it(world, persistent):
+    reached = asyncio.Event()
+
+    async def _hang_here(client):
+        reached.set()
+        await asyncio.sleep(30)
+
+    client = _Client([_compacting(), _boundary("auto", anchor=None), _hang_here])
+    task = asyncio.ensure_future(world.run(client, persistent=persistent))
+    await asyncio.wait_for(reached.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(world.noted) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True], ids=["fresh", "live"])
+async def test_a_crashed_cli_ends_a_manual_compaction_without_an_error(world, persistent):
+    world.transcript()
+    client = _Client([_compacting(), ProcessError("boom", exit_code=1)])
+    events = await world.run(client, prompt="/compact", resume=SID, persistent=persistent)
+    assert _types(events) == ["compact_start", "compact_failed", "context", "result"]
+    assert events[1]["cancelled"] is False and events[-1]["context_tokens"] == 29_623
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", [{"parent_tool_use_id": "toolu_1"}, {"agent_id": "a1"}])
+async def test_a_sub_agents_compaction_between_turns_is_ignored(world, monkeypatch, marker):
+    calls = await _drain(world, [
+        _system("status", status="compacting", **marker),
+        _system("status", status=None, compact_result="failed", compact_error="x", **marker),
+        _boundary("auto", **marker)], monkeypatch, _state())
+    assert calls == [] and world.noted == []
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_stop_does_not_mark_a_later_failure_as_cancelled(world):
+    async def _stop(client):
+        await client.interrupt()
+
+    client = _Client([_stop, _result()],
+                     [_compacting(), _status_failed("API Error: 529 overloaded"), _result()])
+    await world.run(client, persistent=True)
+    events = await world.run(client, prompt="/compact", persistent=True)
+    assert _one(events, "compact_failed")["cancelled"] is False

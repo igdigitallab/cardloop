@@ -4544,8 +4544,13 @@ async def run_engine(  # type: ignore[return]
     _held: list = []
 
     def _held_compaction() -> list:
-        """The events of a finished compaction that have not been sent yet."""
-        return [_held.pop(), _meter.event()] if _held else []
+        """The events of a finished compaction that have not been sent yet. The one place a held
+        one is released, so it is noted here: once, and with the id it goes out with."""
+        if not _held:
+            return []
+        event = _held.pop()
+        _note_compaction(ctx, session_key, event)
+        return [event, _meter.event()]
 
     # Shared inner generator: processes SDK messages and yields engine events.
     # Extracted so both the live-client branch and the `async with` branch share
@@ -5025,9 +5030,8 @@ async def run_engine(  # type: ignore[return]
                     _cev = _meter.compaction_done(_compact_event(msg), _facts)
                     print(f"[compact] {session_key}: {_cev['trigger']} "
                           f"{_cev['pre_tokens']} -> {_cev['post_tokens']} tokens")
-                    _note_compaction(ctx, session_key, _cev)
-                    await asyncio.to_thread(_remember_compaction, _data_dir, _meter, _cev)
                     _held.append(_cev)
+                    await asyncio.to_thread(_remember_compaction, _data_dir, _meter, _cev)
                     if _cev["item_id"]:
                         for _ev in _held_compaction():
                             yield _ev
@@ -5160,6 +5164,7 @@ async def run_engine(  # type: ignore[return]
             # The adapter (safe_run / api_project_chat finally) clears running[k] separately;
             # we do it here too as a safety net for ctx-isolated callers.
             _running.pop(session_key, None)
+            _held_compaction()  # a cancelled turn: the compaction still happened
             # spec-071: resume the between-turns drain (skip if the entry was evicted mid-turn).
             _lc_entry = _lc_registry.get(session_key)
             if _lc_entry is not None and _lc_entry.client is live:
@@ -5257,6 +5262,8 @@ async def run_engine(  # type: ignore[return]
                 yield _ev
             if not _swallow:
                 yield {"type": "error", "exc": exc}
+        finally:
+            _held_compaction()  # a cancelled turn: the compaction still happened
 
 
 def _build_ctx(*, web_port: int = None, web_password: str = None) -> dict:
