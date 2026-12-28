@@ -314,3 +314,106 @@ def test_prompt_history_is_swept_even_when_the_session_dir_is_already_gone(env):
     ad.delete(env["ctx"], art)
     assert SENT not in (g1 / "prompt_history.jsonl").read_text()
     assert ad.verify_gone(env["ctx"], art) == []
+
+
+# ------------------------------------------------------------------------------------------
+# spec-102 §5.3.6: a compaction leaves old prompts only in updates.jsonl
+# ------------------------------------------------------------------------------------------
+
+def _update(kind, body, *, n, stream=1):
+    return {"timestamp": 1795000000 + n, "method": "session/update", "params": {
+        "sessionId": S1, "update": {"sessionUpdate": kind, **body},
+        "_meta": {"eventId": f"{S1}-{n % 3}", "agentTimestampMs": 1795000000000 + n * 1000,
+                  "streamStartMs": stream, "promptId": "p"}}}
+
+
+def _write_updates(env, rows) -> Path:
+    path = env["home"] / "sessions" / urllib.parse.quote(CWD, safe="") / S1 / "updates.jsonl"
+    path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+    return path
+
+
+def _text(text):
+    return {"content": {"type": "text", "text": text}}
+
+
+def _old_turns():
+    """A turn that only updates.jsonl still has: its answer streamed in small chunks."""
+    chunks = [_update("agent_message_chunk", _text("LOST-ANSWER "[i:i + 3]), n=10 + i) for i in range(0, 12, 3)]
+    return [
+        _update("user_message_chunk", {**_text("LOST-PROMPT only here"), "_meta": {"promptIndex": 0}}, n=1),
+        *chunks,
+        _update("tool_call", {"toolCallId": "c9", "title": "run_terminal_command",
+                              "rawInput": {"command": "echo LOST-COMMAND"},
+                              "_meta": {"x.ai/tool": {"name": "run_terminal_command"}}}, n=20),
+        _update("tool_call_update", {"toolCallId": "c9", "status": "completed", "content": [
+            {"type": "content", "content": {"type": "text", "text": "LOST-OUTPUT"}}]}, n=21),
+        _update("tool_call_update", {"toolCallId": "r1", "status": "completed",
+                                     "rawOutput": {"type": "x", "raw": "LOST-RAW"}}, n=22),
+        _update("tool_call_update", {"toolCallId": "w1", "status": "completed",
+                                     "rawOutput": {"action": {"query": "LOST-QUERY"}}}, n=23),
+        _update("user_message_chunk", {**_text("harness LOST-EVENT"), "_meta": {"hideFromScrollback": True}}, n=30),
+    ]
+
+
+def test_read_content_finds_what_only_updates_jsonl_holds(env):
+    _write_updates(env, _old_turns())
+    ad = GrokAdapter()
+    items = list(ad.read_content(ad.locate(env["ctx"], env["project"], S1)))
+    by_kind = {}
+    for i in items:
+        by_kind.setdefault(i.kind, []).append(i)
+    prompts = {i.text: i for i in by_kind["prompt"]}
+    assert f"prompt {SENT}" in prompts                       # chat_history is still read
+    lost = prompts["LOST-PROMPT only here"]
+    assert lost.ts == 1795000001.0 and lost.uuid            # a time, and it counts as a turn
+    assert prompts["harness LOST-EVENT"].uuid is None
+    assert any(i.text == "LOST-ANSWER " for i in by_kind["assistant"])      # chunks joined
+    uses = {(i.tool, i.tool_input.get("command") or i.tool_input.get("query")) for i in by_kind["tool_use"]}
+    assert {("Bash", "echo LOST-COMMAND"), ("WebSearch", "LOST-QUERY")} <= uses
+    outputs = " ".join(i.text for i in by_kind["tool_result"])
+    assert "LOST-OUTPUT" in outputs and "LOST-RAW" in outputs
+
+
+def test_read_content_has_no_feed_limits_and_survives_junk(env, monkeypatch):
+    import grok_history
+    monkeypatch.setattr(grok_history, "MAX_READ_BYTES", 100)
+    monkeypatch.setattr(grok_history, "MAX_MESSAGES", 1)
+    rows = [_update("user_message_chunk", _text(f"old prompt {i}"), n=i) for i in range(300)]
+    rows.insert(1, {"params": "junk"})
+    rows.insert(2, _update("tool_call", {"rawInput": {"todos": 5}, "title": "todo_write"}, n=2))
+    rows.insert(3, _update("tool_call_update", {"content": "junk", "rawOutput": 0}, n=3))
+    path = _write_updates(env, rows)
+    path.write_text("not json\n" + path.read_text())
+    ad = GrokAdapter()
+    items = list(ad.read_content(ad.locate(env["ctx"], env["project"], S1)))
+    assert sum(1 for i in items if i.text.startswith("old prompt ")) == 300
+
+
+def test_read_content_does_not_follow_a_symlinked_updates_file(env):
+    path = _write_updates(env, [])
+    outside = env["tmp"] / "outside.jsonl"
+    outside.write_text(json.dumps(_update("user_message_chunk", _text("OUTSIDE-SECRET"), n=1)) + "\n")
+    path.unlink()
+    path.symlink_to(outside)
+    ad = GrokAdapter()
+    items = list(ad.read_content(ad.locate(env["ctx"], env["project"], S1)))
+    assert not any("OUTSIDE-SECRET" in i.text for i in items)
+
+
+def test_a_long_answer_is_handed_over_in_pieces(env, monkeypatch):
+    monkeypatch.setattr(forget_grok, "_ANSWER_CAP", 100)
+    _write_updates(env, [_update("agent_message_chunk", _text("z" * 60), n=i) for i in range(5)])
+    ad = GrokAdapter()
+    pieces = [i.text for i in ad.read_content(ad.locate(env["ctx"], env["project"], S1))
+              if i.kind == "assistant" and i.text.startswith("z")]
+    assert [len(p) for p in pieces] == [120, 120, 60]
+
+
+def test_an_absurd_timestamp_does_not_break_the_read(env):
+    row = _update("user_message_chunk", _text("LOST-ODD"), n=1)
+    row["params"]["_meta"]["agentTimestampMs"] = row["timestamp"] = 10 ** 400
+    _write_updates(env, [row])
+    ad = GrokAdapter()
+    items = list(ad.read_content(ad.locate(env["ctx"], env["project"], S1)))
+    assert next(i for i in items if i.text == "LOST-ODD").ts is None

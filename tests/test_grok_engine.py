@@ -202,7 +202,7 @@ def _fast_timeouts(monkeypatch):
 async def test_text_chunks_stream_as_deltas_then_one_assembled_text(env, capsys):
     events = await env.run()
     assert "unmapped session update" not in capsys.readouterr().out   # thoughts are KNOWN noise
-    assert types(events) == ["text_delta", "text_delta", "text_delta", "text", "result"]
+    assert types(events) == ["text_delta", "text_delta", "text_delta", "context", "text", "context", "result"]
     assert [e["text"] for e in only(events, "text_delta")] == ["Hel", "lo ", "world"]
     assert only(events, "text")[0]["text"] == "Hello world"
     assert "thinking" not in json.dumps(events)  # agent_thought_chunk is dropped like Codex does
@@ -211,7 +211,8 @@ async def test_text_chunks_stream_as_deltas_then_one_assembled_text(env, capsys)
 async def test_text_before_a_tool_is_flushed_as_its_own_text_event(env):
     env.fake("synthetic_tool")
     events = await env.run()
-    assert types(events) == ["text_delta", "text", "tool", "text_delta", "text_delta", "text", "result"]
+    assert [t for t in types(events) if t != "context"] == [
+        "text_delta", "text", "tool", "text_delta", "text_delta", "text", "result"]
     assert only(events, "text")[0]["text"] == "Running it."
     assert only(events, "text")[1]["text"] == "Done: hi"
     tool = only(events, "tool")[0]
@@ -356,7 +357,7 @@ async def test_interrupt_during_the_handshake_ends_cleanly_and_kills_the_group(e
     await asyncio.sleep(0.4)
     await env.ctx["running"]["p:1"].interrupt()
     events = await asyncio.wait_for(task, 5)
-    assert types(events) == ["result"] and events[0]["provider_session_id"] is None
+    assert types(events) == ["context", "result"] and events[-1]["provider_session_id"] is None
     pids = env.dump("pids")
     assert pid_gone(pids["leader"]) and pid_gone(pids["child"])
 
@@ -1367,7 +1368,7 @@ def test_capabilities_exact_and_runtime_conflicts():
     import runtime
     caps = grok_engine.capabilities()
     assert caps == {"chat": True, "board": True, "history": True, "search": True, "usage": True,
-                    "interrupt": True, "multi_agent": True,
+                    "interrupt": True, "multi_agent": True, "compact": True, "early_compact": True,
                     "ask_mode": False, "plan_mode": False, "skills": False, "plugins": False}
     rc = SimpleNamespace(provider="grok", ask_mode=True, plan_mode=True, ultracode=True)
     conflicts = runtime.capability_conflicts(rc, caps)
@@ -1446,7 +1447,7 @@ async def test_every_recorded_fixture_replays_cleanly(env, name, methods):
     finally:
         wd.cancel()
     assert seen and seen[-1]["type"] in ("result", "error"), types(seen)
-    assert set(types(seen)) <= {"text_delta", "text", "tool", "subagent", "result", "error"}
+    assert set(types(seen)) <= {"text_delta", "text", "tool", "subagent", "context", "result", "error"}
     assert "".join(e["text"] for e in only(seen, "text_delta")).strip() == \
            "".join(e["text"] for e in only(seen, "text")).strip()
     for ev in only(seen, "tool"):
@@ -1600,7 +1601,12 @@ async def test_resume_reports_the_window_remembered_from_an_earlier_session(env)
     env.fake("synthetic_resume")
     again = only(await env.run(resume_session_id="sess-abc"), "result")[0]
     assert again["context_window"] == 256000                    # the resume answer carries no `models`
+    grok_engine._window_cache.clear()                           # a restarted cockpit: the reading store answers
+    env.fake("synthetic_resume")
+    cold = only(await env.run(resume_session_id="sess-abc"), "result")[0]
+    assert cold["context_window"] == 256000
     grok_engine._window_cache.clear()
+    (env.data / "context_readings.json").unlink()
     env.fake("synthetic_resume")
     cold = only(await env.run(resume_session_id="sess-abc"), "result")[0]
     assert cold["context_window"] is None                       # unknown stays unknown, never invented

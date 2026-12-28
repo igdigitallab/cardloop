@@ -120,7 +120,8 @@ async def test_history_of_an_active_grok_chat_is_read_from_disk_and_tags_user_ro
     body = await resp.json()
     assert resp.status == 200
     assert {k: v for k, v in body.items() if k != "messages"} == {
-        "session_id": None, "grok_session_id": SID1, "provider": "grok", "context_tokens": 4321,
+        # spec-102: the size no longer comes from signals.json (4321); webapp takes it from context_meter
+        "session_id": None, "grok_session_id": SID1, "provider": "grok", "context_tokens": 0,
         "context_window": 256000, "last_cache_hit_pct": None}
     msgs = body["messages"]
     assert [(m["role"], m["text"]) for m in msgs] == [
