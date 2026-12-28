@@ -3,7 +3,7 @@
 //   cd web && npm test
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { SSE_CATCH_UP_RUN_ID, addQueueItem, isDroppedCatchUp } from './chatEvents'
+import { SSE_CATCH_UP_RUN_ID, addQueueItem, handoffCard, isDroppedCatchUp, isStillQueued, openQueuedTurn } from './chatEvents'
 import { api } from '../api'
 
 test('the catch-up nudge is ignored while this tab streams its own turn', () => {
@@ -49,4 +49,63 @@ test('a history read names the chat on screen', async () => {
     globalThis.fetch = real
   }
   assert.deepEqual(urls, ['/api/projects/p/session-history?chat_id=abcdef', '/api/projects/p/session-history'])
+})
+
+// ── A queued message's own bubble (matched by msg_id) ─────────────────────────
+
+type Row = { id: string; role: string; text: string; msgId?: string; runId?: string; queued?: boolean; streaming?: boolean; tools: unknown[] }
+const row = (id: string, role: string, text: string, over: Partial<Row> = {}): Row =>
+  ({ id, role, text, tools: [], ...over })
+const open = (rows: Row[], run: { msgId?: string; prompt?: string; runId?: string }, placeholder: string | null = null) =>
+  openQueuedTurn(rows, { msgId: 'm2', prompt: 'second', runId: 'r2', ...run }, {
+    ownPlaceholderId: placeholder,
+    close: all => all.map(r => (r.streaming ? { ...r, streaming: false } : r)),
+    answer: () => row('new', 'assistant', '', { streaming: true }),
+  })
+const shape = (rows: Row[] | null) => rows?.map(r => `${r.id}${r.queued ? ' queued' : ''}${r.streaming ? ' open' : ''}`)
+
+test('a message queued mid-turn moves below the rest of that answer, above its own', () => {
+  const rows = [row('u1', 'user', 'first'), row('a1', 'assistant', 'begin'),
+    row('u2', 'user', 'second', { msgId: 'm2', queued: true }), row('a1b', 'assistant', 'rest', { streaming: true })]
+  const out = open(rows, {})
+  assert.deepEqual(shape(out), ['u1', 'a1', 'a1b', 'u2', 'new open'])
+  assert.deepEqual([out![3].runId, out![4].runId], ['r2', 'r2'])
+  // the same run announced again changes nothing
+  assert.equal(open(out!, {}), out)
+})
+
+test('a bubble whose queued mark is already gone is still the same message', () => {
+  const rows = [row('a1', 'assistant', 'done'), row('u2', 'user', 'second', { msgId: 'm2', queued: false })]
+  assert.deepEqual(shape(open(rows, {})), ['a1', 'u2', 'new open'])
+  // an edited queued message: the bubble takes what is really running
+  assert.equal(open(rows, { prompt: 'edited' })![1].text, 'edited')
+})
+
+test('the pair of a direct send stays as it is, and only learns its run', () => {
+  const rows = [row('u2', 'user', 'second', { msgId: 'm2' }), row('p', 'assistant', '', { streaming: true })]
+  assert.deepEqual(shape(open(rows, {}, 'p')), ['u2', 'p open'])
+  assert.deepEqual(shape(open(rows, {})), ['u2', 'p open'])
+})
+
+test('no id, or no such bubble: the caller keeps its text rules', () => {
+  const rows = [row('u1', 'user', 'second', { queued: true })]
+  assert.equal(open(rows, { msgId: undefined }), null)
+  assert.equal(open(rows, { msgId: 'other' }), null)
+})
+
+test('the queued mark follows the message id, and the text only where there is none', () => {
+  const items = [{ id: '1', msg_id: 'm1', text: 'same' }, { id: '2', text: 'bare' }]
+  assert.equal(isStillQueued({ msgId: 'm1', text: 'edited since' }, items), true)
+  assert.equal(isStillQueued({ msgId: 'm9', text: 'same' }, items), false)
+  assert.equal(isStillQueued({ text: 'same' }, items), true)
+  assert.equal(isStillQueued({ msgId: 'm9', text: 'bare' }, items), true)
+})
+
+test('the carried-over summary shows in the chat it was made for', () => {
+  const live = { pending_handoff: 'SUMMARY', pending_handoff_chat_id: 'a' }
+  assert.equal(handoffCard(live, 'a'), 'SUMMARY')
+  assert.equal(handoffCard(live, 'b'), null)
+  assert.equal(handoffCard(live, ''), 'SUMMARY')
+  assert.equal(handoffCard({ pending_handoff: 'OLD' }, 'b'), 'OLD')
+  assert.equal(handoffCard({}, 'b'), null)
 })

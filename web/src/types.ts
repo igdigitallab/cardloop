@@ -873,6 +873,8 @@ export interface ChatMessage {
   /** spec-098 P4: the run a LIVE-rendered row belongs to (its run_start's run_id). A live row has no
    *  transcript uuid until the next history read; "Forget from here" anchors by this instead. */
   runId?: string
+  /** The id this tab gave the send (`msg_id`): a queued message is found by it when it runs. */
+  msgId?: string
   /** History messages only: position in the whole feed (HistoryMessage.idx). */
   idx?: number
   /** Scroll-back rows only: the session the row was read from. */
@@ -924,6 +926,8 @@ export interface ActivityEventRunStart {
   prompt: string
   run_id: string
   chat_id?: string
+  /** The sender's own id of this message (a chat send or a queued one). */
+  msg_id?: string
   /** Seq-tagged since spec (bus reconnect replay) — absent on older server builds. */
   seq?: number
   /** The server already stripped SDK service blocks (_strip_service_blocks) from `prompt` at
@@ -1016,6 +1020,8 @@ export interface LiveTurnSnapshot {
   board_events?: ActivityEventBoard[]
   /** Pending handoff summary from the previous session (if any). */
   pending_handoff?: string | null
+  /** The chat that summary was made for; null when nobody recorded it. */
+  pending_handoff_chat_id?: string | null
   /** The chat_id this live turn belongs to — consumers should compare with their
    *  own effectiveChatId to avoid adopting a foreign chat's in-flight turn. */
   chat_id?: string | null
