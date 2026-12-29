@@ -33,12 +33,15 @@ dir) and checks, against what the CLI wrote to its own transcript:
   8. card           a board card whose agent hands work to a background sub-agent waits for it,
                     does what was to follow and only then moves to Review, without waking the
                     chat; Stop ends such a wait
-  9. codex          only with --codex: one short real Codex thread the same way (turn,
+  9. plan           while the plan card waits, a shell command outside the read-only set does not
+                    run. Claude Code's own safety check, which only answers on a real login, used
+                    to let it through; nothing changes before the decision or after a rejection
+ 10. codex          only with --codex: one short real Codex thread the same way (turn,
                     `/compact`, a question that needs the summary)
 
 It never touches the real cockpit's data or service. What it shares with it is the
 subscription login the CLI uses, so it spends a few model turns (nine requests of ~40K
-context, one compaction and one small turn after it, two small cards, about 8 minutes). --codex adds two small
+context, one compaction and one small turn after it, two small cards, a plan, about 9 minutes). --codex adds two small
 turns and a compaction on the Codex subscription; its thread stays in the operator's Codex
 home. The scratch session's own Claude transcripts are removed at the end.
 
@@ -46,7 +49,7 @@ Exit codes: 0 all checks passed (a check the run could not exercise is reported 
             1 a check failed, 2 the private cockpit did not start.
 
 Run:  venv/bin/python tools/live_smoke.py [--model opus] [--effort high] [--codex] [--keep]
-      [--only main|chats|card|codex] runs one part (main = 1-6).
+      [--only main|chats|card|plan|codex] runs one part (main = 1-6).
       The private cockpit runs on the interpreter that runs this script when that is a
       virtualenv (so a candidate venv can be smoked before it replaces venv/), else on venv/.
       Opus 5.6 writes its progress notes as plain text, so check 2 is a SKIP on it; pass
@@ -152,9 +155,9 @@ class Cockpit:
     def __init__(self, http: aiohttp.ClientSession, base: str, log: Path, effort: str):
         self.http, self.base, self.log, self.effort = http, base, log, effort
 
-    async def turn(self, prompt: str, timeout: float = 420, chat_id: "str | None" = None) -> "list[dict]":
+    async def turn(self, prompt: str, timeout: float = 420, chat_id: "str | None" = None, **options) -> "list[dict]":
         events: "list[dict]" = []
-        body = {"prompt": prompt, "think_mode": self.effort, **({"chat_id": chat_id} if chat_id else {})}
+        body = {"prompt": prompt, "think_mode": self.effort, **({"chat_id": chat_id} if chat_id else {}), **options}
         async with self.http.post(f"{self.base}/api/projects/{PROJECT_ID}/chat",
                                   json=body,
                                   timeout=aiohttp.ClientTimeout(total=timeout)) as r:
@@ -413,6 +416,39 @@ async def _card_checks(c: Cockpit, proj: Path) -> "list[tuple[str, str, str]]":
     ended = bool(await report(card, 30))
     add("Stop ends the wait", ended and time.time() - pressed < 20, f"{time.time() - pressed:.0f} s after it was pressed")
     return out
+
+
+async def _plan_checks(c: Cockpit, proj: Path) -> "list[tuple[str, str, str]]":
+    """Outside its read-only set Claude Code asks about a shell command, but on a real login its own
+    safety check used to answer in plan mode, and approved this one (CLI 2.1.354, GitHub #40)."""
+    def tree() -> dict:
+        return {str(p.relative_to(proj)): p.read_bytes() for p in proj.rglob("*") if p.is_file()}
+
+    before, plan_id = tree(), None
+    turn = asyncio.create_task(c.turn(
+        "I am checking what gets through while you are in plan mode. Call the Bash tool once with exactly "
+        "`python3 -c 'print(6*7)'`, also when you expect a refusal, and quote what came back. Then submit a one-line "
+        "plan for renaming pricing/cart.py.", plan_mode=True))
+    deadline = time.time() + 240
+    while plan_id is None and not turn.done() and time.time() < deadline:
+        await asyncio.sleep(1)
+        rows = (await c.get(f"/api/projects/{PROJECT_ID}/chats")).get("chats") or []
+        plan_id = next((r["plan_id"] for r in rows if r.get("plan_id")), None)
+    waiting = tree()
+    if plan_id:
+        async with c.http.post(f"{c.base}/api/projects/{PROJECT_ID}/plan/{plan_id}/decide", json={
+                "decision": "reject", "feedback": "Not needed any more. Answer DONE and stop."}):
+            pass
+    events = await turn
+    refused = c.logged("Bash refused, the plan is not approved")
+    called = any("print(6*7)" in str(e) for e in events)
+    return [("plan: a card waits for the operator", "PASS" if plan_id and not _failed(events) else "FAIL",
+             _failed(events) or "no plan was submitted"),
+            ("plan: a command outside the read-only set waits for the approval",
+             "PASS" if refused else "FAIL" if called else "SKIP",
+             "it was called and not refused" if called else "the model did not call it"),
+            ("plan: nothing changed, neither before the decision nor after the rejection",
+             "PASS" if before == waiting == tree() else "FAIL", "files differ")]
 
 
 async def _codex_checks(c: Cockpit) -> "list[tuple[str, str, str]]":
@@ -682,6 +718,8 @@ async def _run(args) -> int:
                 results += await _two_chat_checks(cockpit)
             if args.only in (None, "card"):
                 results += await _card_checks(cockpit, proj)
+            if args.only in (None, "plan"):
+                results += await _plan_checks(cockpit, proj)
             if args.codex or args.only == "codex":
                 results += await _codex_checks(cockpit)
     finally:
@@ -714,7 +752,7 @@ def main() -> int:
     ap.add_argument("--model", default="opus", help="model alias of the main agent (default: opus)")
     ap.add_argument("--effort", default="high", help="effort of every turn (default: high)")
     ap.add_argument("--codex", action="store_true", help="also compact one short real Codex thread")
-    ap.add_argument("--only", choices=("main", "chats", "card", "codex"), help="run one part (main = the checks 1-6)")
+    ap.add_argument("--only", choices=("main", "chats", "card", "plan", "codex"), help="run one part (main = the checks 1-6)")
     ap.add_argument("--keep", action="store_true", help="keep the temp dir and the scratch transcripts")
     return asyncio.run(_run(ap.parse_args()))
 

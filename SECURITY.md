@@ -43,6 +43,8 @@ In scope:
 - Path traversal in the file/project APIs.
 - Secret-vault disclosure beyond an authenticated session.
 - Command injection via configurable commands (e.g. `log_cmd`).
+- A change that gets past Plan mode or "Ask me" without the operator's approval (what the two cover and what
+  they do not: [Security model](README.md#security-model)).
 
 Explicitly **out of scope** (these are by-design, documented behaviours, not bugs):
 - An authenticated operator can run arbitrary work and read the decrypted vault — that is the

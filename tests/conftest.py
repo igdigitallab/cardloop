@@ -69,6 +69,16 @@ def _isolate_engine_audit(_suite_audit_dir, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_open_plan(monkeypatch):
+    """An open plan outlives the turn that asked for it, by design, and the tests share their chat ids:
+    a later test's message would have run in plan mode."""
+    webapp = sys.modules.get("webapp")
+    if webapp is not None:
+        monkeypatch.setattr(webapp, "_planning", set())
+        monkeypatch.setattr(webapp, "_plan_words", {})
+
+
+@pytest.fixture(autouse=True)
 def _cold_codex_registry(monkeypatch):
     """The Codex default model comes from the live registry cache (codex_engine.default_model).
     With CODEX_ENABLED=true in the shell, a route test that reaches the real provider_info fills

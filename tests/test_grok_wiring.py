@@ -358,11 +358,19 @@ async def test_queue_drain_clears_the_flags_grok_cannot_honour_loudly(
     """Parity with Codex: a message already accepted is not dropped — the flag is cleared and
     the log names it. (The direct POST refuses instead; see the capability tests below.)"""
     _seed_chat(fake_ctx, provider="grok", grok_session_id="OLD-ID")
-    await _drain(fake_ctx, dict(chat_id=CHAT_ID, project_id=PROJECT_ID, plan_mode=True,
-                                ask_mode=True,
+    await _drain(fake_ctx, dict(chat_id=CHAT_ID, project_id=PROJECT_ID, ask_mode=True,
                                 pinned_runtime={"provider": "grok", "model": "grok-4.7"}))
     assert "clearing the incompatible flag(s)" in capsys.readouterr().out
     assert engines["grok"][0]["plan_mode"] is False
+
+
+@pytest.mark.asyncio
+async def test_queue_drain_refuses_a_plan_where_grok_would_do_the_work(fake_ctx, engines, grok_on):
+    _seed_chat(fake_ctx, provider="grok", grok_session_id="OLD-ID")
+    await _drain(fake_ctx, dict(chat_id=CHAT_ID, project_id=PROJECT_ID, plan_mode=True,
+                                pinned_runtime={"provider": "grok", "model": "grok-4.7"}))
+    assert engines["grok"] == []
+    assert "Plan mode is not available on Grok" in str(_webapp._live_turns[SESSION_KEY]["events"])
 
 
 # ─────────────────── characterization: direct chat POST (run site 2) ──────────

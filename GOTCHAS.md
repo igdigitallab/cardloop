@@ -40,6 +40,62 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
   outranks the settings file — no inline `--settings` needed), but it is NOT consulted for a
   harmless `Bash(echo …)`: the CLI auto-approves commands it classifies as safe before the
   callback. Ask mode therefore gates mutations, not literally every tool call.
+- **⚠️ Plan mode is read-only only because OUR gate says so (GitHub #40).** `permission_mode="plan"` blocks
+  nothing by itself: the CLI runs what it knows to be harmless and asks about the rest, so an Allow from the
+  callback IS the write. The gate allowed "whatever falls through" for months, because the belief that the CLI
+  hard-blocks had been checked without a callback wired. Measured on 2.1.354 and 2.1.358, and what follows from it:
+  (1) **Refuse by default.** A call runs before the approval only when it is on `GATE_READONLY_TOOLS`, is judged
+  harmless by the CLI (`GATE_CLI_JUDGED_TOOLS`), or is an MCP tool its server marks read-only. A CLI bump that
+  brings a harmless new tool shows as "Not run: the operator has not approved the plan yet": name it in the list.
+  (2) **Auto mode's safety check answers for the operator in plan mode by default** (`useAutoModeDuringPlan`), and
+  the callback is never asked. It judges safety, not change: with a project's CLAUDE.md asking for them it let
+  `touch`, `cp` and `echo >>` through. `_compose_settings` switches it off; on a made-up login it is
+  "unavailable" and refuses, so only `tools/live_smoke.py --only plan` can see it come back.
+  (3) **Some calls reach nobody**: EnterWorktree, CronCreate, ScheduleWakeup, SendMessage (another session has full
+  rights), a Write into the agent's memory, `Agent` with `isolation`; in an ask turn also everything of an agent
+  whose file sets `permissionMode: acceptEdits` or `auto` (a plan turn ignores that field). `_make_gate_hook`
+  (gated clients only) sees every call, background sub-agents' included, and trusts the CLI's yes only in the
+  mode the client was connected in (`permission_mode` of the hook input).
+  (4) **Skills and /commands with `allowed-tools`** grant themselves shell commands. The CLI asks before the model
+  loads one, but not when our `skills` option names it (the SDK pre-approves `Skill` for "all" and `Skill(name)` for
+  a list), and not when it is typed: then its `!` lines run while the prompt unfolds, before any tool call, so
+  `_typed_command_refusal` does not let such a turn start. A file answers to its folder, the `name` in it, a
+  subfolder of `commands/`, a plugin's prefix or none, in any case when typed; `_skill_rights` compares them all,
+  and a project file it cannot read exactly may be any skill: the CLI takes any blank character after the dashes and
+  the `name` in every spelling YAML has (`"\x69nit"` is /init, and comes before the built-in one). The look runs on
+  the event loop: a pattern that backtracks over a long line held the whole cockpit for 45 s.
+  In a gated turn the `skills` list keeps only names known to be plain.
+  (5) **The CLI passes its own plan file by itself**, in every account's config dir. Do not add an exception for
+  `~/.claude/plans`: it is the wrong folder for a second subscription and would open the plans of other chats.
+  (6) **The CLI leaves plan mode for good with the approval.** The live client then ran the next "plan" turn with
+  every right and no card; `_retire_plan_client` changes its fingerprint so that the next one connects afresh.
+  A normal message that runs on a plan's client (its agents hold it) retires it too: the next plan would have taken
+  the rights of the work that message had started.
+  (7) **The engine's state is keyed by the project**, and agents of a plan may still be at work behind it. It moves
+  only for a turn that has got the chat's client: a turn told to wait for another chat, a board card (its own
+  client, the project's key) and a `/compact` each opened the gate for them. A normal message does open it.
+  (8) **A plan stays open in its chat until it is approved** or a message says otherwise (`webapp._planning`, saved
+  with the crash state).
+  Whoever queues or starts a turn passes `plan_mode` only when the operator said so; None leaves it to the chat.
+  The cockpit's own turns used to say nothing and got full rights: an agent the plan turn had sent out came back,
+  and the work began without an approval. A message joins a running turn only when both are of one kind; ask the
+  engine which kind that is (`_plan_gate_open`), `_planning` follows with the turn's first event.
+  (9) **A message goes out in the mode its window's toggle shows**, so the toggle must not switch itself off. Two
+  things settle it (`web/src/lib/planToggle.ts`): the choice made in this window for as long as the server does not
+  know it, then the operator's last word on the chat (`webapp._plan_words`: `planning` in `/chats` and the event),
+  which is noted when a message is ACCEPTED, not when it runs. Do not derive it from the queue and `_planning`: a
+  message leaves the queue before its turn begins, one can fail or be deleted, an answer can come late, a phone drops
+  the page and brings the draft back: each of these switched the toggle off under a plan message, which then ran with
+  full rights. The unit test plays random orders of events on three windows; keep it when you touch the rule.
+  (10) Left on purpose: `permissions.allow` of the operator's own settings (a project's own count once its folder is
+  trusted), the project's hooks and `.mcp.json` servers, which start with the first message in every mode (health
+  check `project_settings_untrusted`), WebFetch and WebSearch, the temporary worktree of an agent whose file says
+  `isolation: worktree`, and a typed skill with rights from a subfolder of a trusted project, which our look does
+  not find. A Codex plan runs in Codex's read-only sandbox (checked live: `Read-only file system`, no network).
+  Tests: `tests/test_gated_turns_real_cli.py` plays a scripted model against the REAL CLI in the default suite
+  (`CLAUDE_CLI_PATH=<binary>` runs it on another version), `tests/test_open_plan.py` every way a turn can start.
+  ⚠️ An agent's shell carries `CLAUDE_CODE_CHILD_SESSION`, which makes the CLI trust any folder: probe with a clean
+  environment, and with a trusted folder on purpose.
 - **`allowed_tools=[]` grants EVERY tool, it does not remove them.** The SDK only emits
   `--allowedTools` for a non-empty list, and `allowed_tools` is an auto-approve list, not a
   whitelist anyway. A "no tools" helper built that way got the CLI's full default toolset plus

@@ -227,6 +227,7 @@ def _app(ctx):
     app.router.add_post("/api/projects/{id}/rewind-conversation", _webapp.api_project_rewind_conversation)
     app.router.add_post("/api/projects/{id}/agents/stop", _webapp.api_project_agents_stop)
     app.router.add_get("/api/projects/{id}/chat/queue", _webapp.api_chat_queue_list)
+    app.router.add_post("/api/projects/{id}/chat/queue", _webapp.api_chat_queue_add)
     app.router.add_get("/api/projects/{id}/live", _webapp.api_project_live)
     return app
 

@@ -1207,9 +1207,82 @@ _CRASH_STATE_FLUSH_SEC = float(os.getenv("CRASH_STATE_FLUSH_SEC", "2"))
 _crash_state_dirty: bool = False
 
 
+# Chats that were asked for a plan and have none approved since (`_planning_key`). A turn that does not
+# say how it is meant belongs to that planning: the cockpit's own ones (a finished agent, a usage limit
+# that has reset, Stop agents) and a message that missed the turn it was typed into. With the rights of a
+# normal turn it would carry out what nobody has approved (GitHub #40). Survives a restart.
+_planning: "set[str]" = set()
+
+
+def _planning_key(session_key: str, chat_id: "str | None") -> str:
+    return f"{session_key}\x1f{chat_id or ''}"
+
+
+def _plan_open(session_key: str, chat_id: "str | None") -> bool:
+    return _planning_key(session_key, chat_id) in _planning
+
+
+def _note_planning(session_key: str, chat_id: "str | None", planning: bool) -> None:
+    """Called when a turn that says how it is meant has begun, not when it is sent: a plan message can
+    wait for the chat's agents, whose own news belongs to the work before it."""
+    if planning and _plan_waits(session_key, chat_id) is not False:
+        _plan_goes_on(session_key, chat_id)     # a normal message may have overtaken this one
+    if _plan_open(session_key, chat_id) == planning:
+        return
+    (_planning.add if planning else _planning.discard)(_planning_key(session_key, chat_id))
+    _crash_state_mark_dirty()
+
+
+# The operator's last word on Plan mode in a chat (`_planning_key`), for the toggle of every window
+# (web/src/lib/planToggle.ts): a plan asked for at the desk has to show on the phone, or a hint typed there
+# would be sent as a normal message. It is said when a message is accepted, so it holds while that message
+# waits, starts or fails, and by an approval. What a turn may do is decided by `_planning` alone.
+_plan_words: "dict[str, dict]" = {}
+
+
+def _say_plan(session_key: str, chat_id: "str | None", on: bool, by: str = "") -> None:
+    """`n` orders the words. `said`: the messages and approvals up to this one, which is the last, so that a
+    window can tell whether its own message is among them. A message that names no chat says nothing: a
+    window would take it for its own chat."""
+    if not chat_id:
+        return
+    key = _planning_key(session_key, chat_id)
+    word = {"open": on, "n": max([int(time.time() * 1000), *(w["n"] + 1 for w in _plan_words.values())]),
+            "said": [*(_plan_words.get(key) or {}).get("said", []), by or _uuid.uuid4().hex[:8]][-8:]}
+    _plan_words[key] = word
+    _crash_state_mark_dirty()
+    _bus_publish(session_key, {"kind": "planning", "chat_id": chat_id, **word}, persist=False)
+
+
+def _plan_waits(session_key: str, chat_id: "str | None") -> "bool | None":
+    """What the last message that waits in this chat says about Plan mode; None = none of them does."""
+    said = [it["plan_mode"] for it in _chat_queue_get(session_key)
+            if it.get("chat_id") in (None, chat_id) and it.get("plan_mode") is not None
+            and not _context_meter.is_compact_command(it.get("text"))]
+    return said[-1] if said else None
+
+
+def _plan_goes_on(session_key: str, chat_id: "str | None") -> None:
+    if not (_plan_words.get(_planning_key(session_key, chat_id)) or {}).get("open"):
+        _say_plan(session_key, chat_id, True)
+
+
+def _plan_unsaid(session_key: str, items: list) -> None:
+    """These messages will not run. One of them may have switched Plan mode off while the chat planned."""
+    for chat_id in {it.get("chat_id") for it in items if it.get("plan_mode") is False}:
+        waits = _plan_waits(session_key, chat_id)
+        if waits or (waits is None and _plan_open(session_key, chat_id)):
+            _plan_goes_on(session_key, chat_id)
+
+
 def _crash_state_init(ctx: dict) -> None:
     global _CRASH_STATE_FILE
     _CRASH_STATE_FILE = ctx["DATA"] / "crash-recovery-state.json"
+    # Before the queue runs its first leftover message.
+    saved = _load_crash_state()
+    _planning.update(k for k in saved.get("planning") or [] if isinstance(k, str))
+    _plan_words.update({k: w for k, w in (saved.get("plan_words") or {}).items()
+                        if isinstance(w, dict) and isinstance(w.get("n"), int) and isinstance(w.get("said"), list)})
 
 
 def _crash_state_mark_dirty() -> None:
@@ -1229,6 +1302,8 @@ def _save_crash_state() -> None:
             "last_turn_options": _last_turn_options,
             "plan_pending": _plan_pending_by_session,  # spec-080: sk -> plan_id
             "tool_pending": _tool_pending_by_session,  # spec-082 A: sk -> [decision_id]
+            "planning": sorted(_planning),
+            "plan_words": _plan_words,
         }
         tmp = Path(str(_CRASH_STATE_FILE) + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2, default=str))
@@ -7550,6 +7625,9 @@ def resolve_decision(ctx: "dict | None", decision_id: str, decision: str,
         opts = _last_turn_options.get(session_key)
         if isinstance(opts, dict):
             opts["plan_mode"] = False
+        _note_planning(session_key, record.get("chat_id"), False)
+        if _plan_waits(session_key, record.get("chat_id")) is None:
+            _say_plan(session_key, record.get("chat_id"), False, decision_id)
     fut = _pending_plan_futures.pop(decision_id, None)
     if fut is not None and not fut.done():
         fut.set_result({"decision": decision, "feedback": feedback or ""})
@@ -10886,6 +10964,7 @@ async def _execute_deferred(ctx: dict, record: dict) -> None:
             ephemeral=False,
             entrypoint="deferred",
             chat_id=_def_owner[1],   # the live client is checked against it
+            plan_mode=_plan_open(session_key, record.get("chat_id") or _def_owner[1]),
         ):
             etype = event["type"]
             if etype != "error":
@@ -10946,13 +11025,18 @@ async def _execute_deferred(ctx: dict, record: dict) -> None:
         )
 
     except Exception as e:
-        _live_turn_finish(session_key, "error")
-        _bus_publish(session_key, _live_turn_append(session_key, {"kind": "run_end", "outcome": "fail", "run_id": record["id"], "session_id": locals().get("_def_run_sid"), "provider": "claude"}))  # spec-088: seq-tagged
+        # The client may be held by work that must not be cut off: nothing was sent, the loop tries again
+        # when that is over (_deferred_wait).
+        import engine as _eng
+        _waits = _must_wait(e)
+        _live_turn_finish(session_key, "done" if _waits else "error")
+        _bus_publish(session_key, _live_turn_append(session_key, {"kind": "run_end", "outcome": "requeued" if _waits else "fail", "run_id": record["id"], "session_id": locals().get("_def_run_sid"), "provider": "claude"}))  # spec-088: seq-tagged
         if rec:
-            rec["status"] = "failed"
-            rec["error"] = str(e)[:200]
+            rec.update({"status": "pending", "needs_client": isinstance(e, _eng._GatedTurnPinned)}
+                       if _waits else {"status": "failed"}, error=str(e)[:200])
             _store_deferred(rec)
-        await _notify_operator(ctx, f"[ERROR] Deferred run failed [{record.get('project', '?')}]: {e}")
+        if not _waits:
+            await _notify_operator(ctx, f"[ERROR] Deferred run failed [{record.get('project', '?')}]: {e}")
     finally:
         ctx["running"].pop(session_key, None)
 
@@ -10961,7 +11045,8 @@ def _deferred_wait(ctx: dict, record: dict) -> "str | None":
     """`_live_client_wait` for a deferred run: it resumes a chat's session like any turn."""
     session_key = record["session_key"]
     resume = record.get("resume_session_id") or ctx["sessions"].get(session_key)
-    return _live_client_wait(ctx, session_key, _chat_holding(ctx, resume)[1], resume)
+    return _live_client_wait(ctx, session_key, _chat_holding(ctx, resume)[1], resume,
+                             bool(record.get("needs_client")))
 
 
 async def _deferred_loop(ctx: dict) -> None:
@@ -13012,7 +13097,8 @@ async def api_project_chats_list(req: web.Request) -> web.Response:
         _mirror_active_chat_to_sessions(ctx, project["id"], session_key, chats_data)
     return web.json_response({
         "active": _effective_active_chat(entry),
-        "chats": [_chat_response(chat) for chat in entry["chats"]],
+        "chats": [{**_chat_response(chat), "planning": _plan_words.get(_planning_key(session_key, chat["id"]))}
+                  for chat in entry["chats"]],
     })
 
 
@@ -13441,6 +13527,8 @@ async def api_project_chats_delete(req: web.Request) -> web.Response:
             if (ctx.get("pending_handoff") or {}).pop(session_key, None) is not None:
                 ctx.get("save_handoff", lambda: None)()
         entry["chats"] = [c for c in entry["chats"] if c["id"] != chat_id]
+        _note_planning(session_key, chat_id, False)
+        _plan_words.pop(_planning_key(session_key, chat_id), None)
         if was_active:
             # Fall back to the first remaining chat
             entry["active"] = entry["chats"][0]["id"]
@@ -15662,10 +15750,12 @@ def _chat_queue_enqueue(session_key: str, text: str, chat_id: "str | None" = Non
         item["auto_rotate"] = bool(auto_rotate)
     if early:
         item["early"] = True    # spec-102: a `/compact` the cockpit queued itself
-    if plan_mode:
+    if plan_mode is not None and not _context_meter.is_compact_command(text):
         # spec-080 C3: a queued plan-mode message MUST drain as a plan turn — dropping the
-        # flag here would silently execute it full-auto without the approval gate.
-        item["plan_mode"] = True
+        # flag here would silently execute it full-auto without the approval gate. None = the
+        # sender does not say: the drain goes by what the chat is doing (`_planning`). A `/compact`
+        # has no say in it.
+        item["plan_mode"] = bool(plan_mode)
     if ask_mode is not None:
         # spec-082 A: same reasoning as plan_mode — but ask mode is ALSO inherited from the
         # session's last turn on drain (see _chat_queue_drain), because ask is a standing
@@ -15709,12 +15799,14 @@ def _chat_queue_pop(session_key: str) -> "dict | None":
     return item
 
 
-def _live_client_wait(ctx: dict, session_key: str, chat_id: "str | None",
-                      resume: "str | None") -> "str | None":
+def _live_client_wait(ctx: dict, session_key: str, chat_id: "str | None", resume: "str | None",
+                      needs_client: bool = False) -> "str | None":
     """Why a Claude turn of this chat cannot start yet, or None. A project has one live client and
     a client is one conversation: while it is at work for another one (agents, workflows, monitors,
     or the model's own answer to one that finished) the turn waits
-    (engine._get_or_create_live_client refuses it otherwise)."""
+    (engine._get_or_create_live_client refuses it otherwise). `needs_client`: the engine has refused
+    this very turn while tasks of its own chat were at work, because a plan or ask turn cannot run on a
+    client connected without its approval hook."""
     entry = (ctx.get("live_clients") or {}).get(session_key)
     if entry is None:
         return None
@@ -15722,8 +15814,11 @@ def _live_client_wait(ctx: dict, session_key: str, chat_id: "str | None",
     if not n and not _on_own_turn(entry):
         return None
     import engine as _eng   # late: the one rule of whose conversation a client holds
-    if _eng._live_client_gone(entry) or _eng._other_conversation(entry, chat_id, resume) is None:
+    if _eng._live_client_gone(entry):
         return None
+    if _eng._other_conversation(entry, chat_id, resume) is None:
+        return (f"Waiting for {n} background task{'' if n == 1 else 's'}: this turn needs a new client"
+                if n and needs_client else None)
     held = getattr(entry, "chat_id", "")
     name = _chat_name(ctx, held)
     whose = ("this chat's other session" if held and held == chat_id
@@ -15750,12 +15845,9 @@ def _chat_name(ctx: dict, chat_id: "str | None") -> "str | None":
 
 
 def _queued_wait(ctx: dict, session_key: str, item: dict) -> "str | None":
-    """Why a queued item cannot run yet, resolved the way the drain will resolve it:
-    `_live_client_wait`, or the tasks the engine has refused this very turn for (`needs_client`: a
-    plan or ask turn cannot run on a client connected without its approval hook)."""
+    """`_live_client_wait` for a queued item, resolved the way the drain will resolve it."""
     entry = (ctx.get("live_clients") or {}).get(session_key)
-    tasks = len(_client_tasks(session_key, entry)) if entry is not None else 0
-    if entry is None or not (tasks or _on_own_turn(entry)):
+    if entry is None or not (_client_tasks(session_key, entry) or _on_own_turn(entry)):
         return None
     entry = _load_chats(ctx).get(item.get("project_id")) or {}
     chat = _find_chat(entry, item.get("chat_id"))
@@ -15763,10 +15855,7 @@ def _queued_wait(ctx: dict, session_key: str, item: dict) -> "str | None":
         return None     # no such chat: the drain says so
     if ((item.get("runtime") or {}).get("provider") or _chat_provider(chat)) != "claude":
         return None
-    why = _live_client_wait(ctx, session_key, chat["id"], chat.get("session_id"))
-    if not why and tasks and item.get("needs_client"):
-        why = f"Waiting for {tasks} background task{'' if tasks == 1 else 's'}: this turn needs a new client"
-    return why
+    return _live_client_wait(ctx, session_key, chat["id"], chat.get("session_id"), bool(item.get("needs_client")))
 
 
 def _chat_queue_pop_ready(session_key: str, ctx: "dict | None" = None) -> "dict | None":
@@ -15831,6 +15920,7 @@ def _chat_queue_take(session_key: str, chat_id: "str | None") -> list:
         else:
             _CHAT_QUEUE.pop(session_key, None)
         _chat_queue_flush()
+        _plan_unsaid(session_key, taken)
     return taken
 
 
@@ -15855,6 +15945,7 @@ def _chat_queue_delete(session_key: str, msg_id: str) -> bool:
             if not lst:
                 _CHAT_QUEUE.pop(session_key, None)
             _chat_queue_flush()
+            _plan_unsaid(session_key, [item])
             return True
     return False
 
@@ -16115,6 +16206,8 @@ async def api_chat_queue_add(req: web.Request) -> web.Response:
                                pinned_runtime=_pinned_rt)
     if item is None:
         return web.json_response({"error": "queue full"}, status=429)
+    if item.get("plan_mode") is not None:
+        _say_plan(session_key, _q_chat_id, item["plan_mode"], item["id"])
     return web.json_response({"item": item}, status=201)
 
 
@@ -16153,7 +16246,8 @@ def _not_for_own_turn(ctx, session_key: str, entry, chat_id: "str | None") -> "s
 
 
 async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str | None",
-                              msg_id: str = "", own_turn: bool = True) -> bool:
+                              msg_id: str = "", own_turn: bool = True,
+                              plan: "bool | None" = None, ask: "bool | None" = None) -> bool:
     """spec-086: inject `prompt` into the in-flight turn (CLI steering). Returns True on inject.
 
     The bundled CLI queues stdin user messages and weaves them into the running turn between
@@ -16172,6 +16266,10 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
 
     `own_turn`: also into a turn the CLI started itself (a finished background task woke the
     model). Such a turn can last for hours, and the operator would talk to nobody until its end.
+
+    `plan`, `ask`: the toggles it was sent with (None = not said). It joins only a turn of its own kind.
+    A normal turn would carry out with every right what it was to plan, and a planning one would refuse
+    what it was to do.
     """
     if not STEER_MID_TURN:
         _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id, why="disabled")
@@ -16206,6 +16304,14 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
     if not into_own and turn_chat and chat_id and turn_chat != chat_id:
         _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id,
                     why="chat_mismatch", turn_chat=turn_chat)
+        return False
+    import engine as _eng
+    # The engine's word on the turn in flight: the chat's own (`_planning`) follows with its first event.
+    if plan is not None and plan == _eng._plan_gate_open(session_key):
+        _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id, why="plan_mode")
+        return False
+    if ask and session_key not in _eng._ask_turn_chat:
+        _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id, why="ask_mode")
         return False
     try:
         await run_client.query(prompt)
@@ -16282,9 +16388,13 @@ async def api_chat_steer(req: web.Request) -> web.Response:
     if _s_chat_id and not _valid_chat_id(_s_chat_id):
         return web.json_response({"error": "invalid chat_id"}, status=400)
     _s_msg_id = str(body.get("msg_id") or "")[:64]
+    # The toggles it was sent with; None = the window does not say.
+    _s_plan, _s_ask = (body[k] if isinstance(body.get(k), bool) else None for k in ("plan_mode", "ask_mode"))
     session_key = (project.get("session_key") or project.get("tg_thread", ""))
     _chat_trace(session_key, "recv", msg_id=_s_msg_id, chat_id=_s_chat_id, text=text,
                 via="POST /chat/steer", project=project["id"])
+    if _s_plan is not None and not _context_meter.is_compact_command(text):
+        _say_plan(session_key, _s_chat_id, _s_plan, _s_msg_id)
 
     if bool(body.get("urgent")):
         # spec-089 §5a: resolve exactly like /chat/stop, interrupt, and record the SAME
@@ -16306,7 +16416,7 @@ async def api_chat_steer(req: web.Request) -> web.Response:
         _s_opts = _last_turn_options.get(session_key) or {}
         _s_item = _chat_queue_enqueue(session_key, text, _s_chat_id, project["id"],
                                       effort=_s_opts.get("effort"), ultracode=_s_opts.get("ultracode"),
-                                      msg_id=_s_msg_id, front=True)
+                                      plan_mode=_s_plan, ask_mode=_s_ask, msg_id=_s_msg_id, front=True)
         if _s_item is None:
             _chat_trace(session_key, "queue_full", msg_id=_s_msg_id, chat_id=_s_chat_id,
                         text=text, limit=_CHAT_QUEUE_MAX, urgent=True)
@@ -16325,9 +16435,10 @@ async def api_chat_steer(req: web.Request) -> web.Response:
             status=201,
         )
 
-    if await _try_steer_mid_turn(ctx, session_key, text, _s_chat_id, msg_id=_s_msg_id):
+    if await _try_steer_mid_turn(ctx, session_key, text, _s_chat_id, msg_id=_s_msg_id, plan=_s_plan, ask=_s_ask):
         return web.json_response({"steered": True})
-    item = _chat_queue_enqueue(session_key, text, _s_chat_id, project["id"], msg_id=_s_msg_id)
+    item = _chat_queue_enqueue(session_key, text, _s_chat_id, project["id"], plan_mode=_s_plan,
+                               ask_mode=_s_ask, msg_id=_s_msg_id)
     if item is None:
         _chat_trace(session_key, "queue_full", msg_id=_s_msg_id, chat_id=_s_chat_id, text=text,
                     limit=_CHAT_QUEUE_MAX)
@@ -16546,10 +16657,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         _q_ultracode = item.get("ultracode")
         if _q_ultracode is None:
             _q_ultracode = bool(_lto.get("ultracode"))
-        # spec-080 C3: plan_mode comes ONLY from the item itself — deliberately NOT inherited
-        # from _last_turn_options. Synthetic auto-continue wakes and stray queued messages
-        # must never silently re-enter plan mode (an unattended ExitPlanMode would park a
-        # card nobody is watching and burn the auto-continue budget).
+        # Settled below, once it is known which chat this is.
         _q_plan_mode = bool(item.get("plan_mode"))
         # spec-082 A: ask mode DOES inherit from the session's last turn (unlike plan mode).
         # Dropping it would run the drained/auto-continue turn under bypassPermissions — i.e.
@@ -16679,6 +16787,18 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             spec = providers.get(provider)
         except KeyError as _unk:
             raise _QueueRunRefused(_unk.args[0] if _unk.args else f"unknown provider {provider!r}") from None
+        # A message that says how it is meant settles it for its chat; any other turn is still part of
+        # the planning while a plan is open there. The card it may end on is the point, unattended or not.
+        _q_said = None if _q_compact else item.get("plan_mode")     # a `/compact` has no say in it
+        _q_plan_mode = _plan_open(session_key, _resolved_chat_id) if _q_said is None else bool(_q_said)
+        if (_q_said is None and not spec.capabilities().get("plan_mode")
+                and not prompt.startswith((_BG_CONTINUE_PREFIX, _AGENT_STOP_PREFIX))):
+            _q_plan_mode = False    # as in the direct POST; what the plan itself has started stays with it
+        if _q_plan_mode and _q_said is None:
+            print(f"[plan] {session_key}: no plan of this chat is approved yet, the turn stays in plan mode")
+        _q_ask_said = _q_ask_mode       # what a message put back takes along: the plan may be approved by then
+        _q_ask_mode = _q_ask_mode and not _q_plan_mode
+        _q_noted = _q_said is None
         if _q_compact:
             # A chat that is gone must not fall back to the flat map: that is ANOTHER chat's session.
             _no = (_no_compaction_session() if _q_chat_id and _project_id and not _chat_seen
@@ -16742,8 +16862,8 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             if _bk_err:
                 _parked = _chat_queue_enqueue(
                     session_key, item.get("text") or "", _resolved_chat_id, _project_id,
-                    effort=_q_effort, ultracode=_q_ultracode, plan_mode=_q_plan_mode,
-                    ask_mode=_q_ask_mode, auto_rotate=item.get("auto_rotate"),
+                    effort=_q_effort, ultracode=_q_ultracode, plan_mode=_q_said,
+                    ask_mode=_q_ask_said, auto_rotate=item.get("auto_rotate"),
                     early=bool(item.get("early")), msg_id=item.get("msg_id") or "", front=True,
                     pinned_runtime=_runtime_pin(provider, model, _q_account, _q_backend, _q_codex_account),
                 )
@@ -16802,6 +16922,10 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         except Exception as _cap_exc:  # a malformed record must never strand the queue
             print(f"[chat_queue] {session_key}: capability check skipped ({_cap_exc!r})")
             _q_conflicts = []
+        if any("plan_mode" in c for c in _q_conflicts):
+            # Not cleared like the others: what was asked for is a plan, and this would do the work.
+            raise _QueueRunRefused(f"Plan mode is not available on {spec.label}, so the message was not run. "
+                                   "Turn Plan mode off and send it again.")
         if _q_conflicts:
             print(f"[chat_queue] {session_key}: {'; '.join(_q_conflicts)} — clearing the "
                   f"incompatible flag(s) for this drained turn")
@@ -16809,8 +16933,6 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
                         provider=provider, conflicts=_q_conflicts)
             if any("ask_mode" in c for c in _q_conflicts):
                 _q_ask_mode = False
-            if any("plan_mode" in c for c in _q_conflicts):
-                _q_plan_mode = False
             if any("multi-agent" in c or "ultracode" in c for c in _q_conflicts):
                 _q_ultracode = False
         run_engine = spec.engine(ctx)
@@ -16926,6 +17048,9 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             etype = event["type"]
             if etype == "error" and _must_wait(event.get("exc")):
                 raise event["exc"]      # nothing was sent: the message goes back to the queue
+            if not _q_noted and etype != "error":
+                _q_noted = True
+                _note_planning(session_key, _resolved_chat_id, _q_plan_mode)
             if spec.is_default and etype != "error":
                 _claim_live_client(session_key, _project_id, _resolved_chat_id)
             if (_q_early and etype in ("compact_start", "compact", "compact_failed")
@@ -17739,11 +17864,15 @@ async def api_project_chat(req: web.Request) -> web.Response:
 
     # spec-080: cockpit plan mode (per-chat toggle). The turn connects in the CLI's native
     # plan mode (read-only + plan workflow) and ExitPlanMode parks an Approve/Reject card.
-    _plan_mode = bool(body.get("plan_mode"))
+    # A request that does not say (a button's own prompt, another program) is settled below; a
+    # `/compact` has no say in it.
+    _plan_said = (body["plan_mode"] if isinstance(body.get("plan_mode"), bool)
+                  and not _context_meter.is_compact_command(prompt) else None)
+    _plan_mode = bool(_plan_said)
 
     # spec-082 A: ask mode (per-chat toggle, default OFF). Every non-read-only tool call parks
     # an Allow / Always-allow / Deny card. Plan wins when both are set (engine mirrors this).
-    _ask_mode = bool(body.get("ask_mode")) and not _plan_mode
+    _ask_said = _ask_mode = bool(body.get("ask_mode")) and not _plan_mode
 
     # Spec-037: optional chat_id to target a specific chat tab (falls back to active chat).
     _req_chat_id: "str | None" = (body.get("chat_id") or "").strip() or None
@@ -17794,6 +17923,11 @@ async def api_project_chat(req: web.Request) -> web.Response:
         return web.json_response({"error": _chat_provider_refusal(_provider_lookup)}, status=400)
     _provider_for_run = _provider_lookup.value
     _spec = providers.get(_provider_for_run)
+    if _plan_said is None and _spec.capabilities().get("plan_mode"):
+        # It goes on with what the chat is doing. (On an engine without plan mode there is nothing to go on
+        # with: the chat was moved there, and the plan belongs to the engine it left.)
+        _plan_mode = _plan_open(session_key, (_run_chat or {}).get("id") or _req_chat_id)
+        _ask_mode = _ask_mode and not _plan_mode
     # spec-095 D5: before the message can be run OR queued — a queue item pins this provider,
     # and the drain would only refuse it later.
     _refusal = _provider_gate_refusal(project, _provider_for_run)
@@ -17884,6 +18018,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
     if _provider_for_run == "claude" and _effort_override == "ultra":
         _effort_override = None
     run_engine = _spec.engine(ctx)
+    if _plan_said is not None:
+        _say_plan(session_key, (_run_chat or {}).get("id") or _req_chat_id, _plan_said, _msg_id)
 
     # Lock check (SYNCHRONOUSLY — before first await, against race)
     # Spec-041 A3: enqueue on busy instead of returning an error — backend drains it.
@@ -17915,8 +18051,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
             return not other or not _req_chat_id or other == _req_chat_id
 
         _is_dup = (prompt == _running_prompt and _same_chat(_running_turn.get("chat_id"))) or any(
-            it.get("text") == prompt and _same_chat(it.get("chat_id"))
-            for it in _chat_queue_get(session_key)
+            it.get("text") == prompt and _same_chat(it.get("chat_id")) and it.get("plan_mode") in (None, _plan_said)
+            for it in _chat_queue_get(session_key)      # sent again to have it planned is no double tap
         )
         if _is_dup:
             # This DROPS the message — it is neither run nor queued. It exists to absorb a
@@ -17933,7 +18069,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # parking until turn end. Falls through to the queue on any non-steerable lane.
         # A plan or ask message needs a turn with its approval hook, not one that runs already.
         if await _try_steer_mid_turn(ctx, session_key, prompt, _req_chat_id, msg_id=_msg_id,
-                                     own_turn=not (_plan_mode or _ask_mode)):
+                                     own_turn=not (_plan_mode or _ask_mode), plan=_plan_said, ask=_ask_mode):
             payload = json.dumps({"type": "steered"}, ensure_ascii=False)
             await resp.write(f"data: {payload}\n\n".encode())
             return resp
@@ -17944,8 +18080,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # cannot silently re-route it at drain time.
         item = _chat_queue_enqueue(session_key, prompt, _req_chat_id, project["id"],
                                    effort=_effort_override, ultracode=_ultracode,
-                                   auto_rotate=_auto_rotate, plan_mode=_plan_mode,
-                                   ask_mode=_ask_mode, msg_id=_msg_id,
+                                   auto_rotate=_auto_rotate, plan_mode=_plan_said,
+                                   ask_mode=_ask_said, msg_id=_msg_id,
                                    pinned_runtime=_runtime_pin(_provider_for_run, model, _run_account,
                                                                _run_backend, _run_codex_account))
         if item is None:
@@ -17967,7 +18103,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # children finish and the client can reconnect.
     _live_entry = (ctx.get("live_clients") or {}).get(session_key)
     _n_children = len(_client_tasks(session_key, _live_entry)) if _live_entry is not None else 0
-    if (_plan_mode or _ask_mode) and _n_children:
+    if (_plan_mode or _ask_mode) and _n_children and (
+            getattr(_live_entry, "gate", "") != ("plan" if _plan_mode else "default")):
         resp = web.StreamResponse(
             status=200,
             headers={"Content-Type": "text/event-stream",
@@ -17978,8 +18115,8 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # spec-092 item 3: pin the runtime already resolved above.
         item = _chat_queue_enqueue(session_key, prompt, _req_chat_id, project["id"],
                                    effort=_effort_override, ultracode=_ultracode,
-                                   auto_rotate=_auto_rotate, plan_mode=_plan_mode,
-                                   ask_mode=_ask_mode, msg_id=_msg_id,
+                                   auto_rotate=_auto_rotate, plan_mode=_plan_said,
+                                   ask_mode=_ask_said, msg_id=_msg_id,
                                    pinned_runtime=_runtime_pin(_provider_for_run, model, _run_account,
                                                                _run_backend, _run_codex_account))
         payload = json.dumps({
@@ -18007,13 +18144,13 @@ async def api_project_chat(req: web.Request) -> web.Response:
         )
         await resp.prepare(req)
         if any(it.get("text") == prompt and it.get("chat_id") == _run_chat["id"]
-               for it in _chat_queue_get(session_key)):
+               and it.get("plan_mode") in (None, _plan_said) for it in _chat_queue_get(session_key)):
             payload = {"type": "queued", "duplicate": True}
         else:
             item = _chat_queue_enqueue(session_key, prompt, _run_chat["id"], project["id"],
                                        effort=_effort_override, ultracode=_ultracode,
-                                       auto_rotate=_auto_rotate, plan_mode=_plan_mode,
-                                       ask_mode=_ask_mode, msg_id=_msg_id,
+                                       auto_rotate=_auto_rotate, plan_mode=_plan_said,
+                                       ask_mode=_ask_said, msg_id=_msg_id,
                                        pinned_runtime=_runtime_pin(_provider_for_run, model, _run_account,
                                                                    _run_backend, _run_codex_account))
             _chat_trace(session_key, "queue", msg_id=_msg_id, chat_id=_run_chat["id"], text=prompt,
@@ -18293,6 +18430,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
         # froze, and the answer "appeared" only on the next send). Pump the generator via a
         # task so quiet gaps emit `: ping` comment frames WITHOUT ever cancelling the engine.
         _engine_iter = _engine_gen.__aiter__()
+        _plan_noted = _plan_said is None or _refused is not None
         while True:
             if _next_task is None:
                 _next_task = asyncio.ensure_future(_engine_iter.__anext__())
@@ -18317,7 +18455,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
                 _requeued = _chat_queue_enqueue(
                     session_key, prompt, _active_chat_id_for_run or _req_chat_id, project["id"],
                     effort=_effort_override, ultracode=_ultracode, auto_rotate=_auto_rotate,
-                    plan_mode=_plan_mode, ask_mode=_ask_mode, msg_id=_msg_id, front=True,
+                    plan_mode=_plan_said, ask_mode=_ask_said, msg_id=_msg_id, front=True,
                     pinned_runtime=_runtime_pin(_provider_for_run, model, _run_account,
                                                 _run_backend, _run_codex_account))
                 if _requeued is not None:
@@ -18327,6 +18465,9 @@ async def api_project_chat(req: web.Request) -> web.Response:
                     await _send({"type": "queued", "item": _requeued})
                     _refused = event["exc"]
                     break
+            if not _plan_noted and etype != "error":
+                _plan_noted = True
+                _note_planning(session_key, _active_chat_id_for_run, _plan_mode)
             if _spec.is_default and etype != "error":
                 _claim_live_client(session_key, project["id"], _active_chat_id_for_run)
             # Spec-035 + bug-A fix: buffer every event in the live turn ring.

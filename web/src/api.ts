@@ -713,7 +713,10 @@ export const api = {
   // spec-089 §5: `urgent` interrupts the running turn (like Stop) and enqueues at the HEAD
   // of the queue instead — for local CLI commands (/goal, /clear, ...) that only take effect
   // at a turn boundary. Response then carries `urgent`/`interrupted`.
-  chatSteer: (id: string, text: string, chatId?: string, msgId?: string, urgent?: boolean) =>
+  // `mode` = the toggles. A message joins only a turn of its own kind (planning, asking, normal);
+  // otherwise it becomes a turn of its own, in the mode it was sent in.
+  chatSteer: (id: string, text: string, chatId?: string, msgId?: string, urgent?: boolean,
+              mode?: { plan_mode: boolean; ask_mode: boolean }) =>
     apiFetch<{
       steered: boolean;
       item?: { id: string; text: string; created_at: number };
@@ -729,6 +732,7 @@ export const api = {
           ...(chatId ? { chat_id: chatId } : {}),
           ...(msgId ? { msg_id: msgId } : {}),
           ...(urgent ? { urgent: true } : {}),
+          ...mode,
         }),
       }
     ),

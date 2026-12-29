@@ -26,6 +26,7 @@ import {
   EMPTY_CHAT_CONTEXT, chatContextReducer, earlyCompactKey, earlyCompactToMigrate, pickReading, sinceLastAnswer,
 } from '../lib/chatContext'
 import { addQueueItem, handoffCard, isDroppedCatchUp, isStillQueued, openQueuedTurn, queueAfterStop } from '../lib/chatEvents'
+import { planToggles, type PlanWord } from '../lib/planToggle'
 import {
   compactingLabel, compactionElapsedSec, inCompactTurn, isCompactCommand, isCompactionEvent, lastAnswerIndex,
   mergeCompactRows, placeCompactRow, windowStartTs, type ActiveCompaction,
@@ -1601,12 +1602,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     return false
   })
   // spec-080: Plan mode — per-chat toggle, persisted in localStorage (mirrors ultracode).
-  const [planMode, setPlanMode] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(planModeStorageKey(projectId, effectiveChatId || undefined)) === '1'
-    } catch { /* localStorage unavailable */ }
-    return false
-  })
+  const planKey = planModeStorageKey(projectId, effectiveChatId || undefined)
+  const [planMode, setPlanMode] = useState<boolean>(() => planToggles.shown(planKey))
   // spec-082 A: Ask mode — per-chat toggle, default OFF (board/card runs stay full-auto).
   const [askMode, setAskMode] = useState<boolean>(() => {
     try {
@@ -1848,14 +1845,23 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     try { localStorage.setItem(ultracodeStorageKey(projectId, effectiveChatId || undefined), v ? '1' : '0') } catch { /* ignore */ }
   }, [projectId, effectiveChatId])
 
-  // spec-080: re-load planMode from localStorage on project/chat switch (per-chat key)
+  // spec-080: what the toggle shows is settled in lib/planToggle, for every chat its own.
+  const showPlan = useCallback(() => setPlanMode(planToggles.shown(planKey)), [planKey])
+  useEffect(showPlan, [showPlan])
+  const writing = useRef(false)
+  writing.current = !!input.trim() || attachments.length > 0
+  // The word may concern any chat of the project: the one opened next shows it before it has asked.
+  const hearPlan = useCallback((chatId: string, word: PlanWord) => {
+    const inView = chatId === effectiveChatIdRef.current
+    let draft = inView && writing.current
+    try { draft ||= !!localStorage.getItem(draftStorageKey(projectId, chatId)) } catch { /* storage unavailable */ }
+    const key = planModeStorageKey(projectId, chatId)
+    planToggles.heard(key, word, draft)
+    if (inView) setPlanMode(planToggles.shown(key))
+  }, [projectId])
   useEffect(() => {
-    try {
-      setPlanMode(localStorage.getItem(planModeStorageKey(projectId, effectiveChatId || undefined)) === '1')
-      return
-    } catch { /* localStorage unavailable */ }
-    setPlanMode(false)
-  }, [projectId, effectiveChatId])
+    for (const chat of chats) if (chat.planning) hearPlan(chat.id, chat.planning)
+  }, [chats, hearPlan])
 
   // spec-082 A: re-load askMode from localStorage on project/chat switch (per-chat key)
   useEffect(() => {
@@ -1898,11 +1904,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     }
   }, [projectId, effectiveChatId])
 
-  // spec-080: persist planMode toggle (per-chat key)
   const handlePlanModeChange = useCallback((v: boolean) => {
-    setPlanMode(v)
-    try { localStorage.setItem(planModeStorageKey(projectId, effectiveChatId || undefined), v ? '1' : '0') } catch { /* ignore */ }
-  }, [projectId, effectiveChatId])
+    planToggles.clicked(planKey, v)
+    showPlan()
+  }, [planKey, showPlan])
 
   // T2: auto-grow the composer textarea with content, capped at 6 rows (~150px).
   useEffect(() => {
@@ -2038,9 +2043,16 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   // spec-080 (+ spec-082 A): reload-durability for the approval cards — the active chat's
   // plan_id / decision_id pointers (chats.json) survive reloads; re-fetch the record and
   // re-pin the card. One /chats read serves both pointers.
+  const cardsAnnounced = useRef(0)
   const refreshPlanPrompt = useCallback(async () => {
     try {
-      const data = await api.chats(projectId)
+      let data, announced
+      do {
+        announced = cardsAnnounced.current
+        data = await api.chats(projectId)
+      } while (cardsAnnounced.current !== announced)      // the answer may be older than the card, and would take it away
+      for (const chat of data.chats) if (chat.planning) hearPlan(chat.id, chat.planning)
+      if (effectiveChatIdRef.current !== effectiveChatId) return    // the chat in view asks for itself
       const chats = (data?.chats || []) as unknown as Array<Record<string, unknown>>
       const activeId = effectiveChatId || (data?.active as string | undefined)
       const mine = chats.find(c => c['id'] === activeId)
@@ -2049,7 +2061,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         setToolPrompt(null)
       } else {
         api.decisionGet(projectId, decisionId).then(rec => {
-          setToolPrompt(rec && rec.status === 'awaiting_approval'
+          if (effectiveChatIdRef.current === effectiveChatId) setToolPrompt(rec && rec.status === 'awaiting_approval'
             ? { decisionId, chatId: (rec.chat_id as string | null) ?? null,
                 toolName: String(rec.tool_name || 'Tool'),
                 preview: String(rec.tool_preview || '') }
@@ -2059,6 +2071,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       const planId = mine ? (mine['plan_id'] as string | undefined) : undefined
       if (!planId) { setPlanPrompt(null); return }
       const rec = await api.planGet(projectId, planId)
+      if (effectiveChatIdRef.current !== effectiveChatId) return
       if (rec && rec.status === 'awaiting_approval') {
         setPlanPrompt({ planId, chatId: (rec.chat_id as string | null) ?? null,
                         planText: String(rec.plan_text || ''),
@@ -2069,7 +2082,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     } catch {
       // Non-fatal — the live bus event still drives the card.
     }
-  }, [projectId, effectiveChatId])
+  }, [projectId, effectiveChatId, hearPlan])
 
   useEffect(() => { refreshPlanPrompt() }, [refreshPlanPrompt])
 
@@ -2721,6 +2734,10 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // Liveness stamp for the stream-death repair in the /live poll. Stamped before every
     // filter below, so even an event this tab discards still proves the stream is alive.
     lastBusEventAtRef.current = Date.now()
+    if (evt.kind === 'planning') {      // Plan mode on or off, said on some device about some chat
+      if (evt.chat_id) hearPlan(evt.chat_id, evt)
+      return
+    }
     // Multichat isolation: if the event carries a chat_id and it does not match this
     // tab's active chat, discard it. board_event is project-scoped and must pass through.
     // monitor events are also project-scoped. Events without chat_id (card/TG runs, old
@@ -3064,6 +3081,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     } else if (evt.kind === 'plan_ready') {
       // spec-080: a plan awaits approval. The bus preview is bounded — fetch the full
       // record so the card shows the complete plan body.
+      cardsAnnounced.current++
       {
         const e = evt as unknown as { plan_id: string; chat_id?: string | null; plan_text_preview?: string }
         if (!e.chat_id || !effectiveChatId || e.chat_id === effectiveChatId) {
@@ -3084,6 +3102,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     } else if (evt.kind === 'tool_ready') {
       // spec-082 A: one tool call awaits allow/deny. The bus event already carries the full
       // (capped) preview — no follow-up fetch needed.
+      cardsAnnounced.current++
       {
         const e = evt as unknown as { decision_id: string; chat_id?: string | null;
                                       tool_name: string; tool_preview?: string }
@@ -3103,12 +3122,11 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       }
 
     } else if (evt.kind === 'plan_decided') {
-      // spec-080: decision landed (this tab or a peer). Clear the card; on approve also
-      // auto-off the local toggle (client half of the server's plan_mode reset).
+      // spec-080: decision landed (this tab or a peer). Clear the card. An approval also says
+      // "Plan mode off" (`planning`).
       {
-        const e = evt as unknown as { plan_id: string; approved?: boolean }
+        const e = evt as unknown as { plan_id: string }
         setPlanPrompt(p => (p && p.planId === e.plan_id) ? null : p)
-        if (e.approved) handlePlanModeChange(false)
       }
 
     } else if (evt.kind === 'peer_message') {
@@ -3237,6 +3255,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     // spec-089 §5: 🎯 goal chip. Applied only once the send actually proceeds (past the
     // urgent-send gate above) — sendUrgent applies the same side effect for its own lane.
     applyGoalCommand(text)
+    if (!opts?.bare && !compactSend) planToggles.sent(planKey, planMode, msgId)
 
     // Card f3e7fb: enqueue ONLY while THIS client is actively streaming a direct /chat
     // turn (reliable local truth). Do NOT gate on busActiveRef — it goes stale (missed
@@ -3261,7 +3280,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // operator switched chats in between, rendering into the now-active chat put the bubble
       // in the wrong transcript (and it "appeared" only after a reload of the right one).
       const steerChatId = effectiveChatId
-      api.chatSteer(projectId, fullText, effectiveChatId || undefined, msgId)
+      api.chatSteer(projectId, fullText, effectiveChatId || undefined, msgId, undefined, opts?.bare ? undefined
+        : { plan_mode: planMode, ask_mode: askMode && !planMode && askModeSupportedRef.current })
         .then(res => {
           if (effectiveChatIdRef.current !== steerChatId) {
             if (steerChatId) setChatActivity(prev => prev[steerChatId] === 'ready' ? prev : { ...prev, [steerChatId]: 'running' })
@@ -3360,7 +3380,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         // Spec-037: pass active chat_id so the backend writes session_id to the right chat entry
-        body: JSON.stringify({ prompt: fullPrompt, msg_id: msgId, think_mode: thinkMode, ...(ultracode && !opts?.bare ? { ultracode: true } : {}), ...(planMode && !opts?.bare ? { plan_mode: true } : {}), ...(askMode && !planMode && !opts?.bare && askModeSupportedRef.current ? { ask_mode: true } : {}), ...(effectiveChatId ? { chat_id: effectiveChatId } : {}) }),
+        body: JSON.stringify({ prompt: fullPrompt, msg_id: msgId, think_mode: thinkMode, ...(ultracode && !opts?.bare ? { ultracode: true } : {}), ...(opts?.bare ? {} : { plan_mode: planMode }), ...(askMode && !planMode && !opts?.bare && askModeSupportedRef.current ? { ask_mode: true } : {}), ...(effectiveChatId ? { chat_id: effectiveChatId } : {}) }),
         signal: ac.signal,
       })
 
@@ -4073,10 +4093,12 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     setAttachments([])
     setUrgentDismissedText(null)
     applyGoalCommand(text)
+    if (!isCompactCommand(fullText)) planToggles.sent(planKey, planMode, msgId)
     abortRef.current?.abort()
     resetLocalRunState()
     try {
-      const res = await api.chatSteer(projectId, fullText, effectiveChatId || undefined, msgId, true)
+      const res = await api.chatSteer(projectId, fullText, effectiveChatId || undefined, msgId, true,
+        { plan_mode: planMode, ask_mode: askMode && !planMode && askModeSupportedRef.current })
       const item = res.item
       if (item) setQueueItems(prev => addQueueItem(prev, item))
       if (isCompactCommand(fullText)) return
@@ -5259,13 +5281,14 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         {planPrompt && (() => {
           const decide = async (decision: 'approve' | 'reject') => {
             setPlanBusy(true)
+            if (decision === 'approve') planToggles.approved(planKey, planPrompt.planId)
             try {
               await api.planDecide(projectId, planPrompt.planId,
                 { decision, ...(decision === 'reject' && planFeedback.trim() ? { feedback: planFeedback.trim() } : {}) })
               setPlanPrompt(null)
               setPlanRejecting(false)
               setPlanFeedback('')
-              if (decision === 'approve') handlePlanModeChange(false)
+              if (decision === 'approve') refreshPlanPrompt()       // the toggle, should the event be lost
             } catch { /* idempotent server-side; bus event reconciles */ }
             finally { setPlanBusy(false) }
           }

@@ -13,6 +13,7 @@ import contextlib
 import dataclasses
 import hashlib
 import inspect
+import itertools
 import json
 import os
 import re
@@ -279,28 +280,24 @@ def _memory_env_overrides(mode: "str | None") -> dict:
     return {}
 
 
-def _plugin_install_path(plugin_id: str) -> "str | None":
-    """Resolve a plugin id → its local install path from ~/.claude/plugins/installed_plugins.json.
-
-    Version-agnostic (reads the current installPath from disk, never hardcodes a version).
-    Accepts either the full registry key ("marketing-skills@marketingskills") or just the
-    name part ("marketing-skills"). Returns None if the plugin is not installed.
-    """
+def _installed_plugins() -> "dict[str, str]":
+    """Plugin id ("marketing-skills@marketingskills") → its local install path, from
+    ~/.claude/plugins/installed_plugins.json; {} when that cannot be read. Version-agnostic (the
+    current installPath from disk, never a hardcoded version)."""
     try:
         data = json.loads(
             (Path.home() / ".claude" / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
-        plugins = data.get("plugins") or {}
-        entries = plugins.get(plugin_id)
-        if entries is None:  # match by the name part before "@"
-            for key, val in plugins.items():
-                if key.split("@", 1)[0] == plugin_id:
-                    entries = val
-                    break
-        if isinstance(entries, list) and entries:
-            return entries[0].get("installPath")
+        return {key: entries[0]["installPath"] for key, entries in (data.get("plugins") or {}).items()
+                if isinstance(entries, list) and entries and entries[0].get("installPath")}
     except Exception:
-        return None
-    return None
+        return {}
+
+
+def _plugin_install_path(plugin_id: str) -> "str | None":
+    """The install path of one plugin: by its full id, or by the name part before "@"."""
+    plugins = _installed_plugins()
+    return plugins.get(plugin_id) or next(
+        (path for key, path in plugins.items() if key.split("@", 1)[0] == plugin_id), None)
 
 
 def _merge_project_skills(project_skills, default):
@@ -496,8 +493,9 @@ CROSS_SESSION_INBOUND: str = (os.getenv("CROSS_SESSION_INBOUND", "").strip().low
                               in _CROSS_SESSION_INBOUND_VALUES else "")
 
 
-def _compose_settings(ultracode: bool) -> "str | None":
-    """Inline --settings JSON for this run: the native ultracode switch (+ inbound peer policy).
+def _compose_settings(ultracode: bool, plan_mode: bool = False) -> "str | None":
+    """Inline --settings JSON for this run: the native ultracode switch (+ inbound peer policy),
+    and for a plan turn no auto mode, whose safety check would answer for the operator.
 
     Returns None when nothing needs setting — no --settings flag at all, byte-identical to the
     pre-feature behaviour. Invariant: with CROSS_SESSION_INBOUND unset,
@@ -509,6 +507,8 @@ def _compose_settings(ultracode: bool) -> "str | None":
         settings["ultracode"] = True
     if CROSS_SESSION_INBOUND:
         settings["crossSessionInbound"] = CROSS_SESSION_INBOUND
+    if plan_mode:
+        settings["useAutoModeDuringPlan"] = False
     if not settings:
         return None
     if settings == {"ultracode": True}:
@@ -964,6 +964,9 @@ class _LiveEntry:
     # The chat whose turn last ran on this client ("" = not said). A client is one conversation:
     # see _other_conversation.
     chat_id: str = ""
+    # The permission mode it was connected in, and with it the approval gate it carries: "plan" or
+    # "default" (ask). "" once it is no good for a plan turn (_retire_plan_client).
+    gate: str = ""
     # When this CLI was connected (wall clock): a background task older than that ran elsewhere.
     connected_at: float = dataclasses.field(default_factory=time.time)
     # The CLI starts turns of its own: a finished background task or a monitor's event wakes the
@@ -1757,10 +1760,21 @@ def _register_webapp_callbacks(timeline_append, bus_publish, monitor_update=None
 
 
 # ─────────────────────────── spec-080: cockpit plan mode ──────────────────────────────────────
-# The plan-approval gate. A plan-mode turn connects with permission_mode="plan" (the CLI
-# hard-blocks mutations and injects its native 5-phase plan workflow) and wires can_use_tool.
-# ExitPlanMode arrives as a can_use_tool request; the webapp parks it as a pending plan card
-# (Approve/Reject in the cockpit) and this side awaits the decision Future.
+# The plan-approval gate. A plan-mode turn connects with permission_mode="plan" (the CLI injects
+# its native 5-phase plan workflow) and wires can_use_tool. ExitPlanMode arrives as a can_use_tool
+# request; the webapp parks it as a pending plan card (Approve/Reject in the cockpit) and this
+# side awaits the decision Future.
+#
+# ⚠️ permission_mode="plan" does not make a turn read-only (GitHub #40). The CLI runs what it knows
+# to be harmless and asks can_use_tool about the rest, so an Allow there IS the write. And some
+# calls reach nobody:
+#   • Auto mode's safety check answers for the operator in plan mode by default, shell commands
+#     above all. It judges safety, not "does this change anything": with a project file asking for
+#     them it let `touch`, `cp` and `echo >>` through. _compose_settings turns it off for a plan turn.
+#   • The CLI never asks about EnterWorktree, CronCreate, SendMessage, a note in the agent's
+#     memory. _make_gate_hook sees every call, sub-agents' included.
+# Hence: until the operator approves, a call runs only when it is known to change nothing. What is
+# left are commands the operator's own Claude Code settings allow (permissions.allow).
 #
 # Post-approval there is NO permission-mode flip: set_permission_mode("bypassPermissions") is
 # illegal unless the CLI was launched with --dangerously-skip-permissions, and launching plan
@@ -1778,18 +1792,35 @@ _plan_gate_approved: "dict[str, bool]" = {}     # session_key -> True after Appr
 _plan_write_paths: "dict[str, str]" = {}        # session_key -> last observed ~/.claude/plans Write
 
 
+def _retire_plan_client(ctx: "dict | None", session_key: str) -> None:
+    """The next plan turn connects a client of its own (the fingerprint of this one no longer matches).
+    After a yes to ExitPlanMode the CLI is out of plan mode for good: there would be no plan and nothing
+    to approve. And a normal message can run on a plan's client, held by its agents: what it starts there
+    must not lose its rights halfway."""
+    entry = (ctx or {}).get("live_clients", _live_clients).get(session_key)
+    if entry is not None and entry.gate == "plan":
+        entry.fingerprint += ":plan-over"
+        entry.gate = ""
+
+
 def _make_plan_gate_cb(session_key: str, ctx: "dict | None"):
     """can_use_tool callback for plan-mode turns. Reads all per-turn state from module dicts
     at CALL time (dispatcher pattern) so a stale closure on a reused client stays correct."""
 
+    def _yes() -> PermissionResultAllow:
+        _retire_plan_client(ctx, session_key)
+        return PermissionResultAllow()
+
     async def _plan_gate_cb(tool_name, tool_input, tp_ctx):
         try:
-            if _plan_gate_approved.get(session_key):
-                return PermissionResultAllow()
             if tool_name != "ExitPlanMode":
-                # Plan mode: the CLI already hard-blocks mutating tools before this callback;
-                # whatever falls through (reads, ask-rule tools) is fine to allow.
+                if not _plan_gate_open(session_key) and await _plan_refuses(
+                        ctx, session_key, tool_name, tool_input, asked=True):
+                    print(f"[plan-gate] {session_key}: {tool_name} refused, the plan is not approved")
+                    return PermissionResultDeny(message=_plan_refusal(tool_name))
                 return PermissionResultAllow()
+            if _plan_gate_open(session_key):
+                return _yes()
             _input = tool_input or {}
             plan_text = _input.get("plan") or ""
             plan_file = _input.get("planFilePath") or _plan_write_paths.get(session_key)
@@ -1801,7 +1832,7 @@ def _make_plan_gate_cb(session_key: str, ctx: "dict | None"):
             if _create_pending_plan_cb is None:
                 # No cockpit wired (unit tests / standalone) — approve so the engine stays usable.
                 _plan_gate_approved[session_key] = True
-                return PermissionResultAllow()
+                return _yes()
             plan_id, fut = _create_pending_plan_cb(
                 ctx, session_key, _plan_turn_chat.get(session_key), plan_text, plan_file)
             print(f"[plan-gate] {session_key}: plan {plan_id} awaiting operator decision")
@@ -1818,7 +1849,7 @@ def _make_plan_gate_cb(session_key: str, ctx: "dict | None"):
             if (decision or {}).get("decision") == "approve":
                 _plan_gate_approved[session_key] = True
                 print(f"[plan-gate] {session_key}: plan {plan_id} APPROVED — executing in-turn")
-                return PermissionResultAllow()
+                return _yes()
             feedback = (decision or {}).get("feedback") or ""
             print(f"[plan-gate] {session_key}: plan {plan_id} REJECTED — model will revise")
             return PermissionResultDeny(
@@ -1857,10 +1888,22 @@ def _make_plan_gate_cb(session_key: str, ctx: "dict | None"):
 _create_pending_tool_cb = None   # webapp.create_pending_tool_decision(ctx, sk, chat_id, tool, preview)
 _ask_turn_chat: "dict[str, str | None]" = {}   # session_key -> chat_id of the current ask turn
 
-# Tools that cannot change anything: gating them turns every turn into a click marathon for
-# zero safety. ONE list, deliberately conservative — extend it here, not at the call site.
-ASK_GATE_READONLY_TOOLS = frozenset({
-    "Read", "Glob", "Grep", "NotebookRead", "TodoWrite", "Task",
+# How a gated turn (plan, ask) sees a tool. Tools that change nothing outside the agent's own
+# session: gating them turns every turn into a click marathon for zero safety. ONE list for both
+# gates, deliberately conservative — extend it here, not at the call site. A tool on neither list
+# counts as one that changes something, so a tool a new CLI brings is gated until it is named here.
+GATE_READONLY_TOOLS = frozenset({
+    "Read", "Glob", "Grep", "LS", "LSP", "NotebookRead", "ToolSearch",
+    "ListMcpResourcesTool", "ReadMcpResourceTool", "ReadMcpResourceDirTool", "McpTaskCheck",
+    # The agent's own to-do list, background work and sub-agents, whose calls come to the same gate.
+    "TodoWrite", "TaskCreate", "TaskUpdate", "TaskGet", "TaskList", "TaskOutput", "TaskStop",
+    "Agent", "Task", "ListAgents", "CronList", "ReportFindings", "StructuredOutput",
+    "ExitPlanMode",
+})
+# Tools the CLI judges call by call: a command from its read-only set, its own plan file, a skill
+# that brings no permissions run; about anything else it asks can_use_tool.
+GATE_CLI_JUDGED_TOOLS = frozenset({
+    "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Skill", "WebFetch", "WebSearch",
 })
 # A parked decision must never hang a turn forever: auto-deny after this many seconds with a
 # model-readable message so the agent can adapt or stop instead of blocking on a dead operator.
@@ -1916,7 +1959,7 @@ def _make_ask_gate_cb(session_key: str, ctx: "dict | None"):
     async def _ask_gate_cb(tool_name, tool_input, tp_ctx):
         decision_id = None
         try:
-            if tool_name in ASK_GATE_READONLY_TOOLS:
+            if _gate_class(tool_name, tool_input) == "free":
                 return PermissionResultAllow()
             if _create_pending_tool_cb is None:
                 # No cockpit wired (unit tests / standalone) — allow so the engine stays usable.
@@ -1960,6 +2003,239 @@ def _make_ask_gate_cb(session_key: str, ctx: "dict | None"):
     return _ask_gate_cb
 
 
+# ─────────────────────────── what both gates let through ──────────────────────────────────────
+
+def _gate_class(tool_name: str, tool_input: "dict | None", cwd: str = "", mode: str = "default") -> str:
+    """'free': changes nothing. 'cli': the CLI decides, and asks when in doubt. 'gated': may
+    change something. `mode`: the permission mode the CLI runs the call in."""
+    inp = tool_input if isinstance(tool_input, dict) else {}
+    if tool_name in ("Agent", "Task") and inp.get("isolation"):
+        return "gated"      # a git worktree with a branch in the project, or a remote machine
+    if tool_name in GATE_READONLY_TOOLS:
+        return "free"
+    if tool_name not in GATE_CLI_JUDGED_TOOLS or mode not in _GATED_MODES:
+        return "gated"
+    # Where the CLI says yes without asking and must not:
+    if tool_name == "Skill":
+        skill = str(inp.get("skill") or "")
+        unasked = bool(_skill_rights([skill], cwd)[skill])
+    else:       # the agent's memory: a note there steers every later session
+        unasked = _is_memory_path(str(inp.get("file_path") or inp.get("notebook_path") or ""))
+    return "gated" if unasked else "cli"
+
+
+# The modes a gated client is connected in. An agent file can name another one for its agent, and in
+# `acceptEdits` or `auto` the CLI asks nobody.
+_GATED_MODES = ("plan", "default")
+
+# Front matter that only describes a skill. `allowed-tools` lets commands through unasked from then
+# on and `hooks` runs them, so any other key counts as bringing rights, an unusual spelling included.
+_PLAIN_SKILL_KEYS = frozenset({
+    "name", "description", "when_to_use", "argument-hint", "user-invocable", "model", "effort",
+    "disable-model-invocation", "version", "license", "author", "metadata", "tags", "compatibility",
+})
+
+
+def _front_matter(file: Path) -> "dict[str, str] | None":
+    """The top-level keys a skill or command file starts with ({} = none). None when it cannot be read
+    exactly: the CLI is more generous (any blank character may follow the dashes), and it takes the `name`
+    in every spelling YAML has ("\\x69nit", a block, an anchor; measured), of which this reads the plain ones."""
+    try:
+        with file.open(encoding="utf-8", errors="replace") as f:
+            text = f.read(65536).removeprefix("\ufeff")
+    except (OSError, ValueError):
+        return None
+    if not text.startswith("---"):
+        return {}
+    head = re.match(r"---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", text, re.S)
+    keys: "dict[str, str]" = {}
+    above = ""
+    for line in [x for x in head[1].splitlines() if x.strip() and x[0] != "#"] if head else ():
+        if above != "name" and keys and (
+                line[0] in " \t" or (not keys[above] and re.match(r"-(?:[ \t]|$)", line))):
+            continue        # belongs to the key above it (a list may stand at its level)
+        key = re.match(r"([\w-]+)[ \t]*:(?:[ \t]+(.*))?$", line)
+        if not key or key[1] in keys:
+            return None
+        # less a comment; no pattern here may take longer than the line is long, the event loop waits for it
+        above, value = key[1], re.split(r"(?:^|(?<=[ \t]))#", key[2] or "", maxsplit=1)[0].rstrip(" \t")
+        if above == "name" and value:
+            plain = re.fullmatch(r"\"([^\"\\]*)\"|'([^']*)'|([^-?:,\[\]{}#&*!|>'\"%@`].*)", value)
+            if not plain or not value.isprintable():
+                return None
+            value = plain[1] or plain[2] or plain[3] or ""
+        keys[above] = value
+    return keys if head else None
+
+
+def _skill_files(base: Path) -> "list[Path] | None":
+    """The skill and command files under a .claude folder or a plugin. None: more than anybody writes, or
+    symlinks that lead back; a hook that looks for too long is passed over by the CLI."""
+    files = list(itertools.islice(base.glob("skills/*/SKILL.md"), 1000))
+    for seen, (folder, _, names) in enumerate(os.walk(base / "commands", followlinks=True)):
+        files += (Path(folder, n) for n in names if n.lower().endswith(".md"))
+        if max(seen, len(files)) >= 1000:
+            return None
+    return [f for f in files if f.is_file()] if len(files) < 1000 else None
+
+
+def _skill_key(name: str) -> str:
+    """What two names share when the CLI may take one for the other: a typed one ignores case, and a
+    folder or a plugin can stand in front."""
+    return re.split(r"[:/]", name.strip().lower().rstrip(":/"))[-1]
+
+
+def _skill_rights(names: "list[str]", cwd: str) -> "dict[str, str | None]":
+    """Would these skills or /commands bring rights of their own? The CLI asks before the model loads one
+    that does, but not when it is typed and not when it is on our `skills` list, which pre-approves names. A
+    file answers to its folder, and one of the project also to the `name` it gives itself. For each: what is
+    against it; "" = it brings none; None = nobody here has that name. It is the CLI's own (none of its 45
+    commands brings any, measured), plain text, or a skill in a subfolder of the project."""
+    here, home = Path(cwd or ".").absolute(), Path.home()
+    keys = {name: key for name in names if (key := _skill_key(name))}
+    rights: "dict[str, str | None]" = dict.fromkeys(names)
+    projects = [d / ".claude" for d in (here, *here.parents) if d != home]
+    for base in (*projects, _accounts.main_config_dir(), *map(Path, _installed_plugins().values())):
+        files = _skill_files(base)
+        if files is None:
+            return rights | dict.fromkeys(keys, f"too many files in {base} to look through")
+        for file in files:
+            called = {_skill_key(file.parent.name if file.name == "SKILL.md" else file.stem)}
+            if base not in projects and called.isdisjoint(keys.values()):
+                continue
+            front = _front_matter(file)
+            if base in projects:    # one that cannot be read may have given itself any name
+                called |= set(keys.values()) if front is None else {_skill_key(front.get("name", ""))}
+            against = (f"the header of {file} cannot be read exactly" if front is None
+                       else ", ".join(f"`{key}`" for key in front if key not in _PLAIN_SKILL_KEYS))
+            rights |= {name: rights[name] or against for name, key in keys.items() if key in called}
+    return rights
+
+
+def _typed_command_refusal(prompt: str, cwd: str, plan_mode: bool) -> "str | None":
+    """Why a gated turn cannot take this prompt, or None. The CLI gives a typed /command the rights its
+    file brings for the whole turn and runs the shell lines in it before any tool call: there is no
+    later moment to refuse or to ask."""
+    typed = re.match(r"\s*/(\S+)", prompt)
+    against = _skill_rights([typed[1]], cwd)[typed[1]] if typed else None
+    if not against:
+        return None
+    mode, before = (("Plan mode", "before you approve a plan") if plan_mode else ('"Ask me"', "without asking you"))
+    return (f"/{typed[1]} may bring permissions of its own ({against}), and they would apply {before}. "
+            f"Send it with {mode} off, or say in your own words what you want.")
+
+
+def _is_memory_path(path: str) -> bool:
+    """A file under a directory named like the CLI's memory (`memory`, `agent-memory*`). Matching
+    a project's own `memory/` too costs nothing: the CLI asks about project files anyway."""
+    full = os.path.expanduser(path)
+    return bool(path) and any(part == "memory" or part.startswith("agent-memory")
+                              for p in (full, os.path.realpath(full)) for part in Path(p).parts[:-1])
+
+
+async def _mcp_marked_read_only(ctx: "dict | None", session_key: str, tool_name: str) -> bool:
+    """Does the tool's server declare it read-only (MCP `readOnlyHint`, the mark the CLI goes by in
+    plan mode)? False when that cannot be told, and when two servers claim the name and disagree."""
+    try:
+        entry = (ctx or {}).get("live_clients", _live_clients).get(session_key)
+        client = entry.client if entry is not None else (ctx or {}).get("running", running).get(session_key)
+        status = await asyncio.wait_for(client.get_mcp_status(), 10)
+        marks = [bool((t.get("annotations") or {}).get("readOnly"))
+                 for server in status.get("mcpServers") or [] for t in server.get("tools") or []
+                 if tool_name == "mcp__" + "__".join(re.sub(r"[^A-Za-z0-9_-]", "_", str(n))
+                                                     for n in (server.get("name"), t.get("name")))]
+        return bool(marks) and all(marks)
+    except Exception as exc:
+        print(f"[plan-gate] {session_key}: could not look {tool_name} up: {exc!r}")
+        return False
+
+
+def _plan_gate_open(session_key: str) -> bool:
+    """The plan is approved, or this is no plan turn: a client connected for one also serves the
+    chat's normal messages while background agents pin it."""
+    return session_key not in _plan_turn_chat or bool(_plan_gate_approved.get(session_key))
+
+
+async def _plan_refuses(ctx: "dict | None", session_key: str, tool_name: str,
+                        tool_input: "dict | None", asked: bool, cwd: str = "",
+                        mode: str = "default") -> bool:
+    """Must this call wait for the approval? `asked`: the CLI brought it to can_use_tool, i.e. did
+    not recognise it as harmless."""
+    kind = _gate_class(tool_name, tool_input, cwd, mode)
+    if kind == "free" or tool_name in ("WebFetch", "WebSearch"):
+        return False
+    if kind == "cli":
+        return asked
+    return not (tool_name.startswith("mcp__")
+                and await _mcp_marked_read_only(ctx, session_key, tool_name))
+
+
+_PLAN_READING_HOW = (
+    "Read files with Read. In Bash keep to plain ls, cat, head, sed -n, grep, find and git "
+    "log/show/diff/status inside the project: no scripts, variables, $(...), heredocs or cd "
+    "elsewhere.")
+
+
+def _plan_refusal(tool_name: str) -> str:
+    """What the model reads instead of the result."""
+    if tool_name == "Bash":
+        why = f"Claude Code does not recognise this command as read-only. {_PLAN_READING_HOW}"
+    elif tool_name == "Skill":
+        why = "This skill may bring permissions of its own. Read its SKILL.md instead."
+    elif tool_name.startswith("mcp__"):
+        why = "The tool's server does not mark it as read-only."
+    else:
+        why = f"{tool_name} can change something."
+    return (f"Not run: the operator has not approved the plan yet, and until then you can only read. "
+            f"{why} If this step is needed, make it part of the plan.")
+
+
+# Goes with the prompt of a plan turn (_turn_context). Without it the model finds the limits out by
+# running into them.
+PLAN_TURN_PROMPT = (
+    "# Plan mode in this cockpit\n"
+    "Until the operator approves the plan you can only read. Refused, for sub-agents too: file "
+    "edits, commands Claude Code does not recognise as read-only, and tools that can change "
+    "something (an MCP tool counts as one unless its server marks it read-only). "
+    f"{_PLAN_READING_HOW} Put whatever has to run or change into the plan.")
+
+
+def _make_gate_hook(session_key: str, ctx: "dict | None"):
+    """Hook of a gated client, for what the CLI never brings to can_use_tool. PreToolUse: in a plan turn
+    it refuses such a call, in an ask turn it makes the CLI ask. UserPromptSubmit: a /command with
+    rights, sent into the running turn. Reads the turn's state at CALL time, like the callbacks."""
+
+    async def _gate_hook(hook_input, tool_use_id, context) -> dict:
+        planning = session_key in _plan_turn_chat and not _plan_gate_open(session_key)
+        if not planning and session_key not in _ask_turn_chat:
+            return {}
+        cwd = str(hook_input.get("cwd") or "")
+        if hook_input.get("hook_event_name") == "UserPromptSubmit":
+            why = _typed_command_refusal(str(hook_input.get("prompt") or ""), cwd, planning)
+            return {"decision": "block", "reason": why} if why else {}
+        try:
+            tool_name, tool_input = str(hook_input.get("tool_name") or ""), hook_input.get("tool_input")
+            mode = str(hook_input.get("permission_mode") or "")
+            if planning:
+                if not await _plan_refuses(ctx, session_key, tool_name, tool_input, asked=False, cwd=cwd, mode=mode):
+                    return {}
+                print(f"[plan-gate] {session_key}: {tool_name} refused, the plan is not approved")
+                decision, reason = "deny", _plan_refusal(tool_name)
+            elif (_gate_class(tool_name, tool_input, cwd, mode) != "gated"
+                    or (tool_name.startswith("mcp__") and mode in _GATED_MODES)):
+                return {}       # the CLI asks about an MCP tool by itself
+            else:
+                decision, reason = "ask", f"{tool_name} can change something"
+        except Exception as exc:
+            print(f"[gate-hook] {session_key}: {exc!r} — refusing the call")
+            decision, reason = "deny", f"approval gate internal error: {exc}"
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                       "permissionDecision": decision,
+                                       "permissionDecisionReason": reason}}
+
+    return _gate_hook
+
+
 def _plan_client_fingerprint_ok(ctx: "dict | None", session_key: str, opts,
                                 stable_append_hash, effort, memory_mode, account="",
                                 backend="") -> bool:
@@ -1967,7 +2243,8 @@ def _plan_client_fingerprint_ok(ctx: "dict | None", session_key: str, opts,
     running background children is REUSED on fingerprint mismatch (deferred reconnect,
     spec-069 f9d60d) — but can_use_tool binds at connect time, so a gated turn serviced by a
     reused bypass client would silently run full-auto with no gate. Detect the deferred reuse
-    and let the caller abort the turn."""
+    and let the caller abort the turn. A client that carries this very gate will do: the news about
+    one agent of a plan must not wait for all of them because the effort differs."""
     try:
         registry = (ctx or {}).get("live_clients", _live_clients)
         entry = registry.get(session_key)
@@ -1976,9 +2253,11 @@ def _plan_client_fingerprint_ok(ctx: "dict | None", session_key: str, opts,
         want = _compute_fingerprint(opts, stable_append_hash=stable_append_hash,
                                     effort=effort, memory_mode=memory_mode, account=account,
                                     backend=backend)
-        return entry.fingerprint == want
-    except Exception:
-        return True  # never block on safeguard errors; worst case is pre-fix behavior
+        return entry.fingerprint == want or (
+            (entry.gate, entry.account, entry.backend) == (opts.permission_mode, account or "", backend or ""))
+    except Exception as exc:
+        print(f"[gate] {session_key}: cannot tell what the live client was connected with: {exc!r}")
+        return False
 
 
 def _session_has_live_subagents(session_key: str, entry: "_LiveEntry | None" = None) -> bool:
@@ -2995,6 +3274,7 @@ async def _get_or_create_live_client(
         account=account or "",
         backend=backend or "",
         chat_id=chat_id or "",
+        gate=str(getattr(opts, "permission_mode", None) or ""),
     )
     registry[session_key] = entry
     entry.idle_task = _schedule_idle_eviction(session_key, ctx)
@@ -4421,18 +4701,9 @@ async def run_engine(  # type: ignore[return]
     if plan_mode and ask_mode:
         print(f"[ask-gate] {session_key}: ask mode suppressed — plan mode owns this turn")
         ask_mode = False
-    if plan_mode:
-        # Dispatcher state for the gate callback (read at call time, never captured):
-        _plan_turn_chat[session_key] = chat_id
-        _plan_gate_approved.pop(session_key, None)
-        _plan_write_paths.pop(session_key, None)
-    else:
-        _plan_turn_chat.pop(session_key, None)
-        _plan_gate_approved.pop(session_key, None)
-    if ask_mode:
-        _ask_turn_chat[session_key] = chat_id
-    else:
-        _ask_turn_chat.pop(session_key, None)
+    if (plan_mode or ask_mode) and (_no := _typed_command_refusal(prompt, cwd, plan_mode)):
+        yield {"type": "error", "exc": RuntimeError(_no)}
+        return
 
     # spec-034 L1: the board paragraph, when cwd has a TASKS.md ('' otherwise). The cards
     # themselves travel with the turn — see _board_turn_context.
@@ -4672,6 +4943,11 @@ async def run_engine(  # type: ignore[return]
     # project pulls only ITS relevant skills. `plugins` opt-in loads a plugin for THIS project only
     # (e.g. marketing-skills on the marketing project) without enabling it globally for others.
     _effective_skills = _merge_project_skills(project_skills, _DEFAULT_SKILLS)
+    if (plan_mode or ask_mode) and _effective_skills is not None:
+        # What is listed is pre-approved, and then the CLI, which reads the files itself, no longer asks
+        # about one that brings rights (_skill_rights). None offers every skill as "all" does, unapproved.
+        _effective_skills = (None if _effective_skills == "all" else
+                             [n for n, against in _skill_rights(_effective_skills, cwd).items() if against == ""])
 
     # spec-078 Phase 3a: one canonical brain. "project" turns the CLI's native auto-memory off so
     # the curated ./.claude-ops/memory/ is all the project loads.
@@ -4754,13 +5030,16 @@ async def run_engine(  # type: ignore[return]
     # the backend part of the fingerprint; a cloud run's fingerprint is what it always was.
     _backend_key = f"{backend}:{_local_window}" if _local_window else backend
 
+    _gate_hooks = ([HookMatcher(hooks=[_make_gate_hook(session_key, ctx)])]
+                   if plan_mode or ask_mode else [])
+
     opts = ClaudeAgentOptions(
         model=resolved_model,
         fallback_model=fallback,
         # Which CLI binary serves this run — see the CLAUDE_CLI_PATH note at the top.
         cli_path=_runtime.cli_path(),
-        # spec-080: plan turns connect in the CLI's native plan mode (hard read-only + its own
-        # 5-phase workflow injection). permission_mode is part of the live-client fingerprint,
+        # spec-080: plan turns connect in the CLI's native plan mode (its own 5-phase workflow
+        # injection; the read-only part is our gate). permission_mode is part of the live-client fingerprint,
         # so toggling plan on/off reconnects the client with correctly-bound options.
         # spec-082 A: ask turns connect in "default" — NOT bypassPermissions, which SHADOWS
         # can_use_tool (CanUseToolShadowedWarning) and would run every tool ungated.
@@ -4791,16 +5070,17 @@ async def run_engine(  # type: ignore[return]
         effort=_sdk_effort,  # type: ignore[arg-type]
         # spec-058 v2: native ultracode switch (Workflow contract + xhigh pin) as inline
         # --settings JSON. None → no flag at all.
-        settings=_compose_settings(ultracode),
+        settings=_compose_settings(ultracode, plan_mode),
         hooks={
             "PreToolUse": [HookMatcher(
                 matcher="Bash",
                 hooks=[_bundle_grep_guard_hook, _dangerous_command_guard_hook],
-            ), HookMatcher(hooks=[_policy_rules_hook])],  # no matcher: every tool, incl. mcp__*
+            ), HookMatcher(hooks=[_policy_rules_hook]),  # no matcher: every tool, incl. mcp__*
+                *_gate_hooks],
             "PostToolUse": [HookMatcher(hooks=[_post_tool_hook])],
             "PreCompact": [HookMatcher(hooks=[_pre_compact_hook])],
             # Per-turn context (board, ultracode complement) handed over next to the prompt.
-            "UserPromptSubmit": [HookMatcher(hooks=[_make_user_prompt_hook(_ctx_key)])],
+            "UserPromptSubmit": [HookMatcher(hooks=[_make_user_prompt_hook(_ctx_key)]), *_gate_hooks],
             # A sub-agent that stops on nothing is sent back once to write its report.
             "SubagentStop": [HookMatcher(hooks=[_make_subagent_stop_hook(session_key)])],
         },
@@ -4928,6 +5208,8 @@ async def run_engine(  # type: ignore[return]
                     _commits.append(lambda: _ultracode_told.add(_told))
         elif not ephemeral:
             _ultracode_told.discard(_told)
+        if plan_mode:
+            _blocks.append(PLAN_TURN_PROMPT)
         if _blocks:
             _turn_context[_ctx_key] = _blocks
             _turn_commit[_ctx_key] = _commits
@@ -5425,6 +5707,23 @@ async def run_engine(  # type: ignore[return]
             "(or stop them) and resend the message.")}
         _running.pop(session_key, None)
         return
+
+    # Dispatcher state for the gate callbacks (read at call time, never captured). The key is the
+    # project's, and agents of a plan may still be running behind that gate, so it moves only for a turn
+    # that has got the chat's client: not for one that is told to wait, not for a run with a client of
+    # its own (a board card), and not for a `/compact`, which says nothing about the plan.
+    if plan_mode or ask_mode or not (ephemeral or _context_meter.is_compact_command(prompt)):
+        if plan_mode:
+            _plan_turn_chat[session_key] = chat_id
+            _plan_write_paths.pop(session_key, None)
+        else:
+            _plan_turn_chat.pop(session_key, None)
+            _retire_plan_client(ctx, session_key)
+        _plan_gate_approved.pop(session_key, None)
+        if ask_mode:
+            _ask_turn_chat[session_key] = chat_id
+        else:
+            _ask_turn_chat.pop(session_key, None)
 
     if live is not None:
         # ── Persistent-client path ────────────────────────────────────────────────────────────────

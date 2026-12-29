@@ -108,7 +108,7 @@ def build_server() -> dict:
     """`{"websearch": <sdk-mcp-server>}`, or {} when search is not configured."""
     if not enabled():
         return {}
-    from claude_agent_sdk import create_sdk_mcp_server, tool
+    from claude_agent_sdk import ToolAnnotations, create_sdk_mcp_server, tool
 
     schema = {
         "type": "object",
@@ -126,6 +126,7 @@ def build_server() -> dict:
         "Search the web. Returns titles, URLs and snippets; open a result with WebFetch to read "
         "it. Replaces the built-in WebSearch, which this backend does not have.",
         schema,
+        annotations=ToolAnnotations(readOnlyHint=True),     # usable while a plan waits, as WebSearch is
     )(run_search)
     return {SERVER: create_sdk_mcp_server(name=SERVER, version="1.0.0", tools=[web_search])}
 

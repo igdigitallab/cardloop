@@ -187,11 +187,13 @@ def build_browser_server(cwd: str, agent_actions: str = "read") -> dict:
     operator.
     """
     try:
-        from claude_agent_sdk import create_sdk_mcp_server, tool
+        from claude_agent_sdk import ToolAnnotations, create_sdk_mcp_server, tool
     except Exception:
         return {}
 
     _can_mutate = agent_actions == "full"
+    # Plan mode lets an MCP tool through only when it carries this mark (engine._mcp_marked_read_only).
+    _reads = ToolAnnotations(readOnlyHint=True)
     _GATE_MSG = (
         "⚠️ Refused: mutating browser actions are disabled (agent_actions=read). "
         "The operator can enable them in Extensions → Browser (agent actions: full), "
@@ -280,6 +282,7 @@ def build_browser_server(cwd: str, agent_actions: str = "read") -> dict:
         "(id/name/class/role, <select> options, invalid-field markers — use these to build "
         "a selector or pick a value instead of guessing), and visible text.",
         _SNAPSHOT_SCHEMA,
+        annotations=_reads,
     )
     async def browser_snapshot(args: dict) -> dict:
         try:
@@ -330,6 +333,7 @@ def build_browser_server(cwd: str, agent_actions: str = "read") -> dict:
         "a couple of failures in a row — to tell 'the connection died, a retry already "
         "rebuilt it' apart from 'my selector is wrong', instead of guessing.",
         _STATUS_SCHEMA,
+        annotations=_reads,
     )
     async def browser_status(args: dict) -> dict:
         try:
@@ -348,6 +352,7 @@ def build_browser_server(cwd: str, agent_actions: str = "read") -> dict:
         "doesn't explain, or to visually confirm state (a checkbox, a dialog, a captcha) "
         "before or after acting on it.",
         _SCREENSHOT_SCHEMA,
+        annotations=_reads,
     )
     async def browser_screenshot(args: dict) -> dict:
         try:

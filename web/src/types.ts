@@ -2,6 +2,7 @@
 // it, so adding an engine there widens every `Provider`-typed field below at once.
 import type { CompactEvent, CompactFailedEvent, CompactionInfo, CompactStartEvent } from './lib/compaction'
 import type { ContextReading } from './lib/contextMeter'
+import type { PlanWord } from './lib/planToggle'
 import type { Provider } from './lib/providers'
 export type { Provider }
 
@@ -631,6 +632,8 @@ export interface Chat {
   runtime_revision?: number
   /** spec-102: "Compact early" of this chat; absent = off (never set). */
   early_compact?: boolean | null
+  /** The operator's last word on Plan mode here (lib/planToggle); null = nothing was said yet. */
+  planning?: PlanWord | null
 }
 
 export interface ChatsResponse {
@@ -1121,6 +1124,15 @@ export interface ActivityEventPlanReady {
   plan_text_preview?: string
 }
 
+/** The operator's last word on Plan mode in this chat (lib/planToggle `PlanWord`). */
+export interface ActivityEventPlanning {
+  kind: 'planning'
+  chat_id?: string | null
+  open: boolean
+  n: number
+  said: string[]
+}
+
 export interface ActivityEventPlanDecided {
   kind: 'plan_decided'
   plan_id: string
@@ -1172,6 +1184,7 @@ export type ActivityEvent =
   | ActivityEventForgetResidue
   | ActivityEventChatForgotten
   | ActivityEventPlanReady
+  | ActivityEventPlanning
   | ActivityEventPlanDecided
   | ActivityEventToolReady
   | ActivityEventToolDecided

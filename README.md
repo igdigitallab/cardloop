@@ -422,6 +422,11 @@ exposing it to a network.
   device, a fork bomb, plus any regex you add in `DENY_COMMANDS_EXTRA`. It matches the command text
   only: deleting a project directory, force-pushing any other branch, and anything a script or
   interpreter does inside is **not** gated. The model is "trusted operator," not "sandboxed."
+- **Plan mode and "Ask me" are guard rails, not sandboxes.** Until you approve the plan, a Claude turn can only
+  read; in "Ask me" it asks before it changes something. Commands your own Claude Code settings allow
+  (`permissions.allow`), and hooks and MCP servers the project brings (`.claude/settings.json`, `.mcp.json`; the
+  project's health pill flags them) run in both, so neither makes a project you do not trust safe to open. A Codex
+  plan runs in Codex's read-only sandbox.
 - **Single-user, not multi-tenant.** Cockpit auth is a web password + optional TOTP 2FA. There is no
   per-user isolation.
 - **An authenticated session can read the decrypted secret vault.** By design — the vault's

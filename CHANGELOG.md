@@ -7,6 +7,36 @@ Versions follow semver-like conventions (0.x while the project is under active d
 
 ## [Unreleased]
 
+### Security — nothing changes before you approve the plan
+- **Plan mode on Claude was not read-only** (#40). Claude Code asks the cockpit before it changes something, and
+  the cockpit always said yes: files could change while the plan card still waited, and stayed changed after a
+  rejection. Until you approve, whatever can change something is now refused, for sub-agents too: file edits,
+  commands Claude Code does not recognise as read-only, external tools (unless their server marks them
+  read-only), git worktrees, schedules, messages to other sessions, notes in the agent's memory, skills that
+  bring permissions of their own. The agent reads on and puts the step into the plan.
+- In Plan mode Claude Code let its own safety check answer for you about shell commands. It judges whether a
+  command is safe, not whether it changes something, so a file of the project could ask for a write and get it.
+  It is off in Plan mode now.
+- **A second plan in the same chat ran at once, without a card and with full rights**, when long-lived clients
+  are on (`PERSISTENT_CLIENT=1`). Every plan waits for its own approval.
+- **A plan stays open until you approve it or send a message with Plan mode off.** The turns the cockpit starts
+  itself (a finished agent, going on after a usage limit, Stop agents, a compaction) used to run with full rights
+  in between, or gave them to the agents of the plan. A queued plan message is refused, not carried out, on an
+  engine that has no Plan mode.
+- The Plan mode toggle now shows what the chat is doing on every device. It was each browser's own, so a plan asked
+  for at the desk looked like normal mode on the phone. It does not switch itself off under a message you are writing.
+- The card of a plan (or of an "Ask me" question) could vanish when it was announced while the window was still asking
+  for its chats, and the turn went on waiting for an answer nobody could give.
+- A message typed while the agent works joins the running turn only when both are in the same mode; otherwise it
+  waits and gets a turn of its own. "Make a plan", sent into a normal turn, was carried out with full rights.
+- "Ask me" let some things through without a card: a git worktree, a schedule, a message to another session, a note
+  in the agent's memory, and everything a sub-agent did whose file in the project sets a `permissionMode` of its
+  own. It asks about them now.
+- A typed `/command` whose file may bring permissions of its own (`allowed-tools`) does not start in Plan mode or "Ask
+  me"; the chat says why. It would act before anybody could be asked.
+- What still runs in both modes: commands your own Claude Code settings allow (`permissions.allow`), and hooks and
+  MCP servers the project defines. A plan on Codex was read-only and is: its sandbox blocks writes and the network.
+
 ### Added — local MCP servers in Codex chats
 - `CODEX_MCP_SERVERS=mail,phone` gives Codex chats and cards the named local MCP servers of your Claude config.
   Until now a Codex chat had none and nothing said so. Unset = none, as before.
