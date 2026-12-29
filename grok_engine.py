@@ -2011,6 +2011,7 @@ class _Acp:
         await step(self._wait_group_gone(TERM_WAIT_SEC))
         self.kill_group(signal.SIGKILL)
         await step(asyncio.wait_for(self.proc.wait(), 2.0))
+        await step(self._wait_group_gone(1.0))      # the leader's exit is not its children's: SIGKILL takes a moment
         for task in (self._reader, self._err_task):
             if not task.done():
                 task.cancel()
