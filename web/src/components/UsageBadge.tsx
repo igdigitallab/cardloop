@@ -36,7 +36,8 @@ export function UsageBadge({ compact = false, onOpen }: { compact?: boolean; onO
   // Mobile: the pill sits mid-composer, so an absolutely positioned panel anchored to it is
   // either too narrow to read or runs off an edge. Pin it full-width just above the pill.
   const [sheetBottom, setSheetBottom] = useState<number | null>(null)
-  useEffect(() => {
+  // Before the first paint: measured after it, the sheet showed for a frame at the pill and then jumped.
+  useLayoutEffect(() => {
     if (!compact || !expanded) { setSheetBottom(null); return }
     // Same coordinate space as position:fixed; re-measured while open, because the keyboard,
     // a rotation or a growing composer all move the pill.

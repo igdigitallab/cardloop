@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useLoadStatus, litSegments, SEGMENTS, verdict, type LoadView } from '../lib/loadStatus'
 
 /** spec-094 — vertical LED-bar meter for "how loaded is this server", next to the rate-limit pill.
@@ -93,7 +93,7 @@ export function LoadMeter({ compact = false }: { compact?: boolean }) {
   const [sheetBottom, setSheetBottom] = useState<number | null>(null)
   const open = compact ? pinned : (hover || pinned)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!compact || !pinned) { setSheetBottom(null); return }
     const measure = () => {
       const r = wrapRef.current?.getBoundingClientRect()

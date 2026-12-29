@@ -1019,7 +1019,7 @@ const ModelThinkButton = memo(function ModelThinkButton({
   }, [open])
 
   // Compute fixed coordinates for the downward (desktop) menu when it opens.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open || menuPlacement !== 'down') { setFixedPos(null); return }
     const r = btnRef.current?.getBoundingClientRect()
     if (r) setFixedPos({ top: r.bottom + 6, right: Math.max(0, window.innerWidth - r.right) })

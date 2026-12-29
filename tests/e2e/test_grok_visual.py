@@ -154,6 +154,34 @@ def test_board_modal_and_card_badge(view):
 
 # ── runtime pill (muted) + model menu ──────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("pill, sheet", [
+    (".usage-compact .usage-badge", ".usage-dropdown"), (".load-compact .load-meter", ".load-pop")])
+def test_a_phone_sheet_opens_in_its_place(view, pill, sheet):
+    """The panels above the composer are measured before the first paint: measured after it, they
+    showed for a frame at their button (18 px too far right at 360 px) and then jumped."""
+    if not view.phone:
+        pytest.skip("the panels are sheets only on a phone")
+    page = view.page
+    open_project(view, "g-new")
+    if sheet == ".load-pop":
+        page.set_viewport_size({"width": 430, "height": view.h})      # the meter is hidden on a narrower one
+    expect(page.locator(pill).first).to_be_visible()
+    page.evaluate("""sheet => {
+      new MutationObserver((_, seen) => {
+        const el = document.querySelector(sheet)
+        if (!el) return
+        const r = el.getBoundingClientRect()
+        window.__first = [r.left, r.right, getComputedStyle(el).position]
+        seen.disconnect()
+      }).observe(document.body, { childList: true, subtree: true })
+    }""", sheet)
+    page.locator(pill).first.click()
+    expect(page.locator(sheet)).to_be_visible()
+    left, right, position = page.evaluate("() => window.__first")
+    width = page.viewport_size["width"]
+    assert position == "fixed" and left >= 0 and right <= width, f"first drawn at {left}..{right} ({position})"
+
+
 def test_muted_pill_and_menu(view):
     page = view.page
     open_project(view, "g-new")
