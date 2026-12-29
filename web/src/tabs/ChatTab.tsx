@@ -2014,22 +2014,26 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
 
   // spec-051: hydrate a pending rate-limit resume prompt (survives reload before the
   // operator answers). Filters awaiting_confirmation records by this project's session.
+  const resumeNews = useRef(0)      // live events about a question: a slower read must not undo them
   const refreshResumePrompt = useCallback(async () => {
-    if (!project.session_key) return
+    if (!project.session_key || !effectiveChatId) return     // '' until the chats are loaded
+    const news = resumeNews.current
     try {
       const all = await api.deferredList('?status=awaiting_confirmation')
       const sk = project.session_key
-      const mine = (all as Array<Record<string, unknown>>).filter(r => r['session_key'] === sk)
+      // a question of another chat waits there; one without a chat is a card's
+      const mine = (all as Array<Record<string, unknown>>).filter(r => r['session_key'] === sk
+        && (!r['chat_id'] || r['chat_id'] === effectiveChatId))
       const latest = mine[mine.length - 1]
-      if (latest) {
-        setResumePrompt({ deferredId: String(latest['id']), resetsAt: '' })
-      }
+      if (effectiveChatIdRef.current !== effectiveChatId || resumeNews.current !== news) return
+      setResumePrompt(latest
+        ? { deferredId: String(latest['id']), resetsAt: String(latest['resets_at_display'] || '') } : null)
     } catch {
       // Non-fatal — the live bus event still drives the prompt.
     }
-  }, [project.session_key])
+  }, [project.session_key, effectiveChatId])
 
-  useEffect(() => { refreshResumePrompt() }, [refreshResumePrompt])
+  useEffect(() => { setResumePrompt(null); refreshResumePrompt() }, [refreshResumePrompt])
 
   // spec-080 (+ spec-082 A): reload-durability for the approval cards — the active chat's
   // plan_id / decision_id pointers (chats.json) survive reloads; re-fetch the record and
@@ -2586,6 +2590,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
 
     const onResume = () => {
       if (document.visibilityState !== 'visible') return
+      // What asks for an answer is announced once, and a sleeping phone has missed it.
+      refreshResumePrompt()
+      refreshPlanPrompt()
       // Don't clobber an actively rendering /chat stream; but if an error banner is
       // showing the stream is frozen — still recover so the banner gets cleared.
       if (streamingRef.current && !errorRef.current) return
@@ -2602,7 +2609,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       window.removeEventListener('online', onResume)
     }
 
-  }, [isActive, hydrateFromServer])
+  }, [isActive, hydrateFromServer, refreshResumePrompt, refreshPlanPrompt])
 
   // Periodic poll of /live while tab is active (restores indicator after bus miss).
   // Spec-035: uses /live (not /running) so we get started_at for the server-authoritative timer.
@@ -3044,8 +3051,15 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
 
     } else if (evt.kind === 'rate_limit_prompt') {
       // spec-051: limit hit, project policy is "ask" → surface the Yes/No prompt.
+      resumeNews.current++
       setResumePrompt({ deferredId: evt.deferred_id, resetsAt: evt.resets_at_display || '' })
       setResumeRemember(false)
+
+    } else if (evt.kind === 'rate_limit_answered') {
+      resumeNews.current++
+      setResumePrompt(p => p?.deferredId === evt.deferred_id ? null : p)
+      refreshResumePrompt()       // a card's question may have waited behind it
+      refreshPendingDeferred()
 
     } else if (evt.kind === 'plan_ready') {
       // spec-080: a plan awaits approval. The bus preview is bounded — fetch the full
@@ -5226,12 +5240,15 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <button className="btn btn-primary" disabled={resumeBusy} onClick={() => decide('yes')}>Yes</button>
                 <button className="btn" disabled={resumeBusy} onClick={() => decide('no')}>No</button>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12,
-                                color: 'var(--text3)', marginLeft: 4, cursor: 'pointer' }}>
-                  <input type="checkbox" checked={resumeRemember}
-                         onChange={e => setResumeRemember(e.target.checked)} />
-                  Remember for this project
-                </label>
+                {/* a free chat has no settings page to take a remembered answer back on */}
+                {!project.is_free && (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12,
+                                  color: 'var(--text3)', marginLeft: 4, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={resumeRemember}
+                           onChange={e => setResumeRemember(e.target.checked)} />
+                    Remember for this project
+                  </label>
+                )}
               </div>
             </div>
           )

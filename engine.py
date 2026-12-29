@@ -920,6 +920,25 @@ def _rate_limit_event(info) -> dict:
         "windows": windows if isinstance(windows, dict) else None,
     }
 
+
+def _note_limit(client, info) -> None:
+    """Remember the usage window the CLI last reported. It reports a change only, so a second refusal
+    in the same window comes without one."""
+    with contextlib.suppress(AttributeError, TypeError):
+        client._cardloop_limit = info
+
+
+def _limit_facts(client, msg, account: str) -> dict:
+    """What a result says about the usage limit: nothing, unless the limit is what ended it. Then the
+    subscription it is spent on and, if the CLI has said so, which window it is and when it resets."""
+    if getattr(msg, "api_error_status", None) != 429:
+        return {}
+    info = getattr(client, "_cardloop_limit", None)
+    window = ({"limit_resets_at": info.resets_at, "limit_type": info.rate_limit_type}
+              if getattr(info, "status", None) == "rejected" else {})
+    return {"limit_account": account or _accounts.MAIN_ID, **window}
+
+
 # ── Spec-028 Phase 2: live-client registry ────────────────────────────────────────────────────
 # Only populated when PERSISTENT_CLIENT=1; empty (and dormant) otherwise.
 
@@ -3393,7 +3412,7 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
         except Exception:
             pass
 
-    def _close_run(error: "str | None" = None, cancelled: bool = False) -> None:
+    def _close_run(error: "str | None" = None, cancelled: bool = False, result=None) -> None:
         nonlocal bg_open, moved
         _emit(meter.compaction_failed(error, cancelled))
         if moved and bg_open:
@@ -3401,7 +3420,8 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
         if bg_open and _bg_run_cb:
             try:
                 _over()                     # before "end": it lets the next message go
-                _bg_run_cb(session_key, "end")
+                refused = _limit_facts(client, result, entry.account)
+                _bg_run_cb(session_key, "end", **({"result": {"api_error_status": 429, **refused}} if refused else {}))
             except Exception:
                 pass
         _over()
@@ -3473,6 +3493,9 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
             if isinstance(msg, StreamEvent):
                 _open_run()
                 continue
+            if isinstance(msg, RateLimitEvent):
+                _note_limit(client, msg.rate_limit_info)
+                continue
             if isinstance(msg, UserMessage):
                 # A peer/channel delivery that landed while NO turn was running. The mid-turn
                 # case is covered in _process_messages(); without this branch the message hits
@@ -3524,7 +3547,7 @@ async def _drain_between_turns(entry: "_LiveEntry", ctx: "dict | None") -> None:
                         pass
             elif isinstance(msg, ResultMessage):
                 print(f"[live-drain] {session_key}: autonomous turn finished")
-                _close_run()
+                _close_run(result=msg)
             elif (isinstance(msg, SystemMessage)
                   and getattr(msg, "subtype", None) in ("status", "compact_boundary")
                   and not _of_subagent(msg)):
@@ -5026,6 +5049,7 @@ async def run_engine(  # type: ignore[return]
                 except Exception:
                     pass  # never let a malformed partial event break the turn
             elif isinstance(msg, RateLimitEvent):
+                _note_limit(client, msg.rate_limit_info)
                 yield _rate_limit_event(msg.rate_limit_info)
             elif isinstance(msg, ResultMessage):
                 for _note in _run_end["notes"]:
@@ -5125,6 +5149,7 @@ async def run_engine(  # type: ignore[return]
                     # api_error_status: HTTP status when run failed (e.g. 429 = rate-limited).
                     # None on success. Available since SDK v2.1.110.
                     "api_error_status": getattr(msg, "api_error_status", None),
+                    **_limit_facts(client, msg, _account_id),
                     **({"unfinished": True} if _run_end["unfinished"] else {}),
                     # Spec-022: per-turn cache/token metrics (facts from SDK usage)
                     "cache_read_tokens": _cache_read,

@@ -26,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 import engine as _engine
 import webapp as _webapp
 from claude_agent_sdk import (
-    AssistantMessage, ResultMessage, SystemMessage, TaskNotificationMessage, TaskStartedMessage, TextBlock,
+    AssistantMessage, RateLimitEvent, ResultMessage, SystemMessage, TaskNotificationMessage, TaskStartedMessage,
+    TextBlock,
 )
 from test_grok_wiring import (  # noqa: E402,F401 - fixtures used by name
     CHAT_ID, PROJECT_ID, SESSION_KEY, _auth, _sse_events, engines, fake_ctx, isolate,
@@ -49,6 +50,7 @@ class _Cli:
         self.asks_again = False     # ... and the model is asked once more before it answers
         self.writes_for = 0         # how long its final answer takes
         self.no_result = 0          # turns that end before the CLI says which session they were
+        self.refusals: list = []    # turns the usage limit cuts off: what the CLI says about it, or None
 
     def __call__(self, options=None, **_):
         client = _Client(self, options)
@@ -119,6 +121,10 @@ class _Client:
         if self.cli.no_result:
             self.cli.no_result -= 1
             return
+        if self.cli.refusals:
+            for message in self.refused(self.cli.refusals.pop(0)):
+                yield message
+            return
         heard = "; ".join(self.cli.told[self.session])
         yield AssistantMessage(content=[TextBlock(text=f"heard: {heard}")], model="claude-opus-5-5",
                                usage={"input_tokens": 1000}, parent_tool_use_id=None)
@@ -143,6 +149,14 @@ class _Client:
         """How a turn the CLI starts itself begins (recorded on CLI 2.1.358)."""
         return (SystemMessage(subtype="init", data={"session_id": self.session, "model": "opus"}),
                 SystemMessage(subtype="status", data={"status": "requesting"}))
+
+    def refused(self, limit=None):
+        """A turn at a spent usage limit. The CLI reports the window when its state changes, so only
+        the first refusal names it."""
+        return (*([RateLimitEvent(rate_limit_info=limit, uuid="u", session_id=self.session)] if limit else []),
+                AssistantMessage(content=[TextBlock(text="You've hit your 5-hour limit")], model="<synthetic>"),
+                ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=True,
+                              num_turns=1, session_id=self.session, api_error_status=429))
 
     def answers(self, text):
         # a grown context: the meter's last event goes out as the run is being closed

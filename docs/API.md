@@ -659,6 +659,20 @@ Records are persisted in `data/deferred.json` (survives restarts).
 
 **Busy re-queue:** If the project slot is busy at fire time, `fire_at` is pushed forward 5 minutes and `attempts` is incremented. After `DEFERRED_MAX_ATTEMPTS` (default 5) the record is marked `failed` and surfaced in the cockpit.
 
+**A turn the usage limit cut off** leaves a record of its own (`auto_resume: true`) when the project's
+`auto_resume_mode` is `ask` (status `awaiting_confirmation`) or `always` (`pending`). It comes after every
+Claude turn of a chat: one you sent, a queued one, one Claude started itself. Such a record names the chat
+(`project_id`, `chat_id`, `resume_session_id`) and, when the refusal said so, `limit_account`, `limit_type`
+and `limit_resets_at`: it fires at that time, or earlier when that very window reads below
+`DEFERRED_FREE_THRESHOLD`. It goes through the chat's own queue, so the turn runs on the chat's session,
+model and subscription. A chat has one open record at a time; a message of yours that is answered cancels
+it, and so does a new session or a move to another engine or a local model (`error` says why).
+- `POST /api/deferred/{id}/confirm` with `{decision: "yes"|"no", remember?: bool}` answers the question; "no"
+  also takes back an earlier "yes".
+- Bus event `rate_limit_prompt` `{deferred_id, chat_id?, resets_at_display}` asks it, `rate_limit_answered`
+  `{deferred_id, chat_id?}` takes it back. `run_end` of a turn the limit cut off carries `limit_resets` (local time,
+  `""` when unknown).
+
 **Env vars:** `DEFERRED_POLL_SEC` (default 30), `DEFERRED_MAX_ATTEMPTS` (default 5), `DEFERRED_FREE_THRESHOLD` (default 0.10).
 
 **Schedules integration:** Pending deferred records appear in `GET /api/schedules` with `source: "deferred"`.

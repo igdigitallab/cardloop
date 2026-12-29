@@ -444,7 +444,10 @@ async def _push_notify_run_end(session_key: str, event: dict) -> None:
     is_ok = outcome == "ok"
     # spec-063 Stage 2a: background (autonomous) runs push a distinct 🌙 notification with a
     # preview of the reply — "this happened while you were away", deep-linked to the project.
-    if event.get("source") == "bg":
+    if "limit_resets" in event:
+        title = "⏳ " + project_name
+        body = "Stopped at the usage limit" + (f", resets ~{event['limit_resets']}" if event["limit_resets"] else "")
+    elif event.get("source") == "bg":
         _preview = (event.get("preview") or "").strip()
         title = "🌙 " + project_name
         body = _preview[:140] if _preview else "Background run finished"
@@ -934,12 +937,12 @@ def _live_client_context(session_key: str) -> "tuple[str | None, str | None, boo
             bool(getattr(meter, "local", False)))
 
 
-def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
-                  note: bool = False, event: "dict | None" = None) -> None:
+def _bg_run_event(session_key: str, phase: str, text: "str | None" = None, note: bool = False,
+                  event: "dict | None" = None, result: "dict | None" = None) -> None:
     """Engine-drain callback (sync, never raises): phase ∈ start|text|event|end. `note` marks a
     progress note (engine.PROGRESS_NOTES) — shown like any text, never used as the preview.
-    `event` (spec-102) is a `context` or compaction event of the autonomous turn. Every event of
-    the run carries the owning chat's id."""
+    `event` (spec-102) is a `context` or compaction event of the autonomous turn; `result`, at its end,
+    is how it ended. Every event of the run carries the owning chat's id."""
     try:
         if phase == "start":
             _bg_run_reading.pop(session_key, None)
@@ -1020,10 +1023,13 @@ def _bg_run_event(session_key: str, phase: str, text: "str | None" = None,
             _end_ev = _live_turn_append(session_key, {
                 "kind": "run_end", "source": "bg", "outcome": "ok",
                 "run_id": run_id, "preview": preview[:200],
-                "session_id": _bg_sid, "provider": "claude", **_cid})
+                "session_id": _bg_sid, "provider": "claude", **_limit_note(_WEBAPP_CTX, result), **_cid})
             if _bg_run_buffered.pop(session_key, False):
                 _live_turn_finish(session_key, "done")
             _bus_publish(session_key, _end_ev)
+            if owner and _WEBAPP_CTX is not None and result:
+                _spawn_bg(_maybe_auto_resume(_WEBAPP_CTX, session_key, "", result, resume_session_id=_bg_sid,
+                                             project_id=owner[0], chat_id=owner[1]))
             if _WEBAPP_CTX is not None and _chat_queue_get(session_key):
                 # what was waiting for this answer goes now, not at the next look of the backstop
                 _spawn_bg(_chat_queue_redrain_soon(_WEBAPP_CTX, session_key))
@@ -3469,6 +3475,7 @@ def _collect_projects(ctx: dict) -> list[dict]:
             "favorite": pid in fav_set,
             "type": b.get("type"),
             "autopilot": _autopilot.get_project_mode(b),
+            "auto_resume_mode": b.get("auto_resume_mode") or "",     # else Settings shows, and saves, the default
             # spec-075: per-project context-pack override (None = inherit global true)
             "context_pack_enabled": b.get("context_pack_enabled"),
             "board_provider": providers.normalize(b.get("board_provider")),
@@ -10519,6 +10526,22 @@ def _resume_mode_for(project: dict) -> str:
     return "always" if _AUTO_RESUME_ON_RATE_LIMIT else "ask"
 
 
+_RESUME_PROMPT = "The usage limit that cut you off has reset. Continue exactly where you stopped."
+
+
+def _open_resumes(records: list, session_key: str, chat_id: str) -> list:
+    """What still waits to go on after a limit reset in this chat: asked about, or approved."""
+    return [r for r in records if r.get("auto_resume") and r.get("session_key") == session_key
+            and r.get("chat_id") == chat_id and r.get("status") in ("awaiting_confirmation", "pending")]
+
+
+def _resume_answered(record: dict) -> None:
+    """Take the question off every window that shows it."""
+    _bus_publish(record.get("session_key") or "", {
+        "kind": "rate_limit_answered", "deferred_id": record["id"],
+        **({"chat_id": record["chat_id"]} if record.get("chat_id") else {})}, persist=False)
+
+
 async def _maybe_auto_resume(
     ctx: dict,
     session_key: str,
@@ -10526,36 +10549,56 @@ async def _maybe_auto_resume(
     last_result_event: "dict | None",
     resume_session_id: "str | None" = None,
     parent_auto_resume_count: int = 0,
+    project_id: "str | None" = None,
+    chat_id: "str | None" = None,
+    typed: bool = False,
+    subscription: bool = True,
 ) -> None:
-    """Phase D + spec-051: resume after a rate-limit, per project policy.
+    """Phase D + spec-051: go on after a usage limit resets, per project policy.
 
-    Called after any run completes (run_agent, api_project_chat, _run_card,
-    _execute_deferred). If the run ended with api_error_status=429, consults the
-    project's auto_resume_mode (_resume_mode_for):
+    Called after every Claude run: a chat turn (sent, queued, or started by Claude itself), a card,
+    a deferred run. If the run ended with api_error_status=429, consults the project's
+    auto_resume_mode (_resume_mode_for):
     - always → create a fire_on_reset deferred record (status "pending"), silent.
     - ask    → create the record as "awaiting_confirmation" and publish a
                rate_limit_prompt event to the project chat (Yes/No + remember).
                api_deferred_confirm flips it to "pending" on Yes.
     - never  → do nothing.
 
+    With a `chat_id` the record is that chat's: the question shows there, and the chat goes on in its
+    own conversation, on its own model and subscription (_resume_chat). It keeps ONE open record,
+    however many of its turns hit the same limit, and drops it when a message the operator `typed`
+    was answered, on any engine: the chat has gone on without it. A turn that does not spend a Claude
+    `subscription` (another engine, a local model) is never asked about.
+
     Chain guard: if parent_auto_resume_count >= AUTO_RESUME_MAX, notifies the
     operator instead of creating another auto-resume record.
 
-    Does nothing (silently) when:
-    - last_result_event is None or api_error_status != 429
-    - session_key not found in topics
-    - _DEFERRED_FILE is not initialised (deferred system not started)
-    - project policy is "never"
+    Does nothing (silently) when the project is unknown, its policy is "never", or
+    _DEFERRED_FILE is not initialised (deferred system not started).
     """
-    if last_result_event is None:
+    if last_result_event is None or _DEFERRED_FILE is None:
         return
+    records = _load_deferred()
+    waiting = _open_resumes(records, session_key, chat_id) if chat_id else []
     if last_result_event.get("api_error_status") != 429:
+        if typed and chat_id and not last_result_event.get("is_error"):
+            for rec in waiting:
+                rec.update(status="cancelled", error="the chat went on")
+            if waiting:
+                _save_deferred(records)
+            for rec in waiting:
+                _resume_answered(rec)
+            for item in _chat_queue_get(session_key):    # the reset came while the message was being answered
+                if item.get("auto_resume_count") and item.get("chat_id") == chat_id:
+                    _chat_queue_delete(session_key, item["id"])
         return
-    if _DEFERRED_FILE is None:
+    if waiting or not subscription:
         return
 
-    topics = ctx.get("topics") or {}
-    topic = topics.get(session_key)
+    topic = (ctx.get("topics") or {}).get(session_key)
+    if topic is None and project_id:
+        topic = _find_project_by_id(ctx, project_id)    # a free chat has no topic
     if topic is None:
         return
 
@@ -10563,7 +10606,7 @@ async def _maybe_auto_resume(
     if mode == "never":
         return
 
-    project_name = topic.get("project", "unknown")
+    project_name = topic.get("project") or topic.get("name") or "unknown"
 
     # Loop guard
     if parent_auto_resume_count >= _AUTO_RESUME_MAX:
@@ -10576,18 +10619,15 @@ async def _maybe_auto_resume(
 
     # Build continuation prompt (resume_session_id preserves context in the SDK)
     short_original = original_prompt[:200]
-    continuation_prompt = (
-        f"Continue the interrupted task exactly where you stopped. "
-        f"Original request: {short_original}"
-    )
-
-    resets_at_str = _get_resets_at_display(ctx)
+    resets_at_str = _get_resets_at_display(ctx, last_result_event)
 
     record = {
         "id": _new_deferred_id(),
         "project": project_name,
         "session_key": session_key,
-        "prompt": continuation_prompt,
+        "prompt": _RESUME_PROMPT if chat_id else (
+            f"Continue the interrupted task exactly where you stopped. "
+            f"Original request: {short_original}"),
         "fire_at": None,
         "fire_on_reset": True,
         "created": _utcnow_iso(),
@@ -10602,8 +10642,12 @@ async def _maybe_auto_resume(
         "auto_resume_count": parent_auto_resume_count + 1,
         "resume_session_id": resume_session_id,
         "original_prompt_preview": short_original,
+        "resets_at_display": resets_at_str,
+        **({"project_id": project_id, "chat_id": chat_id} if chat_id else {}),
+        # the refusal's own words: whose limit, which window, until when
+        **{k: last_result_event[k] for k in ("limit_account", "limit_type", "limit_resets_at")
+           if last_result_event.get(k)},
     }
-    records = _load_deferred()
     records.append(record)
     _save_deferred(records)
 
@@ -10626,6 +10670,7 @@ async def _maybe_auto_resume(
                 "session_key": session_key,
                 "resets_at_display": resets_at_str,
                 "original_prompt_preview": short_original,
+                **({"chat_id": chat_id} if chat_id else {}),
             })
         except Exception as e:
             print(f"[auto_resume] prompt publish error: {e}")
@@ -10636,17 +10681,53 @@ async def _maybe_auto_resume(
         )
 
 
-def _get_resets_at_display(ctx: dict) -> str:
-    """Returns a human-readable local-time string (OPERATOR_TZ, default UTC) for the next rate-limit reset, or ''."""
+def _resume_chat(ctx: dict, record: dict) -> "str | None":
+    """Queue the continuation a limit reset has made possible, in the chat it was cut off in. Its own
+    queue, so the turn runs on the chat's session, model and subscription and waits its turn like
+    any message. Returns why it cannot be done any more, or None."""
+    chat = _chat_record(ctx, record["chat_id"])
+    if chat is None:
+        return "the chat no longer exists"
+    if _chat_provider(chat) != "claude":
+        return "the chat runs on another engine now"
+    project = (ctx.get("topics") or {}).get(record["session_key"]) or _find_project_by_id(ctx, record.get("project_id")) or {}
+    if chat.get("backend") or project.get("backend"):
+        return "the chat runs on a local model now"
+    if record.get("resume_session_id") and chat.get("session_id") != record["resume_session_id"]:
+        return "the chat has a new session"
+    item = _chat_queue_enqueue(record["session_key"], record["prompt"], record["chat_id"], record.get("project_id"))
+    if item is None:
+        return "the chat's queue is full"
+    item["auto_resume_count"] = record.get("auto_resume_count", 1)
+    _chat_queue_flush()
+    return None
+
+
+def _limit_note(ctx: "dict | None", result: "dict | None") -> dict:
+    """For a run's end event: the usage limit cut it off, and when that resets ("" = not known)."""
+    if (result or {}).get("api_error_status") != 429:
+        return {}
+    return {"limit_resets": _get_resets_at_display(ctx or {}, result)}
+
+
+def _get_resets_at_display(ctx: dict, result: "dict | None" = None) -> str:
+    """Returns a human-readable local-time string (OPERATOR_TZ, default the server's) for the next rate-limit reset, or ''.
+    A `result` the limit cut off names the time itself, or at least the subscription to look it up for."""
     try:
         from zoneinfo import ZoneInfo
-        tz = ZoneInfo(os.environ.get("OPERATOR_TZ", "UTC"))
-        # The oauth reading when fresh, else the passive snapshot from the last run's events.
-        fresh = _usage_cache.get("data")
-        if not fresh or (time.time() - _usage_cache.get("ts", 0)) > _USAGE_TTL:
-            fresh = None
-        lead = _lead_plan_window(fresh) or _lead_plan_window(ctx.get("rate_limits") or {})
-        resets_at = lead[1].get("resets_at") if lead else None
+        tz = ZoneInfo(os.environ["OPERATOR_TZ"]) if os.environ.get("OPERATOR_TZ") else None
+        resets_at = (result or {}).get("limit_resets_at")
+        account = (result or {}).get("limit_account")
+        if not resets_at and account and account != _accounts.active_id():
+            lead = _lead_plan_window((_usage_cache_others.get(account) or {}).get("limits"))
+            resets_at = lead[1].get("resets_at") if lead else None
+        elif not resets_at:
+            # The oauth reading when fresh, else the passive snapshot from the last run's events.
+            fresh = _usage_cache.get("data")
+            if not fresh or (time.time() - _usage_cache.get("ts", 0)) > _USAGE_TTL:
+                fresh = None
+            lead = _lead_plan_window(fresh) or _lead_plan_window(ctx.get("rate_limits") or {})
+            resets_at = lead[1].get("resets_at") if lead else None
         if not resets_at:
             return ""
         dt = datetime.fromtimestamp(float(resets_at), tz=tz)
@@ -10679,6 +10760,22 @@ def _save_deferred(records: list) -> None:
     os.replace(str(tmp), str(_DEFERRED_FILE))
 
 
+def _store_deferred(record: dict) -> None:
+    """Write one record back. The file is read again: what was asked, answered or cancelled while the
+    caller waited for something stays."""
+    records = _load_deferred()
+    for i, known in enumerate(records):
+        if known["id"] == record["id"]:
+            records[i] = record
+            _save_deferred(records)
+            return
+
+
+def _pending_deferred(record_id: str) -> "dict | None":
+    """The record as it is now, or None when it no longer waits to run."""
+    return next((r for r in _load_deferred() if r["id"] == record_id and r.get("status") == "pending"), None)
+
+
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -10706,6 +10803,17 @@ async def _get_cached_usage_data(ctx: dict) -> dict:
         if not cached:
             cached = ctx.get("rate_limits") or {}
     return cached or {}
+
+
+async def _limits_of(ctx: dict, account: "str | None") -> dict:
+    """The usage windows of one subscription (None = the active one), {} when they cannot be read."""
+    try:
+        if not account or account == _accounts.active_id():
+            return await _get_cached_usage_data(ctx)
+        return (await _other_account_limits(account)).get("limits") or {}
+    except Exception as exc:
+        print(f"[deferred_loop] usage fetch error: {exc!r}")
+        return {}
 
 
 async def _notify_operator(ctx: dict, text: str) -> None:
@@ -10817,7 +10925,7 @@ async def _execute_deferred(ctx: dict, record: dict) -> None:
         if rec:
             rec["status"] = "fired"
             rec["error"] = None
-            _save_deferred(records)
+            _store_deferred(rec)
         notify_text = (
             f"[OK] Deferred run complete [{record['project']}]: {result_text[:200]}"
             if result_text else
@@ -10843,7 +10951,7 @@ async def _execute_deferred(ctx: dict, record: dict) -> None:
         if rec:
             rec["status"] = "failed"
             rec["error"] = str(e)[:200]
-            _save_deferred(records)
+            _store_deferred(rec)
         await _notify_operator(ctx, f"[ERROR] Deferred run failed [{record.get('project', '?')}]: {e}")
     finally:
         ctx["running"].pop(session_key, None)
@@ -10862,11 +10970,16 @@ async def _deferred_loop(ctx: dict) -> None:
     await asyncio.sleep(15)
     while True:
         try:
-            records = _load_deferred()
-            changed = False
-            for record in records:
+            for record in _load_deferred():
                 if record.get("status") != "pending":
                     continue
+                usage: dict = {}
+                if record.get("fire_on_reset"):
+                    usage = await _limits_of(ctx, record.get("limit_account"))
+                record = _pending_deferred(record["id"])
+                if record is None:
+                    continue        # answered or cancelled while we asked
+                changed = False
                 fire_on_reset = record.get("fire_on_reset", False)
                 fire_at = record.get("fire_at")
                 fire_now = False
@@ -10874,16 +10987,22 @@ async def _deferred_loop(ctx: dict) -> None:
                 if fire_on_reset:
                     reset_unknown = False
                     try:
-                        usage = await _get_cached_usage_data(ctx)
-                        # The window that blocks or will block — the 5-hour one on Pro/Max,
-                        # the weekly one on a plan without it, a spent weekly over a fresh
-                        # 5-hour window. Never assume a particular key exists.
-                        lead = _lead_plan_window(usage)
-                        limit = lead[1] if lead else None
-                        if limit is None:
+                        # The window that refused the run, when it said which; else the one that
+                        # blocks or will block — the 5-hour one on Pro/Max, the weekly one on a
+                        # plan without it, a spent weekly over a fresh 5-hour window. Never
+                        # assume a particular key exists.
+                        limit = usage.get(record.get("limit_type") or "")
+                        if limit is None and not record.get("limit_type"):
+                            lead = _lead_plan_window(usage)
+                            limit = lead[1] if lead else None
+                        said = record.get("limit_resets_at")
+                        if limit is None and not said:
                             reset_unknown = True
                         else:
+                            limit = limit or {}
                             util = limit.get("utilization")
+                            if (limit.get("ts") or float("inf")) < (_iso_to_unix(record.get("created") or "") or 0):
+                                util = None     # read before the refusal: it cannot show the reset
                             strict_reset = record.get("strict_reset")
                             if (not strict_reset) and util is not None and util < _DEFERRED_FREE_THRESHOLD:
                                 # Free-window shortcut: auto-resume records fire early when
@@ -10891,7 +11010,7 @@ async def _deferred_loop(ctx: dict) -> None:
                                 # records skip this and wait for the actual reset boundary.
                                 fire_now = True
                             else:
-                                resets_at = limit.get("resets_at")
+                                resets_at = said or limit.get("resets_at")
                                 if resets_at is None:
                                     reset_unknown = True
                                 else:
@@ -10919,7 +11038,7 @@ async def _deferred_loop(ctx: dict) -> None:
                                         # so the moving-target problem doesn't affect them.
                                         fire_now = (time.time() >= resets_at + jitter)
                     except Exception as e:
-                        print(f"[deferred_loop] usage fetch error: {e}")
+                        print(f"[deferred_loop] {record['id']}: {e!r}")
                         reset_unknown = True
 
                     if reset_unknown and not fire_now:
@@ -10937,7 +11056,7 @@ async def _deferred_loop(ctx: dict) -> None:
                         else:
                             if record.get("reset_wait_reason") != "usage_unavailable":
                                 record["reset_wait_reason"] = "usage_unavailable"
-                                changed = True
+                                _store_deferred(record)
                             _el = int(elapsed) if elapsed is not None else "?"
                             print(f"[deferred_loop] {record['id']}: reset boundary unavailable, waiting for fallback (elapsed={_el}s / {_DEFERRED_RESET_FALLBACK_SEC}s)")
                             continue
@@ -10954,7 +11073,19 @@ async def _deferred_loop(ctx: dict) -> None:
                 else:
                     continue
 
+                if changed:
+                    _store_deferred(record)
                 if not fire_now:
+                    continue
+
+                if record.get("chat_id"):
+                    why = _resume_chat(ctx, record)
+                    record.update(status="cancelled" if why else "fired", error=why,
+                                  fired_at=None if why else _utcnow_iso())
+                    _store_deferred(record)
+                    await _notify_operator(ctx, f"[WARN] {record['project']}: not continued after the limit reset, {why}"
+                                           if why else f"[START] {record['project']}: the limit has reset, continuing")
+                    await _chat_queue_drain_one(ctx, record["session_key"])
                     continue
 
                 if _deferred_wait(ctx, record) or _cli_taken(record["session_key"]):
@@ -10964,12 +11095,10 @@ async def _deferred_loop(ctx: dict) -> None:
                 k = record["session_key"]
                 if ctx["running"].get(k):
                     record["attempts"] = record.get("attempts", 0) + 1
-                    changed = True
                     if record["attempts"] >= _DEFERRED_MAX_ATTEMPTS:
                         record["status"] = "failed"
                         record["error"] = "project busy after max attempts"
-                        _save_deferred(records)
-                        changed = False
+                        _store_deferred(record)
                         await _notify_operator(
                             ctx,
                             f"[ERROR] Deferred run {record['id']} failed: project busy after {_DEFERRED_MAX_ATTEMPTS} attempts"
@@ -10978,15 +11107,13 @@ async def _deferred_loop(ctx: dict) -> None:
                         record["fire_at"] = _unix_to_iso(time.time() + 300)
                         record["fire_on_reset"] = False
                         record.pop("_jitter", None)
-                        _save_deferred(records)
-                        changed = False
+                        _store_deferred(record)
                     continue
 
                 # Fire: mark synchronously before any await
                 record["status"] = "fired"
                 record["fired_at"] = _utcnow_iso()
-                _save_deferred(records)
-                changed = False
+                _store_deferred(record)
                 await _notify_operator(
                     ctx,
                     f"[START] Starting deferred run [{record['project']}]: {record['prompt'][:80]}..."
@@ -10994,9 +11121,6 @@ async def _deferred_loop(ctx: dict) -> None:
                 # Reserve running lock synchronously before creating task
                 ctx["running"][k] = True
                 _spawn_bg(_execute_deferred(ctx, record))
-
-            if changed:
-                _save_deferred(records)
         except Exception as e:
             print(f"[deferred_loop] error: {e}")
 
@@ -11101,6 +11225,8 @@ async def api_deferred_delete(req: web.Request) -> web.Response:
         return web.json_response({"error": f"already {status}"}, status=409)
     rec["status"] = "cancelled"
     _save_deferred(records)
+    if rec.get("auto_resume"):
+        _resume_answered(rec)
     return web.json_response({"cancelled": True})
 
 
@@ -11110,9 +11236,9 @@ def _set_project_resume_mode(ctx: dict, session_key: str, mode: str) -> int:
     topics = ctx.get("topics") or {}
     topic = topics.get(session_key)
     if topic is None:
-        return 0
-    cwd = topic.get("cwd")
+        return 0        # a free chat: it has no settings page to take the answer back on
     val = mode if mode in ("always", "never") else None
+    cwd = topic.get("cwd")
     changed = 0
     for b in topics.values():
         if b.get("cwd") == cwd:
@@ -11151,17 +11277,19 @@ async def api_deferred_confirm(req: web.Request) -> web.Response:
         return web.json_response({"error": "not found"}, status=404)
 
     status = rec.get("status")
-    if status != "awaiting_confirmation":
+    if status != "awaiting_confirmation" and not (status == "pending" and decision == "no"):
         # Already resolved (fired/cancelled/pending) → idempotent no-op.
         return web.json_response({"ok": True, "status": status, "noop": True})
 
     rec["status"] = "pending" if decision == "yes" else "cancelled"
     _save_deferred(records)
+    _resume_answered(rec)
 
     policy = None
     if remember:
         policy = "always" if decision == "yes" else "never"
-        _set_project_resume_mode(ctx, rec.get("session_key", ""), policy)
+        if not _set_project_resume_mode(ctx, rec.get("session_key", ""), policy):
+            policy = None
 
     return web.json_response({"ok": True, "status": rec["status"], "remembered": policy})
 
@@ -16888,10 +17016,20 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         outcome = "ok"
         # spec-071 parity: close the live-turn ring so /live stops reporting a running turn.
         _live_turn_finish(session_key, "done")
+        if not _q_compact:
+            try:
+                _resumed = int(item.get("auto_resume_count") or 0)
+                await _maybe_auto_resume(
+                    ctx, session_key, prompt, _q_result, resume_session_id=_q_run_sid,
+                    parent_auto_resume_count=_resumed, project_id=_project_id, chat_id=_resolved_chat_id,
+                    typed=not _resumed and not prompt.startswith((_BG_CONTINUE_PREFIX, _AGENT_STOP_PREFIX)),
+                    subscription=spec.is_default and not _q_backend)
+            except Exception as _res_exc:
+                print(f"[auto_resume] {session_key}: {_res_exc!r}")
         # Seq-tag run_end too (see run_start above) — the turn dict is still in _live_turns
         # (drop is scheduled _LIVE_TURN_RETAIN_SEC later), so appending here is safe and
         # makes the completion signal replayable across a reconnect.
-        _run_end_ev = _live_turn_append(session_key, {"kind": "run_end", "source": "chat", "outcome": "ok", "run_id": run_id, "provider": provider, "session_id": _q_run_sid, **_cid})
+        _run_end_ev = _live_turn_append(session_key, {"kind": "run_end", "source": "chat", "outcome": "ok", "run_id": run_id, "provider": provider, "session_id": _q_run_sid, **(_limit_note(ctx, _q_result) if spec.is_default and not _q_backend else {}), **_cid})
         _bus_publish(session_key, _run_end_ev)
 
     except Exception as e:
@@ -18437,14 +18575,17 @@ async def api_project_chat(req: web.Request) -> web.Response:
             )
 
         # Phase D: auto-resume if killed by rate-limit (before lock release so session_key is valid)
-        if _provider_for_run == "claude":
-            _resume_sid_chat = ctx["sessions"].get(session_key)
+        if not _is_compact:
             await _maybe_auto_resume(
                 ctx=ctx,
                 session_key=session_key,
                 original_prompt=prompt,
                 last_result_event=_chat_last_result_event,
-                resume_session_id=_resume_sid_chat,
+                resume_session_id=_chat_run_sid,
+                project_id=project["id"],
+                chat_id=_active_chat_id_for_run,
+                typed=True,
+                subscription=_spec.is_default and not _run_backend,
             )
 
     finally:
@@ -18470,6 +18611,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
             "run_id": _chat_run_id,
             "provider": _provider_for_run,
             "session_id": _chat_run_sid,
+            **(_limit_note(ctx, _chat_last_result_event) if _spec.is_default and not _run_backend else {}),
             **({"chat_id": _active_chat_id_for_run} if _active_chat_id_for_run else {}),
         })
         _bus_publish(session_key, _run_end_ev, persist=True)

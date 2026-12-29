@@ -1086,10 +1086,16 @@ export interface ActivityEventSessionRotated {
 export interface ActivityEventRateLimitPrompt {
   kind: 'rate_limit_prompt'
   deferred_id: string
-  project: string
-  session_key: string
-  resets_at_display: string
-  original_prompt_preview: string
+  /** The chat that was cut off; absent for a card's run. */
+  chat_id?: string
+  resets_at_display?: string
+}
+
+/** The question above is off: answered in some window, or the chat has gone on without it. */
+export interface ActivityEventRateLimitAnswered {
+  kind: 'rate_limit_answered'
+  deferred_id: string
+  chat_id?: string
 }
 
 // ─── Spec-052: board event surfaced in chat stream ────────────────────────────
@@ -1159,6 +1165,7 @@ export type ActivityEvent =
   | ActivityEventPeerMessage
   | ActivityEventMonitor
   | ActivityEventRateLimitPrompt
+  | ActivityEventRateLimitAnswered
   | ActivityEventBoard
   | ActivityEventSessionRotated
   | ActivityEventSessionDeleted

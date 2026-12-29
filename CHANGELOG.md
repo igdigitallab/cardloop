@@ -52,6 +52,26 @@ Versions follow semver-like conventions (0.x while the project is under active d
 - Fixed: a message sent to a chat that had been deleted, or was deleted while the message waited, ran in
   another chat's session. It is now refused.
 
+### Fixed — work that stopped without a word
+- **A usage limit reached while Claude works on its own.** The question "continue when it resets?" came only
+  after a message you had sent yourself. A queued message, the wake about a finished agent and a turn Claude
+  starts itself just stopped. All of them ask now, once per chat, and the phone notification says "Stopped at
+  the usage limit, resets ~21:10" instead of "Run finished".
+- The continuation runs in the chat that was cut off, on its model and subscription. It used to run in the
+  project's active chat. The question shows only in that chat, survives a reload with its time, reaches a
+  phone that was asleep, and goes away once you have written there or answered in another window.
+- **A board card lasts until its background work is over.** A card whose agent started a background sub-agent
+  moved to Review on "I will report back", and the sub-agent died with the run. The card now waits, gets the
+  result and writes its report. A forgotten server holds it for 5 minutes at most, and the report names it.
+  If the agent never reports back, the Claude process dies, or the usage limit or another API error cuts the
+  run off, the card goes to Failed, not to Review.
+- A finished sub-agent of a card no longer wakes the chat you happen to be in.
+- **A background task can be stopped from the panel.** The × on a running row only hid it, while a monitor
+  went on waking the agent. A running row now has Stop, and "stop agents" covers monitors and the agents of
+  a board card too.
+- The session list no longer runs off the bottom of a short screen, and no list or panel flashes in the
+  wrong place when it opens.
+
 ### Added — a local model that can do what a subscription does
 - **Its real context window.** A chat on the local backend was drawn against the cloud window ("60K / 1M"),
   and the CLI assumed 200K for a model it does not know, while ollama silently drops the start of an

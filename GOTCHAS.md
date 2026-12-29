@@ -255,6 +255,14 @@ Operator runbook → `docs/GROK.md`. Everything below was measured on grok 1.0.4
   their settings sliders, in the root-fix C cleanup). A stuck turn is bounded only by
   `LIVE_CLIENT_MAX_PIN_SEC` (4h without a message from the CLI, persistent clients) and the silence limits of `engine._whole_run` (cards).
   Do not assume a 5/30-minute watchdog will rescue a hung turn — it will not.
+- **A usage limit is asked about at the end of EVERY Claude turn (`webapp._maybe_auto_resume`).** Four places
+  end one: the direct POST, `_chat_queue_execute`, `_bg_run_event("end")` (turns Claude starts itself) and
+  `_execute_deferred`; a new way to run a chat turn has to call it too, or that turn stops at the limit
+  without a word. A chat's record fires through the chat's queue, never through `_execute_deferred`: that one
+  runs on the project's model, account and ACTIVE session. The reset time is the refusal's own
+  (`RateLimitEvent` with status `rejected`, kept on the client because the CLI reports a change only); the
+  usage reading is for early resets, and only the window that refused, on the subscription that refused, read
+  after the refusal, counts. Tests: `tests/test_limit_resume.py`.
 - **A card's run lasts as long as its work, not as long as its first turn (`engine._whole_run`).** A turn may
   end on "I started an agent and will report back"; the CLI starts the next turn itself when the agent is
   done, but a card's client is closed after the run and takes the agent along, so the card used to land in

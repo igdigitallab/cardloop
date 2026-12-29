@@ -29,6 +29,8 @@ Script selection is a marker substring in the prompt (checked in order below):
                  flight — e.g. that Stop stays reachable)
   "e2e:text"  -> three text_delta chunks + a final text + result (tests plain
                  streaming: no duplicate/chopped bubbles)
+  "e2e:limit" -> what a turn at a spent usage limit ends with: the CLI's sentence and a 429 result
+                 that names the reset (tests the question "continue when it resets?")
   "e2e:bigctx" -> one reply at a 612K context (a session ready to compact)
   "e2e:compactfail" -> a compaction that fails: `compact_start`, a pause, `compact_failed`; the old
                  size stays (typed as `/compact e2e:compactfail` it is the manual one)
@@ -439,6 +441,14 @@ async def _script(
         ])
         yield {"type": "result", "session_id": sid, "cost_usd": 0.0,
                "cache_read_tokens": 0, "fresh_tokens": 0}
+        return
+
+    if "e2e:limit" in prompt:
+        text = "You've hit your 5-hour limit"
+        yield {"type": "text", "text": text}
+        _append_transcript(cwd, sid, prompt, text)
+        yield {"type": "result", "session_id": sid, "cost_usd": 0.0, "is_error": True, "api_error_status": 429,
+               "limit_account": "main", "limit_type": "five_hour", "limit_resets_at": int(time.time()) + 3600}
         return
 
     if "e2e:toolonly" in prompt:
