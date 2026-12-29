@@ -253,8 +253,21 @@ Operator runbook → `docs/GROK.md`. Everything below was measured on grok 1.0.4
 - **There is NO turn watchdog.** The stall interrupt was removed in spec-039 and the
   `MAX_SECONDS` "task ceiling" never had an enforcement site (both were deleted, along with
   their settings sliders, in the root-fix C cleanup). A stuck turn is bounded only by
-  `LIVE_CLIENT_MAX_PIN_SEC` (4h without a message from the CLI, persistent clients) and `CARD_LINGER_MAX_SEC` (card linger).
+  `LIVE_CLIENT_MAX_PIN_SEC` (4h without a message from the CLI, persistent clients) and the silence limits of `engine._whole_run` (cards).
   Do not assume a 5/30-minute watchdog will rescue a hung turn — it will not.
+- **A card's run lasts as long as its work, not as long as its first turn (`engine._whole_run`).** A turn may
+  end on "I started an agent and will report back"; the CLI starts the next turn itself when the agent is
+  done, but a card's client is closed after the run and takes the agent along, so the card used to land in
+  Review on that sentence. The run now reads on while the CLI lists background tasks
+  (`background_tasks_changed`) or owes a turn about one, and hands out ONE `result`, the last. Traps:
+  (1) never put `asyncio.wait_for` around `stream.__anext__()`: its timeout cancels the read, that ends the
+  generator, and the next read says the stream is over (the old wait gave up after 30 s this way);
+  (2) rows of a card carry `card: true`: no chat waits for them and their end wakes none (the wake went to
+  whatever chat was on screen); (3) a background command counts too, but only for `CARD_LINGER_MAX_SEC` of
+  silence, because a forgotten dev server never ends; (4) an agent or a turn given up, or a CLI that died meanwhile,
+  marks the result `unfinished` and the card goes to Failed, as it does after an API error or without a result: in
+  Review with a clean outcome the janitor would archive it as done; (5) closing the client before the CLI has answered `interrupt()` leaves the Stop request
+  hanging for 60 s. Tests: `tests/test_card_linger.py`, live: `tools/live_smoke.py --only card`.
 - **File intake:** files uploaded via the cockpit are stored in `data/inbox/` (max 20 MB). The inbox grows — add cleanup if desired.
 - **Files explorer reach = `fs_browser.py`, not the route handlers.** The Files tab can leave the project cwd, so the deny rules are the security boundary: `$HOME` + `FILES_EXTRA_ROOTS` (default `/tmp`; empty string disables) + the project cwd; **every top-level dot entry under `$HOME` is hidden by default** (deny-by-default, because the list of places tools drop secrets never ends) with ONE exception, `~/.claude/projects/<slug>/memory/`, since agents report those paths constantly. A project cwd equal to `$HOME` or an ancestor grants nothing extra (it would reopen `.ssh`). Saves are `PUT /api/fs/file` with a string `rev`; a stale `rev` is a 409, never a silent clobber — the agent edits the same files. ⚠️ `POST /api/global/file` shipped for months without the sensitive-dir gate its GET twin had (it could overwrite `~/.ssh/authorized_keys`); if you add another write path, copy the policy from `fs_browser.py`, not from the legacy handlers.
 - **Files `raw` and the cockpit's own `data/`.** `permitted()` denies `data/` (safe, VAPID private key, `touched/` log, accounts) except `data/inbox/` — a security review found all of it reachable because `data/` sits inside `$HOME` with no dot component, and `raw` serves 100 MB, not 1 MB. Traps that are easy to reintroduce: (1) aiohttp `FileResponse` answers `Accept-Encoding: gzip` with `<file>.gz` when it exists, a name that never went through the policy — `_PlainFileResponse` strips the header; (2) `raw` headers ARE the XSS defence (CSP `sandbox` on images/media, forced attachment for html/xml/svgz), and the blanket `X-Frame-Options: DENY` must be overridden to SAMEORIGIN for PDFs or the preview shows nothing; Chrome will not render a PDF under a sandbox CSP; (3) `recent` judges a symlink by its target, like `list_dir`.

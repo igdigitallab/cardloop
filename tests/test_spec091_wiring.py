@@ -791,9 +791,9 @@ async def test_g7_run_engine_wires_the_model_lookup_from_effective_agents(isolat
     captured_lookup = {}
     real_maker = engine._make_post_tool_use_hook
 
-    def _spy_maker(project_name, session_key, agent_model_lookup=None):
+    def _spy_maker(project_name, session_key, agent_model_lookup=None, **rest):
         captured_lookup["lookup"] = agent_model_lookup
-        return real_maker(project_name, session_key, agent_model_lookup=agent_model_lookup)
+        return real_maker(project_name, session_key, agent_model_lookup=agent_model_lookup, **rest)
 
     with patch.object(engine, "_make_post_tool_use_hook", side_effect=_spy_maker):
         await _run_engine_capturing(

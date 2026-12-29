@@ -766,6 +766,8 @@ def _monitor_update(session_key: str, delta: dict, only_existing: bool = False) 
             rec["chat_id"] = _work_owner(session_key, delta.get("session_id"))
         if new_row and delta.get("session_id"):
             rec["session_id"] = delta["session_id"]
+        if new_row and delta.get("card"):
+            rec["card"] = True
         if new_row or (delta.get("status") == "running" and (delta.get("stream") or not _was_running)):
             rec["alive_since"] = now    # an agent (re)started runs on the client of now: _client_tasks
         rec["ts"] = now
@@ -780,7 +782,9 @@ def _monitor_update(session_key: str, delta: dict, only_existing: bool = False) 
         _status = rec.get("status")
         _terminal_wake = _status in ("done", "failed") or (
             _status == "stopped" and bool(rec.get("crash_recovery") or rec.get("stale")))
-        if _was_running and _terminal_wake and rec.get("kind") != "bash":
+        # A card's own run hears about its work (engine._whole_run); the wake would go to whatever
+        # chat is on screen.
+        if _was_running and _terminal_wake and rec.get("kind") != "bash" and not rec.get("card"):
             _schedule_completion_wake(session_key, dict(rec))
         if (_was_running and _status not in ("running", "stopping") and _WEBAPP_CTX is not None
                 and _chat_queue_get(session_key)):
@@ -1118,7 +1122,7 @@ def _client_tasks(session_key: str, entry=None) -> "list[dict]":
     chat, since = getattr(entry, "chat_id", ""), getattr(entry, "connected_at", 0.0)
 
     def _ours(row: dict) -> bool:
-        if (row.get("alive_since") or row.get("started") or 0) < since:
+        if row.get("card") or (row.get("alive_since") or row.get("started") or 0) < since:
             return False
         if row.get("session_id") and held:
             return row["session_id"] == held
@@ -1163,7 +1167,7 @@ def _running_stream_agents(session_key: str) -> dict:
         bucket = _monitors.get(session_key) or {}
         return {r["id"]: float(r.get("started") or 0)
                 for r in bucket.values()
-                if r.get("kind") == "agent" and r.get("stream")
+                if r.get("kind") == "agent" and r.get("stream") and not r.get("card")
                 and r.get("status") in ("running", "stopping") and r.get("id")}
     except Exception:
         return {}
@@ -6222,7 +6226,7 @@ _GLOBAL_SETTINGS_SPEC = {
     "default_model": ("model", None, None),          # "" → ctx default
     # watchdog_stall_sec removed — stall interrupt deleted (spec-039)
     # watchdog_max_sec removed (root-fix C) — it never had an enforcement site; the real
-    # bounds are engine.LIVE_CLIENT_MAX_PIN_SEC and engine.CARD_LINGER_MAX_SEC.
+    # bounds are engine.LIVE_CLIENT_MAX_PIN_SEC and the silence limits of engine._whole_run.
     # Spec-012 Ph3: global master flag for push endpoint. OFF by default —
     # operator must explicitly enable. Without this flag POST /incident → 404.
     "incident_push_enabled": ("bool", None, None),
@@ -7906,8 +7910,10 @@ async def _run_card(
     prompt = (
         f"{prompt}\n\n[This is board card '{card_id}' in project '{name}', run unattended: nobody "
         f"can answer a question during this run, so make the judgment calls yourself and state "
-        f"them. When the turn ends the card moves to Review, and your final message is what the "
-        f"reviewer reads there: what was done, what was checked and how, and anything left open. "
+        f"them. The card moves to Review when your turn is over and nothing you started in the "
+        f"background still runs; what finishes later gives you another turn in this run. Stop the "
+        f"servers and watchers you no longer need. Your final message is what the reviewer reads "
+        f"there: what was done, what was checked and how, and anything left open. "
         f"Leave TASKS.md alone — the cockpit moves the card itself. "
         f"Do not restart the service (restart-self.sh / systemctl restart) during this run: the run "
         f"lives inside the service process, and a restart aborts it mid-work (exit 143 → Failed). "
@@ -8089,12 +8095,27 @@ async def _run_card(
                 elif etype == "error":
                     raise event["exc"]
 
-            ok = True
+            _ended = _card_last_result_event or {}
+            if not _ended:
+                exc_info = "The run ended without a result: its process was stopped."
+            elif _ended.get("api_error_status"):
+                exc_info = ("The usage limit cut the run off." if _ended["api_error_status"] == 429 else
+                            f"An API error cut the run off (HTTP {_ended['api_error_status']}).")
+            elif _ended.get("unfinished"):
+                exc_info = "The run ended before the card's background work was over (see the response)."
+            ok = exc_info is None       # else Failed, not Review: the janitor archives what ran ok
             _live_turn_finish(session_key, "done")
 
         except Exception as e:
             _live_turn_finish(session_key, "error")
             exc_info = f"{type(e).__name__}: {e}\n\n{_tb.format_exc()}"
+
+        # Nothing of a card outlives its run. A row left "running" (the CLI died in mid-turn) would
+        # send Stop agents to whoever runs next.
+        for _row in list((_monitors.get(session_key) or {}).values()):
+            if _row.get("card") and _row.get("status") in ("running", "stopping"):
+                _monitor_update(session_key, {"id": _row["id"], "status": "failed",
+                                              "tail": "(stopped: the card's run has ended)"}, only_existing=True)
 
         # Worktree: auto-commit + diff from branch; legacy: diff from cwd
         if run_mode == "worktree" and wt_info:

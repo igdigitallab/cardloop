@@ -1155,7 +1155,7 @@ AUDIT_DIR = DATA / "audit"
 # STALL_SECONDS / MAX_SECONDS removed (root-fix C): the stall interrupt was deleted in
 # spec-039 and the "absolute turn ceiling" never had an enforcement site — an unenforced
 # bound with a live settings slider is worse than none. The real bounds are
-# LIVE_CLIENT_MAX_PIN_SEC (persistent clients) and CARD_LINGER_MAX_SEC (card linger).
+# LIVE_CLIENT_MAX_PIN_SEC (persistent clients) and the silence limits of _whole_run (cards).
 
 # ── Spec-028: persistent (long-lived) client feature flag ─────────────────────────────────────
 # PERSISTENT_CLIENT=0 (default OFF) → behaviour is byte-identical to pre-028; all existing tests pass.
@@ -1503,7 +1503,8 @@ def _watch_interrupt(client) -> list:
 
     async def _interrupt(*args, **kwargs):
         flag[0] = True
-        return await original(*args, **kwargs)
+        client._cardloop_interrupt = asked = asyncio.ensure_future(original(*args, **kwargs))
+        return await asked
 
     with contextlib.suppress(AttributeError, TypeError):
         client.interrupt = _interrupt
@@ -1611,14 +1612,11 @@ def _peer_message_event(msg) -> "dict | None":
         "text": text[:PEER_MESSAGE_MAX_CHARS],
     }
 
-# Root-fix A4: bounded post-turn linger for ephemeral (card) runs whose deferring background
-# tasks are still open when the turn's ResultMessage arrives — the `async with` exit would
-# otherwise disconnect and SIGTERM them mid-work. No-op when the CLI's native deferral
-# already resolved everything before the result (the set is empty by then).
+# A run that has the client to itself (a board card, or a chat without PERSISTENT_CLIENT) goes on
+# until its background work is over (_whole_run). These bound the SILENCE it sits through: a
+# sub-agent or workflow gets as long as a turn does, a background command or a monitor only this
+# much, because a dev server somebody forgot to stop never ends.
 CARD_LINGER_MAX_SEC: int = int(os.getenv("CARD_LINGER_MAX_SEC", "300"))
-# Mirrors claude_agent_sdk._internal.query.DEFERRING_TASK_TYPES ("the set the CLI itself
-# holds a result back for"). Duplicated rather than imported from a private _internal
-# module; RE-VERIFY against the SDK on every claude-agent-sdk version bump.
 DEFERRING_TASK_TYPES = frozenset({"local_agent", "local_workflow"})
 # Root-fix C: observability for the SDK's silent drops. Unknown SystemMessage subtypes are
 # logged once per subtype per process (see _process_messages); SDK_DEBUG_UNKNOWN_MESSAGES=1
@@ -2225,7 +2223,8 @@ def _monitor_delta(tool_name, tool_input, tool_response, agent_type, tool_use_id
     return None
 
 
-def _make_post_tool_use_hook(project_name: str, session_key: str, agent_model_lookup: "dict | None" = None):
+def _make_post_tool_use_hook(project_name: str, session_key: str, agent_model_lookup: "dict | None" = None,
+                             card: bool = False):
     """Return an async HookCallback that records tool output in the audit log and timeline.
 
     Closes over `project_name` and `session_key` so the hook can route audit lines to the
@@ -2256,7 +2255,7 @@ def _make_post_tool_use_hook(project_name: str, session_key: str, agent_model_lo
                     if delta:
                         # the session says whose work this is: the hook outlives its turn
                         _sid = hook_input.get("session_id") if isinstance(hook_input, dict) else None
-                        _monitor_update_cb(session_key, _owned(delta, None, _sid))
+                        _monitor_update_cb(session_key, _owned(delta, None, _sid, card))
             except Exception:
                 pass  # monitor tracking is best-effort — never break a turn
 
@@ -2834,9 +2833,10 @@ def _other_conversation(entry: "_LiveEntry", chat_id: "str | None",
     return None
 
 
-def _owned(delta: dict, chat_id: "str | None", session_id: "str | None") -> dict:
-    """A monitor delta that says whose work it is, as far as that is known."""
-    known = {"chat_id": chat_id, "session_id": session_id}
+def _owned(delta: dict, chat_id: "str | None", session_id: "str | None", card: bool = False) -> dict:
+    """A monitor delta that says whose work it is, as far as that is known. `card`: a run on a
+    client of its own, whose work is nobody else's: no chat waits for it or is woken by it."""
+    known = {"chat_id": chat_id, "session_id": session_id, "card": card}
     return {**delta, **{name: value for name, value in known.items() if value}}
 
 
@@ -3129,6 +3129,119 @@ async def _turn_messages(client, session_key: str = ""):
         if not got_any:
             yield held
             return
+
+
+_WORK_POLL_SEC = 1.0     # how often a waiting run looks at Stop and at the clock
+
+
+def _follow_work(entry: "_LiveEntry", work: dict, msg) -> None:
+    """Keep `entry`'s turn state, as `_drain_between_turns` does for a live client, and `work`: the
+    background tasks of the conversation, {id: (task type, description)}. The CLI sends the whole
+    list with every change; an agent the turn itself waits for is not in it."""
+    if getattr(msg, "parent_tool_use_id", None):
+        return      # a sub-agent talking
+    if _asks_model(msg):
+        entry.own_turn, entry.unheard, entry.turn_due = True, False, 0.0
+    elif isinstance(msg, (AssistantMessage, StreamEvent)):
+        entry.own_turn = True
+    elif isinstance(msg, ResultMessage):
+        entry.own_turn, entry.turn_due = False, 0.0
+    elif isinstance(msg, SystemMessage) and msg.subtype == "init":
+        entry.expect_turn()
+    elif isinstance(msg, SystemMessage) and msg.subtype == "background_tasks_changed":
+        tasks = msg.data.get("tasks") if isinstance(msg.data, dict) else None
+        if isinstance(tasks, list):
+            now = {str(t["task_id"]): (t.get("task_type") or "", t.get("description") or "")
+                   for t in tasks if isinstance(t, dict) and t.get("task_id")}
+            if work.keys() - now.keys():
+                entry.unheard = True    # one is over: the model is told with its next request, or in a new turn
+            work.clear()
+            work.update(now)
+    if entry.unheard and not entry.own_turn:
+        entry.expect_turn()
+
+
+def _left_running(work: dict) -> str:
+    names = ", ".join(f"`{' '.join((text or tid).split())[:80]}`" for tid, (_kind, text) in list(work.items())[:5])
+    return f"(The run ended while this was still running in the background, and stopped it: {names}.)"
+
+
+async def _whole_run(client, session_key: str, stopped: list, work: dict, end: dict):
+    """The messages of a run that has the client to itself, to the end of its work and with ONE
+    result, the last.
+
+    A turn may end on "I started an agent and will report back": the CLI starts the next turn itself
+    once the agent is done. But this client closes after the run and takes what runs on it along, so
+    a card used to end on that sentence, with the agent and the rest of its work lost. The result is
+    held back while background work is open or its turn is still to come. What is left in `work`
+    afterwards has been given up: too long without a word, or the operator pressed Stop. `end` gets
+    what the reader of the result has to know about it (`notes`), and `unfinished` when the model has
+    not had its last word: an agent, a turn or the CLI itself was lost, and nobody pressed Stop."""
+    entry = _LiveEntry(client=client, fingerprint="", last_used=0.0, idle_task=None, session_key=session_key)
+    began, turns, result = time.monotonic(), 0, None
+    async for msg in _turn_messages(client, session_key):
+        _follow_work(entry, work, msg)
+        if isinstance(msg, ResultMessage):
+            turns, result = 1, msg
+        else:
+            yield msg
+    if result is None:
+        return
+    stream = reading = None
+    died = ""
+    entry.last_message = time.monotonic()
+    try:
+        # A spent limit ends the run whatever is open: the agents have hit it too.
+        while ((work or entry.on_own_turn()) and not stopped[0]
+               and getattr(result, "api_error_status", None) != 429):
+            if stream is None:
+                stream = client.receive_messages()
+                print(f"[engine] {session_key}: the turn is over, its work is not "
+                      f"({len(work)} background task(s)): waiting")
+            if reading is None:
+                reading = asyncio.ensure_future(stream.__anext__())
+            # wait, not wait_for: a timeout there cancels the read, and that ends the stream
+            await asyncio.wait({reading}, timeout=_WORK_POLL_SEC)
+            if not reading.done():
+                patient = entry.own_turn or any(kind in DEFERRING_TASK_TYPES for kind, _ in work.values())
+                if time.monotonic() - entry.last_message > (OWN_TURN_SILENT_SEC if patient else CARD_LINGER_MAX_SEC):
+                    break
+                continue
+            try:
+                msg = reading.result()
+            except StopAsyncIteration:
+                break
+            except Exception as exc:    # the CLI died: the turn that was over stays
+                print(f"[engine] {session_key}: the CLI died while its background work ran: {exc!r}")
+                died = f"The Claude process died while the run waited for its background work: {exc}."
+                break
+            finally:
+                reading = None
+            entry.last_message = time.monotonic()
+            _follow_work(entry, work, msg)
+            if isinstance(msg, ResultMessage):
+                turns, result = turns + 1, msg
+            else:
+                yield msg
+    finally:
+        if reading is not None:
+            reading.cancel()
+            await asyncio.wait({reading}, timeout=1.0)
+    asked = getattr(client, "_cardloop_interrupt", None)
+    if asked is not None:       # closed before it answers, the CLI leaves the Stop request hanging for 60 s
+        await asyncio.wait({asked}, timeout=5.0)
+    if not stopped[0]:
+        if entry.own_turn and not died:
+            died = "The run was given up in the middle of a turn: Claude went silent."
+        if died:
+            end["notes"].append(f"({died})")
+        if work:
+            end["notes"].append(_left_running(work))
+        # a server left behind is no unfinished work
+        end["unfinished"] = bool(died) or any(kind in DEFERRING_TASK_TYPES for kind, _ in work.values())
+    if turns > 1:       # its own duration is the last turn's
+        result = dataclasses.replace(result, duration_ms=round((time.monotonic() - began) * 1000))
+    yield result
 
 
 # Terminal statuses a task-notification may carry → monitor status. Superset map shared by the
@@ -4406,7 +4519,7 @@ async def run_engine(  # type: ignore[return]
 
     # Spec-029 §2: PostToolUse hook — records tool output to audit log + timeline.
     _post_tool_hook = _make_post_tool_use_hook(
-        project_name, session_key, agent_model_lookup=_agent_model_by_name)
+        project_name, session_key, agent_model_lookup=_agent_model_by_name, card=ephemeral)
 
     # Spec-039: PreCompact hook — observe-only; emits audit line + bus event when native
     # auto-compact fires inside a long-lived client (PERSISTENT_CLIENT=1).  Safe no-op when
@@ -4696,12 +4809,10 @@ async def run_engine(  # type: ignore[return]
     # Spec-022: track per-turn usage for cost visibility
     last_usage: dict = {}
     _turn_start_ms: float = 0.0  # wall-clock fallback when SDK duration_ms is absent
-    # Root-fix A4: ids of still-open background tasks of the types the CLI natively defers
-    # for (local_agent/local_workflow). The ephemeral (card) branch lingers on this set
-    # before disconnecting — a card's `async with` exit used to kill children the CLI had
-    # not finished waiting for. Mirrors the SDK's own tracking; populated in
-    # _process_messages, drained by terminal notifications.
-    _inflight_deferring: "set[str]" = set()
+    # Background work of a run with a client of its own (_whole_run): what is in here when the run
+    # ends stops with its client.
+    _work: "dict[str, tuple[str, str]]" = {}
+    _run_end: dict = {"notes": [], "unfinished": False}
 
     def _mark_record(_sid: str, _offset: int) -> None:
         """spec-098 turn mark; never breaks a run."""
@@ -4824,7 +4935,9 @@ async def run_engine(  # type: ignore[return]
         # A resumed turn can carry two init messages (see _turn_messages); say a model
         # mismatch once per turn, not once per init.
         _mismatch_told = False
-        async for msg in _turn_messages(client, session_key):
+        _source = (_turn_messages(client, session_key) if _own_entry is not None
+                   else _whole_run(client, session_key, _meter.stop_flag, _work, _run_end))
+        async for msg in _source:
             if _own_entry is not None and _asks_model(msg):
                 _own_entry.unheard = False
             # spec-102: without a preserved segment (a `/compact` that kept no messages) the
@@ -4915,6 +5028,8 @@ async def run_engine(  # type: ignore[return]
             elif isinstance(msg, RateLimitEvent):
                 yield _rate_limit_event(msg.rate_limit_info)
             elif isinstance(msg, ResultMessage):
+                for _note in _run_end["notes"]:
+                    yield {"type": "text", "text": _note}
                 _meter.session_id = getattr(msg, "session_id", None) or _meter.session_id
                 # Spec-022: per-turn cost visibility fields
                 _u = last_usage
@@ -5010,6 +5125,7 @@ async def run_engine(  # type: ignore[return]
                     # api_error_status: HTTP status when run failed (e.g. 429 = rate-limited).
                     # None on success. Available since SDK v2.1.110.
                     "api_error_status": getattr(msg, "api_error_status", None),
+                    **({"unfinished": True} if _run_end["unfinished"] else {}),
                     # Spec-022: per-turn cache/token metrics (facts from SDK usage)
                     "cache_read_tokens": _cache_read,
                     "fresh_tokens": _fresh,
@@ -5046,10 +5162,6 @@ async def run_engine(  # type: ignore[return]
                 }
             elif isinstance(msg, SystemMessage):
                 if isinstance(msg, TaskStartedMessage):
-                    # Root-fix A4: track deferring-type tasks so the ephemeral branch can
-                    # linger for them before disconnecting.
-                    if getattr(msg, "task_type", None) in DEFERRING_TASK_TYPES and msg.task_id:
-                        _inflight_deferring.add(msg.task_id)
                     # spec-085 Phase 3: remember the spawning tool_use id so forwarded
                     # sub-agent text can be attached to this task's lane row.
                     if getattr(msg, "tool_use_id", None):
@@ -5061,7 +5173,7 @@ async def run_engine(  # type: ignore[return]
                     _ld = _task_lifecycle_monitor_delta(msg)
                     if _ld and _monitor_update_cb:
                         try:
-                            _monitor_update_cb(session_key, _owned(_ld, chat_id, _meter.session_id))
+                            _monitor_update_cb(session_key, _owned(_ld, chat_id, _meter.session_id, ephemeral))
                         except Exception:
                             pass
                     yield {
@@ -5104,10 +5216,6 @@ async def run_engine(  # type: ignore[return]
                         # spec-071: shared superset status map — the old inline map lacked
                         # killed/cancelled, so those flips were silently lost in-turn.
                         _nd = _notification_monitor_delta(msg)
-                        if _nd:
-                            _inflight_deferring.discard(_nd["id"])  # root-fix A4
-                        if getattr(msg, "task_id", None):
-                            _inflight_deferring.discard(msg.task_id)
                         _note_task_end(_own_entry, _nd)
                         if _monitor_update_cb and _nd:
                             print(f"[monitor] task-notification id={_nd['id']} tool_use_id={_nd.get('tool_use_id')} → {_nd['status']}")
@@ -5136,10 +5244,6 @@ async def run_engine(  # type: ignore[return]
                     # suppressed). Flip the monitor from this message too; no yield (UI noise).
                     try:
                         _nd = _notification_monitor_delta(msg)
-                        if _nd:
-                            _inflight_deferring.discard(_nd["id"])  # root-fix A4
-                        if getattr(msg, "task_id", None):
-                            _inflight_deferring.discard(msg.task_id)
                         _note_task_end(_own_entry, _nd)
                         if _monitor_update_cb and _nd:
                             print(f"[monitor] task-updated id={_nd['id']} → {_nd['status']}")
@@ -5373,60 +5477,12 @@ async def run_engine(  # type: ignore[return]
                 _running[session_key] = client  # replace True-placeholder (for /stop)
                 async for event in _process_messages(client):
                     yield event
-                # Root-fix A4: an ephemeral (card) client whose deferring background tasks
-                # (local_agent / local_workflow) are still open at turn end must NOT let
-                # `__aexit__` disconnect yet — that SIGTERMs the children mid-work. Linger,
-                # keep flipping monitors from the still-open stream, bounded by
-                # CARD_LINGER_MAX_SEC. No-op when the set is already empty (the common case
-                # if the CLI's native deferral resolved everything before the result).
-                # NOTE: continuing to read after receive_response() relies on the SDK's
-                # receive channel not being closed by that early return — true for
-                # claude-agent-sdk 0.2.127; re-verify on SDK bumps.
-                if _inflight_deferring:
-                    _mono = __import__("time").monotonic
-                    _linger_deadline = _mono() + CARD_LINGER_MAX_SEC
-                    print(f"[engine] {session_key}: {len(_inflight_deferring)} deferring "
-                          f"background task(s) still open at turn end — lingering up to "
-                          f"{CARD_LINGER_MAX_SEC}s before disconnect")
-                    try:
-                        _stream = client.receive_messages()
-                        while _inflight_deferring:
-                            _remaining = _linger_deadline - _mono()
-                            if _remaining <= 0:
-                                break
-                            try:
-                                msg = await asyncio.wait_for(
-                                    _stream.__anext__(), timeout=min(_remaining, 30.0))
-                            except asyncio.TimeoutError:
-                                continue
-                            except StopAsyncIteration:
-                                break
-                            if isinstance(msg, (TaskNotificationMessage, TaskUpdatedMessage)):
-                                _nd = _notification_monitor_delta(msg)
-                                if _nd:
-                                    _inflight_deferring.discard(_nd["id"])
-                                    if _monitor_update_cb:
-                                        print(f"[linger] task {_nd['id']} → {_nd['status']}")
-                                        _monitor_update_cb(session_key, _nd, only_existing=True)
-                                if getattr(msg, "task_id", None):
-                                    _inflight_deferring.discard(msg.task_id)
-                    except Exception as _linger_exc:
-                        print(f"[engine] card linger aborted for {session_key}: {_linger_exc!r}")
-                    if _inflight_deferring:
-                        # Timed out with children still open: flip their monitors NOW so the
-                        # completion-wake machinery hears about it immediately instead of
-                        # waiting for the 15-minute staleness sweep.
-                        for _tid in list(_inflight_deferring):
-                            try:
-                                if _monitor_update_cb:
-                                    _monitor_update_cb(session_key, {
-                                        "id": _tid, "status": "failed",
-                                        "tail": "(card run ended before this background task "
-                                                "finished — it dies with the card's client)",
-                                    }, only_existing=True)
-                            except Exception:
-                                pass
-                        _inflight_deferring.clear()
+                for _tid in _work:
+                    with contextlib.suppress(Exception):
+                        if _monitor_update_cb:
+                            _monitor_update_cb(session_key, {
+                                "id": _tid, "status": "stopped" if _meter.stop_flag[0] else "failed",
+                                "tail": "(stopped: the run that started it has ended)"}, only_existing=True)
         except ProcessError as exc:
             if exc.exit_code == 143:
                 # SIGTERM to the CLI subprocess — expected on interrupt/stop/service shutdown.

@@ -13,7 +13,8 @@ dir) and checks, against what the CLI wrote to its own transcript:
   2. progress notes what the model writes between tool calls shows in the chat stream and in
                     the reloaded history, in the transcript's order
   3. stop           a sub-agent that is still working is stopped by the Stop-agents endpoint
-                    through the SDK, and the stop does not make the cockpit wake the model
+                    through the SDK, and the stop does not make the cockpit wake the model; a
+                    monitor is ended by the button on its row
   4. wake           a sub-agent that finishes while the chat is idle is delivered by the CLI
                     itself, and the cockpit sees that and does not wake the model a second time
   5. resume         after a restart that killed a background shell, the first message is
@@ -29,12 +30,15 @@ dir) and checks, against what the CLI wrote to its own transcript:
                     chat answers its sub-agent before the client is taken, and a message sent
                     to it meanwhile reaches that self-started turn; the second is answered in
                     its own conversation
-  8. codex          only with --codex: one short real Codex thread the same way (turn,
+  8. card           a board card whose agent hands work to a background sub-agent waits for it,
+                    does what was to follow and only then moves to Review, without waking the
+                    chat; Stop ends such a wait
+  9. codex          only with --codex: one short real Codex thread the same way (turn,
                     `/compact`, a question that needs the summary)
 
 It never touches the real cockpit's data or service. What it shares with it is the
 subscription login the CLI uses, so it spends a few model turns (nine requests of ~40K
-context, one compaction and one small turn after it, about 6 minutes). --codex adds two small
+context, one compaction and one small turn after it, two small cards, about 8 minutes). --codex adds two small
 turns and a compaction on the Codex subscription; its thread stays in the operator's Codex
 home. The scratch session's own Claude transcripts are removed at the end.
 
@@ -42,7 +46,7 @@ Exit codes: 0 all checks passed (a check the run could not exercise is reported 
             1 a check failed, 2 the private cockpit did not start.
 
 Run:  venv/bin/python tools/live_smoke.py [--model opus] [--effort high] [--codex] [--keep]
-      [--only main|chats|codex] runs one part (main = 1-6).
+      [--only main|chats|card|codex] runs one part (main = 1-6).
       The private cockpit runs on the interpreter that runs this script when that is a
       virtualenv (so a candidate venv can be smoked before it replaces venv/), else on venv/.
       Opus 5.6 writes its progress notes as plain text, so check 2 is a SKIP on it; pass
@@ -359,6 +363,58 @@ async def _two_chat_checks(c: Cockpit) -> "list[tuple[str, str, str]]":
     return out
 
 
+_CARD = ("Use the Agent tool to start ONE sub-agent of type quick with run_in_background: true and exactly this "
+         "prompt: 'Run the Bash command `sleep {sec}` once, then reply with the single word pong.' End your turn "
+         "right after starting it. When it reports back, run the Bash command `echo done > card-result.txt` and "
+         "then write your final message, which must contain the word HERON.")
+
+
+async def _card_checks(c: Cockpit, proj: Path) -> "list[tuple[str, str, str]]":
+    out: "list[tuple[str, str, str]]" = []
+
+    def add(name: str, ok: bool, detail: str = "") -> None:
+        out.append(("card: " + name, "PASS" if ok else "FAIL", detail))
+
+    tasks = f"/api/projects/{PROJECT_ID}/tasks"
+
+    async def post(path: str, body: dict) -> dict:
+        async with c.http.post(f"{c.base}{path}", json=body) as r:
+            return await r.json()
+
+    async def started(sec: int) -> str:
+        board = await post(tasks, {"text": _CARD.format(sec=sec), "column": "backlog"})
+        card = next(x["id"] for column in board["columns"] for x in column["cards"] if f"sleep {sec}" in x["text"])
+        await post(f"{tasks}/{card}/move", {"to": "in_progress"})
+        return card
+
+    async def report(card: str, timeout: float) -> str:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            run = await c.get(f"{tasks}/{card}/run")
+            if run.get("exists"):
+                return run["content"].split("## Agent response", 1)[-1]
+            await asyncio.sleep(1)
+        return ""
+
+    woken = len(c.logged("completion wake enqueued"))
+    said = await report(await started(35), 150)     # longer than the 30 s after which it used to give up
+    add("it waits for its sub-agent and goes on", "HERON" in said.upper(), f"it said {said[-200:]!r}")
+    add("what was to follow is done", (proj / "card-result.txt").exists())
+    await asyncio.sleep(12)                          # the wake's own delay is 8 s here
+    add("its sub-agent does not wake the chat", len(c.logged("completion wake enqueued")) == woken)
+
+    waits = len(c.logged("the turn is over, its work is not"))
+    card = await started(90)
+    deadline = time.time() + 60
+    while time.time() < deadline and len(c.logged("the turn is over, its work is not")) == waits:
+        await asyncio.sleep(0.5)
+    pressed = time.time()
+    await post(f"/api/projects/{PROJECT_ID}/chat/stop", {})
+    ended = bool(await report(card, 30))
+    add("Stop ends the wait", ended and time.time() - pressed < 20, f"{time.time() - pressed:.0f} s after it was pressed")
+    return out
+
+
 async def _codex_checks(c: Cockpit) -> "list[tuple[str, str, str]]":
     out: "list[tuple[str, str, str]]" = []
 
@@ -455,6 +511,23 @@ async def _checks(c: Cockpit, proj: Path, restart) -> "list[tuple[str, str, str]
             f"rows after {time.time() - t0:.0f}s: {rows}")
         await asyncio.sleep(16)   # past the debounce
         add("stop: the cockpit did not wake the model for it", not c.logged("completion wake enqueued"))
+
+    # 3b: a monitor, by the button on its row (it prints nothing, so no event starts a turn)
+    ev = await c.turn(
+        "Use the Monitor tool once with description 'ticks', persistent: true and exactly this command: "
+        "`while true; do date >> ticks.txt; sleep 1; done`. End your turn right away with the single word STARTED.")
+    row = next((m for m in (await c.get(f"/api/projects/{PROJECT_ID}/monitors")).get("monitors") or []
+                if m.get("kind") == "monitor" and m.get("status") == "running"), None)
+    if row is None:
+        add("stop: a monitor", None, f"no monitor was running ({_failed(ev) or 'the model started none'})")
+    else:
+        async with c.http.post(f"{c.base}/api/projects/{PROJECT_ID}/monitors/{row['id']}/stop") as r:
+            body = await r.json()
+        await asyncio.sleep(3)
+        ticks = (proj / "ticks.txt").read_text()
+        await asyncio.sleep(4)
+        add("stop: a monitor's own button ends its process",
+            body.get("via") == "sdk" and (proj / "ticks.txt").read_text() == ticks, f"{body}")
 
     # 4: a sub-agent finishes while the chat is idle
     wakes = len(c.logged("completion wake enqueued"))
@@ -607,6 +680,8 @@ async def _run(args) -> int:
                 results = await _checks(cockpit, proj, restart)
             if args.only in (None, "chats"):
                 results += await _two_chat_checks(cockpit)
+            if args.only in (None, "card"):
+                results += await _card_checks(cockpit, proj)
             if args.codex or args.only == "codex":
                 results += await _codex_checks(cockpit)
     finally:
@@ -639,7 +714,7 @@ def main() -> int:
     ap.add_argument("--model", default="opus", help="model alias of the main agent (default: opus)")
     ap.add_argument("--effort", default="high", help="effort of every turn (default: high)")
     ap.add_argument("--codex", action="store_true", help="also compact one short real Codex thread")
-    ap.add_argument("--only", choices=("main", "chats", "codex"), help="run one part (main = the checks 1-6)")
+    ap.add_argument("--only", choices=("main", "chats", "card", "codex"), help="run one part (main = the checks 1-6)")
     ap.add_argument("--keep", action="store_true", help="keep the temp dir and the scratch transcripts")
     return asyncio.run(_run(ap.parse_args()))
 
