@@ -3,17 +3,17 @@
  *
  * A compact, collapsible strip above the composer listing the long-running "service monitors"
  * the agent started — background shells (npm run dev, journalctl -f …) and Monitor/Workflow
- * tasks. Read-only: shows status + last output tail.
+ * tasks. Shows status + last output tail; a running row can be stopped, a finished one cleared.
  *
  * spec-069 P3-B: "agent" kind monitors get special treatment — always-visible inline tail,
  * Bot icon (spinning while running, checkmark when done), and the panel auto-expands whenever
  * ≥1 agent monitor is running, then auto-collapses when none remain.
  *
- * spec-089 §1: the panel header also carries the "⏹ stop agents" control — the ONLY way to
- * kill a background Workflow/sub-agent short of typing a message and waiting for the CLI to
- * notice. There is no server-side kill; the button asks the model to call TaskStop for every
- * running row (see api.stopAgents), which flips rows to a 'stopping' status first (instant
- * feedback) and to 'stopped' once the CLI confirms (or the server's 60s follow-up gives up).
+ * spec-089 §1: the panel header also carries the "⏹ stop agents" control, which stops every
+ * running sub-agent, Workflow and Monitor at once (api.stopAgents); background shells are left
+ * alone. Each row has its own Stop (api.stopMonitor). Either way a row flips to 'stopping' first
+ * (instant feedback) and to 'stopped' once the CLI confirms (or the server's 60s follow-up
+ * gives up).
  *
  * spec-089 §7: an agent/workflow row's head is ALSO the transcript-peek toggle — a click fetches
  * the row's last N steps (api.monitorTail) and shows them in a scrollable panel, polled every
@@ -21,9 +21,9 @@
  * inline tail to update; the peek gives the operator the actual recent steps on demand.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Activity, Bot, CheckCircle2, Terminal, Workflow, ChevronRight, X } from 'lucide-react'
+import { Activity, Bot, CheckCircle2, Terminal, Workflow, ChevronRight, Square, X } from 'lucide-react'
 import { Monitor } from '../types'
-import { api } from '../api'
+import { api, apiErrorMessage } from '../api'
 import { ConfirmModal } from './ConfirmModal'
 
 // https://lucide.dev/icons/ — Bot for agent sub-process, CheckCircle2 for done state
@@ -44,10 +44,13 @@ function statusClass(s: string): string {
 
 /** Render one monitor row. Agent/workflow kind gets inline tail + a click-to-expand transcript
  *  peek (spec-089 §7); other kinds keep the plain click-to-expand tail (spec-069 P3-B). */
-function MonitorRow({ m, onDismiss, projectId }: {
-  m: Monitor; onDismiss: (id: string) => void; projectId: string
+function MonitorRow({ m, onDismiss, onStop, projectId }: {
+  m: Monitor; onDismiss: (id: string) => void; onStop: (id: string) => Promise<void>; projectId: string
 }) {
   const [open, setOpen] = useState(false)
+  const [confirmStop, setConfirmStop] = useState(false)
+  const [stopBusy, setStopBusy] = useState(false)
+  const [stopError, setStopError] = useState('')
   // spec-088: a workflow row behaves like an agent row — its tail is the live progress summary
   // the server keeps ("3/5 agents done · ↳ Bash"), shown inline, icon spinning while running.
   const isAgent = m.kind === 'agent' || m.kind === 'workflow'
@@ -89,6 +92,19 @@ function MonitorRow({ m, onDismiss, projectId }: {
     return () => clearInterval(t)
   }, [peekOpen, isLive, fetchPeek])
 
+  async function stop() {
+    setConfirmStop(false)
+    setStopBusy(true)
+    setStopError('')
+    try {
+      await onStop(m.id)
+    } catch (err) {
+      setStopError(apiErrorMessage(err))
+    } finally {
+      setStopBusy(false)
+    }
+  }
+
   const togglePeek = () => {
     setPeekOpen(o => {
       const next = !o
@@ -127,13 +143,37 @@ function MonitorRow({ m, onDismiss, projectId }: {
             }} />
           )}
         </button>
-        <button
-          className="mon-dismiss"
-          onClick={() => onDismiss(m.id)}
-          title="Dismiss (clears the row — does not kill the process)"
-          aria-label="Dismiss monitor"
-        ><X size={13} /></button>
+        {isLive ? (
+          <button
+            className="mon-dismiss"
+            // an agent's work is lost with it; a monitor or a shell can simply be started again
+            onClick={() => { if (isAgent) setConfirmStop(true); else void stop() }}
+            disabled={stopBusy || m.status === 'stopping'}
+            title="Stop this background task"
+            aria-label="Stop"
+          ><Square size={11} fill="currentColor" /></button>
+        ) : (
+          <button
+            className="mon-dismiss"
+            onClick={() => onDismiss(m.id)}
+            title="Dismiss (clears the finished row)"
+            aria-label="Dismiss monitor"
+          ><X size={13} /></button>
+        )}
       </div>
+      {stopError && isLive && (
+        <div className="mon-stop-error" role="alert">Stop failed: {stopError}</div>
+      )}
+      {confirmStop && isLive && (
+        <ConfirmModal
+          title={m.kind === 'workflow' ? 'Stop workflow' : 'Stop agent'}
+          message="In-progress work is interrupted."
+          confirmLabel="Stop"
+          danger
+          onConfirm={() => void stop()}
+          onCancel={() => setConfirmStop(false)}
+        />
+      )}
       {/* Agent: always-visible live tail (per-tool progress, updates ~2s) */}
       {showTailInline && (
         <div className="mon-agent-tail">{m.tail}</div>
@@ -159,10 +199,12 @@ function MonitorRow({ m, onDismiss, projectId }: {
 export function MonitorsPanel({
   monitors,
   onDismiss,
+  onStop,
   projectId,
 }: {
   monitors: Monitor[]
   onDismiss: (id: string) => void
+  onStop: (id: string) => Promise<void>
   projectId: string
 }) {
   // manualOverride: null = no user action yet (auto-drive), true/false = user toggled
@@ -179,6 +221,10 @@ export function MonitorsPanel({
   // spec-088/spec-089 §1: a running Workflow counts as agent work too, and so does a 'stopping'
   // one — the panel stays expanded and the Stop button stays visible until the stop resolves.
   const agentRunning = anyAgentRunning || anyAgentStopping
+  // what "stop agents" reaches: monitors too, not background shells
+  const stoppable = monitors.filter(m => agentOrWorkflow(m) || m.kind === 'monitor')
+  const anyStoppable = stoppable.some(m => m.status === 'running')
+  const anyStopping = stoppable.some(m => m.status === 'stopping')
 
   // Auto-expand when an agent becomes active; auto-collapse when the last one finishes —
   // but only if the user has NOT manually toggled since the last auto-event.
@@ -246,30 +292,30 @@ export function MonitorsPanel({
             marginLeft: 'auto', transform: collapsed ? 'none' : 'rotate(90deg)',
           }} />
         </button>
-        {agentRunning && (
+        {(anyStoppable || anyStopping) && (
           <button
             className="mon-stop-btn"
             onClick={() => setConfirmStop(true)}
-            disabled={!anyAgentRunning || stopBusy}
-            title={anyAgentRunning
-              ? 'Stop every running sub-agent and Workflow task'
+            disabled={!anyStoppable || stopBusy}
+            title={anyStoppable
+              ? 'Stop every running sub-agent, Workflow task and monitor'
               : 'Waiting for the CLI to confirm the stop'}
           >
-            {anyAgentRunning ? '⏹ stop agents' : 'stopping…'}
+            {anyStoppable ? '⏹ stop agents' : 'stopping…'}
           </button>
         )}
       </div>
       {!collapsed && (
         <div className="mon-list">
           {monitors.map(m => (
-            <MonitorRow key={m.id} m={m} onDismiss={onDismiss} projectId={projectId} />
+            <MonitorRow key={m.id} m={m} onDismiss={onDismiss} onStop={onStop} projectId={projectId} />
           ))}
         </div>
       )}
       {confirmStop && (
         <ConfirmModal
           title="Stop agents"
-          message="Stop every running sub-agent and Workflow task for this project? This asks the model to call TaskStop for each of them — in-progress work is interrupted."
+          message="Stop every running sub-agent, Workflow task and monitor for this project? In-progress work is interrupted."
           confirmLabel="Stop agents"
           danger
           onConfirm={handleStopConfirm}

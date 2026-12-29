@@ -92,6 +92,13 @@ E2E_PROJECT_IDS.append("e2e-queued-bubble")
 E2E_PROJECT_IDS += ["e2e-stop-queue", "e2e-other-queue"]
 
 
+# The session list inside the viewport (test_session_list_fits.py).
+E2E_PROJECT_IDS.append("e2e-sesslist")
+
+# Stopping background tasks from the monitors panel (test_monitor_stop.py).
+E2E_PROJECT_IDS.append("e2e-monstop")
+
+
 def _free_port() -> int:
     """Binds to port 0 to let the OS pick a free one, then releases it. Small
     TOCTOU race (another process could grab it before we launch) — acceptable for

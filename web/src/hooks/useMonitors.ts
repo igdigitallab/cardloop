@@ -3,8 +3,8 @@
  *
  * Surfaces the long-running "service monitors" an agent starts — background Bash shells
  * (npm run dev, journalctl -f …) and Monitor/Workflow tasks — the same panel the terminal
- * Claude client shows. Read-only: hydrate once via REST, then live-merge {kind:"monitor"}
- * events off the project activity-stream.
+ * Claude client shows. Hydrate once via REST, then live-merge {kind:"monitor"} events off the
+ * project activity-stream. A running row can be stopped, a finished one dismissed.
  *
  * Auto-clear: a monitor that reaches a terminal status (done/stopped/failed) used to linger
  * forever — the panel rendered every record unconditionally with no removal rule. We now
@@ -29,6 +29,7 @@ const WORK_KINDS = new Set(['agent', 'workflow'])
 export function useMonitors(projectId: string, active: boolean): {
   monitors: Monitor[]
   dismiss: (id: string) => void
+  stop: (id: string) => Promise<void>
 } {
   // id → record, kept in a ref so live merges don't churn identity; mirrored to state for render.
   const mapRef = useRef<Map<string, Monitor>>(new Map())
@@ -38,8 +39,10 @@ export function useMonitors(projectId: string, active: boolean): {
 
   const flush = useCallback(() => {
     const arr = [...mapRef.current.values()]
-    // running first, then most-recently-touched.
-    arr.sort((a, b) => (a.status !== 'running' ? 1 : 0) - (b.status !== 'running' ? 1 : 0) || b.ts - a.ts)
+    // at work first, then most-recently-touched. 'stopping' counts as at work, so a row does not
+    // move from under the finger that just pressed Stop.
+    const over = (m: Monitor) => (TERMINAL.has(m.status) ? 1 : 0)
+    arr.sort((a, b) => over(a) - over(b) || b.ts - a.ts)
     setList(arr)
   }, [])
 
@@ -132,5 +135,10 @@ export function useMonitors(projectId: string, active: boolean): {
     api.dismissMonitor(projectId, id).catch(() => { /* best-effort; bus will reconcile */ })
   }, [projectId, flush, clearTimer])
 
-  return { monitors: list, dismiss }
+  // The row's status follows from the server's monitor events; a failure is the caller's to show.
+  const stop = useCallback(async (id: string) => {
+    await api.stopMonitor(projectId, id)
+  }, [projectId])
+
+  return { monitors: list, dismiss, stop }
 }

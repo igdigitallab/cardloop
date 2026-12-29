@@ -11,7 +11,7 @@
 venv/bin/python tools/gen_route_index.py
 ```
 
-221 routes on 193 paths (215 need the session cookie, 6 do not). Methods and paths are exact; the description is the first line of the handler's docstring, or the matching [API.md](API.md) row when the handler has no docstring (a dash means neither has one). Request and response shapes for the main flows are in [API.md](API.md); for the rest, the handler named in the table is the reference.
+222 routes on 194 paths (216 need the session cookie, 6 do not). Methods and paths are exact; the description is the first line of the handler's docstring, or the matching [API.md](API.md) row when the handler has no docstring (a dash means neither has one). Request and response shapes for the main flows are in [API.md](API.md); for the rest, the handler named in the table is the reference.
 
 ## Authentication
 
@@ -111,7 +111,7 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 | `POST` | `/api/projects/open` | cookie | `api_open_project` | Find the project bound to an external key, or create it. |
 | `GET` | `/api/projects/{id}/activity` | cookie | `api_project_activity` | Recent activity log for the project |
 | `GET` | `/api/projects/{id}/activity-stream` | cookie | `api_project_activity_stream` | Bus event stream for a specific project. |
-| `POST` | `/api/projects/{id}/agents/stop` | cookie | `api_project_agents_stop` | Spec-089 §1: stop every running Workflow/sub-agent. |
+| `POST` | `/api/projects/{id}/agents/stop` | cookie | `api_project_agents_stop` | Spec-089 §1: stop every running sub-agent, |
 | `POST` | `/api/projects/{id}/archive` | cookie | `api_project_archive` | — |
 | `POST` | `/api/projects/{id}/audit` | cookie | `api_project_audit` | Creates an audit card and launches it via run_engine. |
 | `PUT` | `/api/projects/{id}/autopilot` | cookie | `api_autopilot_set_project_mode` (feature: autopilot) | {mode: "off"\|"propose"\|"auto"} |
@@ -162,6 +162,7 @@ Routes marked `feature: <name>` belong to an optional feature package under `fea
 | `POST` | `/api/projects/{id}/model` | cookie | `api_project_set_model` | Set active model for next request — `{"model":"sonnet\|opus\|haiku"}` |
 | `GET` | `/api/projects/{id}/monitors` | cookie | `api_project_monitors` | Snapshot of the session's background-task monitors. |
 | `DELETE` | `/api/projects/{id}/monitors/{mid}` | cookie | `api_project_monitor_dismiss` | Operator dismisses a monitor row. |
+| `POST` | `/api/projects/{id}/monitors/{mid}/stop` | cookie | `api_project_monitor_stop` | Stop the one task behind a monitor row. |
 | `GET` | `/api/projects/{id}/monitors/{mid}/tail` | cookie | `api_project_monitor_tail` | Spec-089 §7: last N steps of a sub-agent |
 | `POST` | `/api/projects/{id}/notify-on-error` | cookie | `api_project_notify_toggle` | {enabled: bool} — TG notifications on new errors. |
 | `GET` | `/api/projects/{id}/plan/{plan_id}` | cookie | `api_plan_get` | Full decision record (card render + reload). |

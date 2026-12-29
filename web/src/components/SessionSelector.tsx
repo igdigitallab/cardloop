@@ -7,7 +7,7 @@
  *   The parent owns the unified reset-confirm modal with "New session + handoff" /
  *   "New session (blank)" choices. This component no longer shows its own reset modal.
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api } from '../api'
 import { SessionInfo } from '../types'
@@ -74,6 +74,8 @@ function fmtSessionTime(iso: string): string {
 // The CSS max-width (.session-dropdown): the desktop width is content-driven up to it, so the clamp
 // must assume the widest case or the row buttons (✎, 🗑) slide past the right edge.
 const DROPDOWN_ANCHOR_WIDTH = 440
+// The CSS max-height; lowered inline when the viewport has less room than that under the button.
+const DROPDOWN_MAX_HEIGHT = 320
 
 export function SessionSelector({ projectId, onSessionChange, onRequestReset, reloadSignal, onToast }: Props) {
   // spec-098: capability comes from the shared registry store (no second fetch of the endpoint).
@@ -127,10 +129,12 @@ export function SessionSelector({ projectId, onSessionChange, onRequestReset, re
     let left = rect.left
     if (left + width > vw) left = vw - width - 8
     if (left < 8) left = 8
+    const top = rect.bottom + 4
     return {
       position: 'fixed',
-      top: rect.bottom + 4,
+      top,
       left,
+      maxHeight: Math.min(DROPDOWN_MAX_HEIGHT, window.innerHeight - top - 8),
       // Explicit width on mobile so the CSS bottom-sheet's left/right:8px can't
       // fight the inline anchor; desktop keeps its min/max-width from CSS.
       width: isMobile ? width : undefined,
@@ -139,7 +143,9 @@ export function SessionSelector({ projectId, onSessionChange, onRequestReset, re
   }
 
   // Recompute anchor whenever the dropdown opens or the window resizes/scrolls.
-  useEffect(() => {
+  // Before the first paint: measured after it, the list showed for a frame where it was last
+  // time (or unanchored, below the page) and then jumped.
+  useLayoutEffect(() => {
     if (!open) return
     setDropdownStyle(computeStyle())
 

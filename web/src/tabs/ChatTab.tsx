@@ -1333,7 +1333,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const projectId = project.id
 
   // Card b6f5cc: background-task monitors (long-running shells / Monitor / Workflow tasks).
-  const { monitors, dismiss: dismissMonitor } = useMonitors(projectId, isActive ?? true)
+  const { monitors, dismiss: dismissMonitor, stop: stopMonitor } = useMonitors(projectId, isActive ?? true)
 
   // ─── Spec-037: multi-chat tabs ────────────────────────────────────────────
   const [chats, setChats] = useState<Chat[]>([])
@@ -5069,7 +5069,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           />
         )}
         {/* Card b6f5cc: background-task monitors (shells / Monitor / Workflow tasks). */}
-        <MonitorsPanel monitors={monitors} onDismiss={dismissMonitor} projectId={projectId} />
+        <MonitorsPanel monitors={monitors} onDismiss={dismissMonitor} onStop={stopMonitor} projectId={projectId} />
         {showPrompts && (
           <PromptPicker
             onSelect={handlePromptSelect}

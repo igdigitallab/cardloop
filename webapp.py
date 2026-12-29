@@ -8779,7 +8779,7 @@ async def api_project_monitor_dismiss(req: web.Request) -> web.Response:
     """DELETE /api/projects/{id}/monitors/{mid} — operator dismisses a monitor row.
 
     Card b6f5cc: lets the operator clear a lingering monitor (raw bg-bash whose natural
-    completion the engine can't observe). Read-only otherwise — this does NOT kill the shell."""
+    completion the engine can't observe). It does NOT kill the task: api_project_monitor_stop does."""
     ctx = req.app["ctx"]
     project = _find_project_by_id(ctx, req.match_info["id"])
     if project is None:
@@ -8813,81 +8813,75 @@ async def _agents_stop_followup(session_key: str, ids: list) -> None:
         print(f"[agents-stop] {session_key}: follow-up error: {exc!r}")
 
 
-async def api_project_agents_stop(req: web.Request) -> web.Response:
-    """POST /api/projects/{id}/agents/stop — spec-089 §1: stop every running Workflow/sub-agent.
+_STOP_TASK_TIMEOUT_SEC = 10.0
 
-    Every running agent/workflow row flips to 'stopping' at once (instant operator feedback).
-    Then the stop itself, by the most direct route available:
 
-    1. `client.stop_task(id)` on the session's live client — the SDK's own control request.
-       The CLI ends the task and reports it (task_updated killed + a stopped notification,
-       measured at ~0.1 s on CLI 2.1.332), which the engine turns into the row's final flip.
-       No model turn is spent and nothing depends on the model obeying.
-    2. For any id that route cannot take (no live client, an id the CLI does not know — a
-       Workflow row is registered under the tool's task id, which may differ): the older path,
-       a synthetic instruction asking the model to call TaskStop — steered into the live turn
-       if one is running, otherwise queued and drained like the auto-continue wake-up.
+async def _stop_task_on_cli(ctx: dict, session_key: str, mid: str) -> str:
+    """Ask the CLI to end one background task (agent, workflow, Monitor or shell) with the SDK's
+    stop_task control request. "stopped", "refused" (no client knows the id, or there is none) or
+    "timeout". A board card runs on a client of its own, so the running one is asked first, then
+    the live one."""
+    live = getattr((ctx.get("live_clients") or {}).get(session_key), "client", None)
+    running = ctx["running"].get(session_key)
+    clients = [running] if running is live else [running, live]
+    outcome = "refused"
+    for client in clients:
+        if not hasattr(client, "stop_task"):
+            continue
+        try:
+            await asyncio.wait_for(client.stop_task(mid), _STOP_TASK_TIMEOUT_SEC)
+            return "stopped"
+        except asyncio.TimeoutError:
+            print(f"[agents-stop] {session_key}: stop_task({mid}) not confirmed "
+                  f"in {_STOP_TASK_TIMEOUT_SEC:g}s")
+            outcome = "timeout"
+        except Exception as exc:
+            print(f"[agents-stop] {session_key}: stop_task({mid}) refused ({exc!r})")
+    return outcome
 
-    A 60s follow-up (_agents_stop_followup) resolves any row the CLI never confirms, without
-    waking the orchestrator (a stop is not a completion — see _AGENT_STOP_PREFIX /
-    _monitor_update). Returns {"ok": true, "stopped": [...],
-    "via": "sdk"|"steer"|"steer-bg"|"queue"|"none"} ("sdk+…" when both routes were needed)."""
-    ctx = req.app["ctx"]
-    pid = req.match_info["id"]
-    project = _find_project_by_id(ctx, pid)
-    if project is None:
-        return web.json_response({"error": "project not found"}, status=404)
-    session_key = (project.get("session_key") or project.get("tg_thread", ""))
 
+def _flip_stopping_row(session_key: str, mid: str, status: str, tail: str) -> None:
+    """Settle a row we flipped to 'stopping', unless the CLI reported its end in the meantime."""
+    if (_monitors.get(session_key, {}).get(mid) or {}).get("status") == "stopping":
+        _monitor_update(session_key, {"id": mid, "status": status, "tail": tail}, only_existing=True)
+
+
+def _stop_instruction(ids: list, then: str = "stop and answer in one line") -> str:
+    return (f"{_AGENT_STOP_PREFIX} The operator pressed Stop agents. Call TaskStop for each "
+            f"of these task ids, then {then}: {', '.join(ids)}")
+
+
+async def _ask_model_to_stop(ctx: dict, project: dict, session_key: str, ids: list) -> str:
+    """The route for agent/workflow ids stop_task cannot take: a synthetic instruction asking the
+    model to call TaskStop, steered into the live turn or queued. Returns the `via` it took."""
     bucket = _monitors.get(session_key, {})
-    ids = [mid for mid, rec in bucket.items()
-           if rec.get("kind") in ("agent", "workflow") and rec.get("status") == "running"]
-    if not ids:
-        # A second click (or a click with nothing to stop) is a no-op, not an error.
-        print(f"[agents-stop] {session_key}: no running agent/workflow rows — no-op")
-        return web.json_response({"ok": True, "stopped": [], "via": "none"})
-
-    for mid in ids:
-        _monitor_update(session_key, {"id": mid, "status": "stopping",
-                                      "tail": "⏹ stop requested"}, only_existing=True)
-    print(f"[agents-stop] {session_key}: flipped {len(ids)} row(s) to stopping: {', '.join(ids)}")
-
-    # Route 1: ask the CLI directly. Whatever it refuses falls through to the instruction.
-    pending = list(ids)
-    _stop_entry = (ctx.get("live_clients") or {}).get(session_key)
-    _stop_cli = getattr(_stop_entry, "client", None)
-    if _stop_cli is not None and hasattr(_stop_cli, "stop_task"):
-        pending = []
-        for mid in ids:
-            try:
-                await _stop_cli.stop_task(mid)
-            except Exception as exc:
-                print(f"[agents-stop] {session_key}: stop_task({mid}) refused ({exc!r}) "
-                      f"— falling back to the TaskStop instruction")
-                pending.append(mid)
-        _direct = len(ids) - len(pending)
-        if _direct:
-            print(f"[agents-stop] {session_key}: stopped {_direct} task(s) through the SDK")
-        if not pending:
-            _spawn_bg(_agents_stop_followup(session_key, ids))
-            return web.json_response({"ok": True, "stopped": ids, "via": "sdk"})
-    _via_prefix = "sdk+" if len(pending) < len(ids) else ""
-
-    # Bounded to 40 ids in the instruction text only — every targeted row still gets flipped
-    # and returned above/below regardless of list length. One instruction per chat: TaskStop only
-    # knows the tasks of the conversation it is called in.
+    # Bounded to 40 ids in the instruction text only — every targeted row is still flipped and
+    # returned regardless of list length. One instruction per chat: TaskStop only knows the
+    # tasks of the conversation it is called in.
+    cards = [mid for mid in ids if (bucket.get(mid) or {}).get("card")]
+    if cards:       # their conversation is the card's, and so is the client; no chat knows these tasks
+        via = "steer"
+        try:
+            await ctx["running"][session_key].query(_stop_instruction(cards, "go on without them"))
+        except Exception as exc:    # the card's client is gone, and the tasks with it
+            print(f"[agents-stop] {session_key}: no card to tell ({exc!r})")
+            via = "none"
+            for mid in cards:
+                _flip_stopping_row(session_key, mid, "stopped", "(was not running any more)")
+        ids = [mid for mid in ids if mid not in cards]
+        if not ids:
+            return via
     by_chat: "dict[str | None, list]" = {}
     # a row of no known chat goes to the client's: queued for the active chat it could end up
     # waiting for the very tasks it is meant to stop
     _on_client = getattr((ctx.get("live_clients") or {}).get(session_key), "chat_id", "") or None
-    for mid in pending[:40]:
+    for mid in ids[:40]:
         by_chat.setdefault((bucket.get(mid) or {}).get("chat_id") or _on_client, []).append(mid)
 
     via = "steer"
     queued = False
     for chat_id, group in by_chat.items():
-        text = (f"{_AGENT_STOP_PREFIX} The operator pressed Stop agents. Call TaskStop for each "
-                f"of these task ids, then stop and answer in one line: {', '.join(group)}")
+        text = _stop_instruction(group)
         steered = False
         if ctx["running"].get(session_key) is not None or _bg_turn_active(session_key):
             steered = await _try_steer_mid_turn(ctx, session_key, text, chat_id, own_turn=False)
@@ -8921,9 +8915,110 @@ async def api_project_agents_stop(req: web.Request) -> web.Response:
         await _chat_queue_drain_one(ctx, session_key)
         via = "queue"
         print(f"[agents-stop] {session_key}: enqueued via the idle queue path")
+    return via
 
+
+async def api_project_monitor_stop(req: web.Request) -> web.Response:
+    """POST /api/projects/{id}/monitors/{mid}/stop — stop the one task behind a monitor row.
+
+    stop_task ends agents, Monitors and background shells alike, and the CLI's own report turns
+    the row into 'stopped'. When no client takes the id, an agent/workflow goes the instruction
+    route of Stop agents; anything else has nothing running it any more and is marked stopped.
+    Returns {"ok": true, "stopped": bool, "via": "sdk"|"steer"|"steer-bg"|"queue"|"none"}; 504
+    with the row back to 'running' when the CLI does not answer."""
+    ctx = req.app["ctx"]
+    project = _find_project_by_id(ctx, req.match_info["id"])
+    if project is None:
+        return web.json_response({"error": "project not found"}, status=404)
+    session_key = (project.get("session_key") or project.get("tg_thread", ""))
+    mid = req.match_info["mid"]
+    rec = _monitors.get(session_key, {}).get(mid)
+    if rec is None:
+        return web.json_response({"error": "monitor not found"}, status=404)
+    if rec.get("status") not in ("running", "stopping"):
+        return web.json_response({"ok": True, "stopped": False})
+
+    _monitor_update(session_key, {"id": mid, "status": "stopping",
+                                  "tail": "⏹ stop requested"}, only_existing=True)
+    outcome = await _stop_task_on_cli(ctx, session_key, mid)
+    if outcome == "timeout":
+        _flip_stopping_row(session_key, mid, "running", "(stop not confirmed)")
+        return web.json_response({"error": "Claude did not confirm the stop"}, status=504)
+    via = "sdk"
+    if outcome == "refused":
+        if rec.get("kind") not in ("agent", "workflow"):
+            _flip_stopping_row(session_key, mid, "stopped", "(was not running any more)")
+            return web.json_response({"ok": True, "stopped": True, "via": "none"})
+        via = await _ask_model_to_stop(ctx, project, session_key, [mid])
+    _spawn_bg(_agents_stop_followup(session_key, [mid]))
+    return web.json_response({"ok": True, "stopped": True, "via": via})
+
+
+async def api_project_agents_stop(req: web.Request) -> web.Response:
+    """POST /api/projects/{id}/agents/stop — spec-089 §1: stop every running sub-agent,
+    Workflow and Monitor. Not background shells: one can be a dev server the operator wants.
+
+    Every target row flips to 'stopping' at once (instant operator feedback). Then the stop
+    itself, by the most direct route available:
+
+    1. `stop_task(id)` on the session's client (_stop_task_on_cli) — the SDK's own control
+       request. The CLI ends the task and reports it (task_updated killed + a stopped
+       notification, measured at ~0.1 s), which the engine turns into the row's final flip.
+       No model turn is spent and nothing depends on the model obeying.
+    2. An agent/workflow that route cannot take (no client, an id the CLI does not know — a
+       Workflow row is registered under the tool's task id, which may differ): the older path,
+       a synthetic instruction asking the model to call TaskStop (_ask_model_to_stop). A
+       refused Monitor is not running any more and is marked stopped; one the CLI did not
+       answer for goes back to 'running'.
+
+    A 60s follow-up (_agents_stop_followup) resolves any row the CLI never confirms, without
+    waking the orchestrator (a stop is not a completion — see _AGENT_STOP_PREFIX /
+    _monitor_update). Returns {"ok": true, "stopped": [...],
+    "via": "sdk"|"steer"|"steer-bg"|"queue"|"none"} ("sdk+…" when both routes were needed)."""
+    ctx = req.app["ctx"]
+    pid = req.match_info["id"]
+    project = _find_project_by_id(ctx, pid)
+    if project is None:
+        return web.json_response({"error": "project not found"}, status=404)
+    session_key = (project.get("session_key") or project.get("tg_thread", ""))
+
+    kinds = {mid: rec.get("kind") for mid, rec in _monitors.get(session_key, {}).items()
+             if rec.get("kind") in ("agent", "workflow", "monitor") and rec.get("status") == "running"}
+    ids = list(kinds)
+    if not ids:
+        # A second click (or a click with nothing to stop) is a no-op, not an error.
+        print(f"[agents-stop] {session_key}: no running agent/workflow/monitor rows — no-op")
+        return web.json_response({"ok": True, "stopped": [], "via": "none"})
+
+    for mid in ids:
+        _monitor_update(session_key, {"id": mid, "status": "stopping",
+                                      "tail": "⏹ stop requested"}, only_existing=True)
+    print(f"[agents-stop] {session_key}: flipped {len(ids)} row(s) to stopping: {', '.join(ids)}")
+
+    # together: a CLI that does not answer costs one timeout, not one per row
+    outcomes = dict(zip(ids, await asyncio.gather(
+        *(_stop_task_on_cli(ctx, session_key, mid) for mid in ids))))
+    direct = [mid for mid in ids if outcomes[mid] == "stopped"]
+    if direct:
+        print(f"[agents-stop] {session_key}: stopped {len(direct)} task(s) through the SDK")
+    pending, unconfirmed = [], set()
+    for mid in ids:
+        if outcomes[mid] == "stopped":
+            continue
+        if kinds[mid] != "monitor":
+            pending.append(mid)
+        elif outcomes[mid] == "refused":
+            _flip_stopping_row(session_key, mid, "stopped", "(was not running any more)")
+        else:
+            unconfirmed.add(mid)
+            _flip_stopping_row(session_key, mid, "running", "(stop not confirmed)")
+
+    via = "sdk" if direct else "none"
+    if pending:
+        via = ("sdk+" if direct else "") + await _ask_model_to_stop(ctx, project, session_key, pending)
     _spawn_bg(_agents_stop_followup(session_key, ids))
-    return web.json_response({"ok": True, "stopped": ids, "via": _via_prefix + via})
+    return web.json_response({"ok": True, "via": via,
+                              "stopped": [mid for mid in ids if mid not in unconfirmed]})
 
 
 # spec-089 §7: bounded path cache for resolved agent transcripts, keyed by (session_key, mid).
@@ -22938,6 +23033,7 @@ async def start(ctx: dict) -> None:
         app.router.add_get("/api/projects/{id}/settings", api_project_settings_get)
         app.router.add_get("/api/projects/{id}/monitors", api_project_monitors)
         app.router.add_delete("/api/projects/{id}/monitors/{mid}", api_project_monitor_dismiss)
+        app.router.add_post("/api/projects/{id}/monitors/{mid}/stop", api_project_monitor_stop)
         # spec-089 §7: last N steps of one monitor row (transcript peek on click)
         app.router.add_get("/api/projects/{id}/monitors/{mid}/tail", api_project_monitor_tail)
         # spec-089 §1: stop every running Workflow/sub-agent for this session

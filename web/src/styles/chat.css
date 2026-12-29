@@ -1559,7 +1559,9 @@
   background: none; border: none; cursor: pointer;
   color: var(--text3); padding: 0 8px;
 }
-.mon-dismiss:hover { color: var(--red); }
+.mon-dismiss:hover:not(:disabled) { color: var(--red); }
+.mon-dismiss:disabled { opacity: 0.4; cursor: default; }
+.mon-stop-error { padding: 0 10px 6px; font-size: 11px; color: var(--red); overflow-wrap: anywhere; }
 @media (pointer: coarse) { .mon-dismiss { min-width: 36px; } }
 .mon-dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; background: var(--text3); }
 .mon-dot.mon-running { background: var(--green); animation: mon-pulse 1.6s ease-in-out infinite; }

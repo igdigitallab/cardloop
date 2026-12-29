@@ -21,7 +21,12 @@ Covers:
 - _agents_stop_followup resolves a leftover 'stopping' row to 'stopped' with NO 'stale' flag
 - _sweep_stale_monitors leaves a fresh 'stopping' row alone (but still catches one gone stale)
 - _monitor_update: stopping -> done schedules a completion wake; stopping -> stopped does not
+
+And POST /api/projects/{id}/monitors/{mid}/stop, the × of one running row: stop_task on the
+running client, else the live one; a refused shell ends 'stopped' without a model turn, a refused
+agent goes the instruction route, no answer puts the row back (504).
 """
+import asyncio
 import sys
 import time
 from pathlib import Path
@@ -128,6 +133,7 @@ def stop_app(fake_ctx):
     app = web.Application(middlewares=[_webapp.auth_middleware])
     app["ctx"] = fake_ctx
     app.router.add_post("/api/projects/{id}/agents/stop", _webapp.api_project_agents_stop)
+    app.router.add_post("/api/projects/{id}/monitors/{mid}/stop", _webapp.api_project_monitor_stop)
     return app
 
 
@@ -199,6 +205,29 @@ async def test_an_id_the_cli_refuses_falls_back_to_the_instruction(aiohttp_clien
     assert len(queued) == 1 and queued[0]["text"].startswith(_webapp._AGENT_STOP_PREFIX)
     assert "w1" in queued[0]["text"] and "a1" not in queued[0]["text"]
     assert drained == ["1001:42"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", ["running", "closing", None])
+async def test_a_cards_task_is_no_business_of_the_chat(aiohttp_client, fake_ctx, stop_app, monkeypatch, client):
+    """The instruction was queued for the chat, whose Claude has never known that task."""
+    monkeypatch.setattr(_webapp, "_spawn_bg", lambda coro: coro.close())
+    card = _SdkClient(refuse={"w1"})
+    if client:
+        fake_ctx["running"]["1001:42"] = card
+    if client == "closing":
+        async def closed(prompt, session_id="default"):
+            raise RuntimeError("not connected")
+        card.query = closed
+    _webapp._monitors["1001:42"] = {"w1": {**_row("w1", kind="workflow"), "card": True}}
+    http = await aiohttp_client(stop_app)
+    resp = await http.post("/api/projects/myproject/agents/stop", headers=_auth_headers(fake_ctx))
+    assert resp.status == 200 and not _webapp._CHAT_QUEUE.get("1001:42")
+    status = _webapp._monitors["1001:42"]["w1"]["status"]
+    if client == "running":
+        assert "w1" in card.queries[0] and "go on without them" in card.queries[0] and status == "stopping"
+    else:
+        assert card.queries == [] and status == "stopped"
 
 
 @pytest.mark.asyncio
@@ -315,6 +344,201 @@ async def test_instruction_text_bounded_to_40_ids(aiohttp_client, fake_ctx, stop
     text = items[0]["text"]
     named = sum(1 for i in ids if i in text.split(": ", 1)[1].split(", "))
     assert named == 40
+
+
+# ─────────────────────────── POST /api/projects/{id}/monitors/{mid}/stop ──────
+
+
+@pytest.fixture
+def spawned(monkeypatch):
+    """Records which background coroutines were asked for, without running them."""
+    names: list = []
+
+    def _spawn(coro):
+        names.append(coro.__name__)
+        coro.close()
+
+    monkeypatch.setattr(_webapp, "_spawn_bg", _spawn)
+    return names
+
+
+async def _stop_row(aiohttp_client, fake_ctx, stop_app, mid, project="myproject"):
+    http = await aiohttp_client(stop_app)
+    resp = await http.post(f"/api/projects/{project}/monitors/{mid}/stop", headers=_auth_headers(fake_ctx))
+    return resp.status, await resp.json()
+
+
+@pytest.mark.asyncio
+async def test_row_stop_asks_the_running_client_first(aiohttp_client, fake_ctx, stop_app, spawned):
+    """A board card runs on a client of its own: the live one does not know its tasks."""
+    card, live = _SdkClient(), _SdkClient()
+    fake_ctx["running"]["1001:42"] = card
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(live)
+    _webapp._monitors["1001:42"] = {"m1": _row("m1", kind="monitor")}
+    status, body = await _stop_row(aiohttp_client, fake_ctx, stop_app, "m1")
+    assert status == 200 and body == {"ok": True, "stopped": True, "via": "sdk"}
+    assert card.stopped == ["m1"] and live.stopped == []
+    row = _webapp._monitors["1001:42"]["m1"]
+    assert row["status"] == "stopping" and row["tail"] == "⏹ stop requested"
+    assert spawned == ["_agents_stop_followup"]
+
+
+@pytest.mark.asyncio
+async def test_row_stop_goes_on_to_the_live_client(aiohttp_client, fake_ctx, stop_app, spawned):
+    card, live = _SdkClient(refuse={"b1"}), _SdkClient()
+    fake_ctx["running"]["1001:42"] = card
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(live)
+    _webapp._monitors["1001:42"] = {"b1": _row("b1", kind="bash")}
+    status, body = await _stop_row(aiohttp_client, fake_ctx, stop_app, "b1")
+    assert status == 200 and body["via"] == "sdk"
+    assert live.stopped == ["b1"]
+
+
+@pytest.mark.asyncio
+async def test_row_stop_through_the_idle_live_client(aiohttp_client, fake_ctx, stop_app, spawned):
+    live = _SdkClient()
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(live)
+    _webapp._monitors["1001:42"] = {"b1": _row("b1", kind="bash"), "b2": _row("b2", kind="bash")}
+    status, body = await _stop_row(aiohttp_client, fake_ctx, stop_app, "b1")
+    assert status == 200 and body == {"ok": True, "stopped": True, "via": "sdk"}
+    assert live.stopped == ["b1"]
+    assert _webapp._monitors["1001:42"]["b2"]["status"] == "running", "only the row asked for"
+
+
+@pytest.mark.parametrize("with_client", [True, False])
+@pytest.mark.asyncio
+async def test_row_stop_of_a_shell_nobody_runs_marks_it_stopped(
+        aiohttp_client, fake_ctx, stop_app, spawned, with_client):
+    live = _SdkClient(refuse={"b1"})
+    if with_client:
+        fake_ctx["live_clients"]["1001:42"] = _FakeEntry(live)
+    _webapp._monitors["1001:42"] = {"b1": _row("b1", kind="bash")}
+    status, body = await _stop_row(aiohttp_client, fake_ctx, stop_app, "b1")
+    assert status == 200 and body == {"ok": True, "stopped": True, "via": "none"}
+    row = _webapp._monitors["1001:42"]["b1"]
+    assert row["status"] == "stopped" and row["tail"] == "(was not running any more)"
+    assert live.queries == [] and _webapp._chat_queue_get("1001:42") == [], "no model turn"
+
+
+@pytest.mark.asyncio
+async def test_row_stop_refused_for_an_agent_asks_the_model(
+        aiohttp_client, fake_ctx, stop_app, spawned, monkeypatch):
+    drained = []
+
+    async def _drain(ctx, sk):
+        drained.append(sk)
+
+    monkeypatch.setattr(_webapp, "_chat_queue_drain_one", _drain)
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(_SdkClient(refuse={"w1"}))
+    _webapp._monitors["1001:42"] = {"w1": _row("w1", kind="workflow"), "a1": _row("a1")}
+    status, body = await _stop_row(aiohttp_client, fake_ctx, stop_app, "w1")
+    assert status == 200 and body == {"ok": True, "stopped": True, "via": "queue"}
+    queued = _webapp._chat_queue_get("1001:42")
+    assert len(queued) == 1 and queued[0]["text"].startswith(_webapp._AGENT_STOP_PREFIX)
+    assert queued[0]["text"].endswith(": w1"), "the instruction names this task only"
+    assert drained == ["1001:42"]
+    assert _webapp._monitors["1001:42"]["w1"]["status"] == "stopping"
+    assert spawned == ["_agents_stop_followup"]
+
+
+class _HungClient(_FakeClient):
+    """A CLI that never answers the control request."""
+
+    async def stop_task(self, task_id):
+        await asyncio.sleep(3600)
+
+
+@pytest.mark.asyncio
+async def test_row_stop_without_an_answer_puts_the_row_back(
+        aiohttp_client, fake_ctx, stop_app, spawned, monkeypatch):
+    monkeypatch.setattr(_webapp, "_STOP_TASK_TIMEOUT_SEC", 0.05)
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(_HungClient())
+    _webapp._monitors["1001:42"] = {"m1": _row("m1", kind="monitor")}
+    status, body = await asyncio.wait_for(_stop_row(aiohttp_client, fake_ctx, stop_app, "m1"), 5)
+    assert status == 504 and body == {"error": "Claude did not confirm the stop"}
+    assert _webapp._monitors["1001:42"]["m1"]["status"] == "running"
+    assert spawned == []
+
+
+@pytest.mark.asyncio
+async def test_row_stop_keeps_an_end_the_cli_reported_meanwhile(
+        aiohttp_client, fake_ctx, stop_app, spawned):
+    """The task finished on its own while stop_task was on its way: 'done' is the truth."""
+
+    class _Finished(_FakeClient):
+        async def stop_task(self, task_id):
+            _webapp._monitor_update("1001:42", {"id": task_id, "status": "done"}, only_existing=True)
+            raise RuntimeError("unknown task")
+
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(_Finished())
+    _webapp._monitors["1001:42"] = {"b1": _row("b1", kind="bash")}
+    await _stop_row(aiohttp_client, fake_ctx, stop_app, "b1")
+    assert _webapp._monitors["1001:42"]["b1"]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_row_stop_of_a_finished_row_does_nothing(aiohttp_client, fake_ctx, stop_app, spawned):
+    live = _SdkClient()
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(live)
+    _webapp._monitors["1001:42"] = {"a1": _row("a1", status="done")}
+    status, body = await _stop_row(aiohttp_client, fake_ctx, stop_app, "a1")
+    assert status == 200 and body == {"ok": True, "stopped": False}
+    assert live.stopped == []
+    assert _webapp._monitors["1001:42"]["a1"]["status"] == "done"
+
+
+@pytest.mark.parametrize("project,mid,error", [
+    ("myproject", "zz", "monitor not found"), ("nope", "a1", "project not found")])
+@pytest.mark.asyncio
+async def test_row_stop_unknown_404(aiohttp_client, fake_ctx, stop_app, project, mid, error):
+    _webapp._monitors["1001:42"] = {"a1": _row("a1")}
+    status, body = await _stop_row(aiohttp_client, fake_ctx, stop_app, mid, project)
+    assert status == 404 and body == {"error": error}
+
+
+# ─────────────────────────── Stop agents: monitors and a card's client ────────
+
+
+@pytest.mark.asyncio
+async def test_stop_agents_takes_monitors_but_not_shells(aiohttp_client, fake_ctx, stop_app, spawned):
+    live = _SdkClient(refuse={"m2"})
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(live)
+    _webapp._monitors["1001:42"] = {"m1": _row("m1", kind="monitor"), "m2": _row("m2", kind="monitor"),
+                                    "b1": _row("b1", kind="bash")}
+    http = await aiohttp_client(stop_app)
+    resp = await http.post("/api/projects/myproject/agents/stop", headers=_auth_headers(fake_ctx))
+    assert await resp.json() == {"ok": True, "stopped": ["m1", "m2"], "via": "sdk"}
+    assert live.stopped == ["m1"]
+    rows = _webapp._monitors["1001:42"]
+    assert rows["m1"]["status"] == "stopping"
+    # a monitor nobody runs has no TaskStop to ask for
+    assert rows["m2"]["status"] == "stopped" and live.queries == []
+    assert _webapp._chat_queue_get("1001:42") == []
+    assert rows["b1"]["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_stop_agents_reaches_a_cards_own_client(aiohttp_client, fake_ctx, stop_app, spawned):
+    card = _SdkClient()
+    fake_ctx["running"]["1001:42"] = card
+    _webapp._monitors["1001:42"] = {"a1": _row("a1")}
+    http = await aiohttp_client(stop_app)
+    resp = await http.post("/api/projects/myproject/agents/stop", headers=_auth_headers(fake_ctx))
+    assert await resp.json() == {"ok": True, "stopped": ["a1"], "via": "sdk"}
+    assert card.stopped == ["a1"] and card.queries == []
+
+
+@pytest.mark.asyncio
+async def test_stop_agents_does_not_claim_an_unanswered_monitor(
+        aiohttp_client, fake_ctx, stop_app, spawned, monkeypatch):
+    monkeypatch.setattr(_webapp, "_STOP_TASK_TIMEOUT_SEC", 0.05)
+    fake_ctx["live_clients"]["1001:42"] = _FakeEntry(_HungClient())
+    _webapp._monitors["1001:42"] = {"m1": _row("m1", kind="monitor")}
+    http = await aiohttp_client(stop_app)
+    resp = await asyncio.wait_for(
+        http.post("/api/projects/myproject/agents/stop", headers=_auth_headers(fake_ctx)), 5)
+    assert await resp.json() == {"ok": True, "stopped": [], "via": "none"}
+    assert _webapp._monitors["1001:42"]["m1"]["status"] == "running"
 
 
 # ─────────────────────────── _display_prompt ──────────────────────────────────

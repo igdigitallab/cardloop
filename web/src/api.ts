@@ -363,6 +363,11 @@ export const api = {
   monitors: (id: string) =>
     apiFetch<{ monitors: import('./types').Monitor[] }>(`/api/projects/${id}/monitors`),
 
+  // Stop the task behind a running row (agent, Workflow, Monitor or background shell).
+  stopMonitor: (id: string, mid: string) =>
+    apiFetch<{ ok: boolean; stopped: boolean; via?: string }>(
+      `/api/projects/${id}/monitors/${encodeURIComponent(mid)}/stop`, { method: 'POST' }),
+
   // Dismiss a lingering monitor row (does not kill the shell — read-only clear).
   dismissMonitor: (id: string, mid: string) =>
     apiFetch<{ ok: boolean; removed: boolean }>(`/api/projects/${id}/monitors/${mid}`, { method: 'DELETE' }),
