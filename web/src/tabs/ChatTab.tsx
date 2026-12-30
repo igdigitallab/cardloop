@@ -28,7 +28,7 @@ import {
 import { addQueueItem, handoffCard, isDroppedCatchUp, isStillQueued, openQueuedTurn, queueAfterStop } from '../lib/chatEvents'
 import { planToggles, type PlanWord } from '../lib/planToggle'
 import {
-  compactingLabel, compactionElapsedSec, inCompactTurn, isCompactCommand, isCompactionEvent, lastAnswerIndex,
+  compactingLabel, compactionElapsedSec, inCompactTurn, isCompactCommand, isCompactionEvent, lastAnswerIndex, lastCompaction,
   mergeCompactRows, placeCompactRow, windowStartTs, type ActiveCompaction,
 } from '../lib/compaction'
 import { bannerDismissed, bannerText, compactDisabledReason, formatTokens, meterView } from '../lib/contextMeter'
@@ -4493,6 +4493,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       phone={isMobile}
       hasMessages={messages.length > 0}
       reading={chatContext.reading}
+      lastCompact={lastCompaction(messages)}
       engine={engineName}
       sinceLastAnswer={sinceLastAnswer(chatContext)}
       lastAnswerAt={chatContext.lastAnswerAt}

@@ -171,11 +171,18 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
   subscribed to, so subscribe before sending (`codex_engine._start_compaction`, built on private SDK
   pieces: recheck on every SDK bump, `tests/test_codex_compaction_real.py`). Readings that arrive during a
   compaction can be the summarizer's own request; only the last one before the item completes is the new
-  size (`_ContextTracker`). Codex reports 95 % of the model's window and compacts at 90 % of it, so the
-  threshold is exactly `reported × 18/19` (258,400 → 244,800).
+  size (`_ContextTracker`). With the tested defaults Codex reports 95 % of the model's window and
+  targets 90 % of it, or `reported × 18/19` (258,400 → 244,800). The meter shows the last request.
+  The next input can cross that threshold before its user item appears in the turn.
   `model_post_turn_compact_threshold_percent` compacts after the final answer, inside the same turn: never
   queue a second `/compact` on top of it. See the [app-server protocol](https://developers.openai.com/codex/app-server/)
   and [configuration reference](https://developers.openai.com/codex/config-reference/).
+- **A Codex compact item can outlive its ledger entry.** On reload, prefer the timeline and ledger.
+  For missing sizes only, `codex_engine.recover_compactions` matches the completed item by thread
+  and item id in the rollout. Take the last count before its start and the boundary count during it
+  (positive total, zero input and output). A summarizer request in between can be nearly as large
+  as the original conversation. A later request can already be smaller than the boundary count.
+  The fallback scans at most the last 32 MiB, off the event loop, and leaves missing values unknown.
 - **Grok's session files are no record of its context or, after a compaction, of the chat.**
   `signals.json.contextTokensUsed` is about ten times too low, so the size comes from the wire and is
   stored by `context_meter`. A compaction rewrites `chat_history.jsonl`, so a compacted session is read

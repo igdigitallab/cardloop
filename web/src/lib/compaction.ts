@@ -169,6 +169,25 @@ export interface CompactFeedRow {
   compaction?: CompactionInfo | null
 }
 
+/** The session above a reset stays readable but owns a different context. */
+export function lastCompaction(feed: readonly CompactFeedRow[]): CompactionInfo | null {
+  for (let i = feed.length - 1; i >= 0; i--) {
+    const { role, compaction } = feed[i]
+    if (role === 'session_break') break
+    if (role === 'compact' && compaction && !compaction.failed && !compaction.cancelled) return compaction
+  }
+  return null
+}
+
+// An older early command can look manual after a reload. Only say it was requested.
+const TRIGGERS = {
+  auto: 'context.trigger_auto', early: 'context.trigger_early', manual: 'context.trigger_manual',
+} as const
+
+export function triggerText(how: CompactTrigger | null | undefined): string | null {
+  return how ? t[TRIGGERS[how]] : null
+}
+
 /** A row history does not hold (yet). Shaped to sit in a `ChatMessage[]`. */
 export interface LiveCompactRow {
   id: string

@@ -80,6 +80,9 @@ def test_codex_meter_survives_reload_and_drops_mid_turn(context_server, page):
     meter.click()
     panel = page.locator("[data-testid=context-panel]")
     expect(panel.locator(".ctx-row", has_text="Free")).to_contain_text("37K")          # 258,400 - 221,473
+    expect(panel.locator(".ctx-row", has_text="Until auto-compact")).to_contain_text("~23K tokens")
+    expect(panel).to_contain_text("around 245K (95%)")
+    expect(panel).to_contain_text("after an answer at 207K (80%)")
     page.keyboard.press("Escape")
     expect(page.get_by_text("86% of context used", exact=False)).to_be_visible()
     if os.environ.get("E2E_SHOTS"):
@@ -114,6 +117,12 @@ def test_codex_meter_survives_reload_and_drops_mid_turn(context_server, page):
     open_project(page, "demo")
     expect(meter).to_contain_text("24K / 258K · 9%")
     expect(page.locator(".chat-compact-row")).to_have_count(1)
+
+    meter.click()
+    expect(panel).to_contain_text("automatic · 240K → 24K")
+    if os.environ.get("E2E_SHOTS"):
+        panel.screenshot(path=os.path.join(os.environ["E2E_SHOTS"], "codex-auto.png"))
+    page.keyboard.press("Escape")
 
     # A real reset in the private cockpit. Scroll-back still contains the previous session
     # but its tokens must no longer light the meter or the warning.

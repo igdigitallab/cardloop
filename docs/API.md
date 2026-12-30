@@ -289,7 +289,7 @@ Flat fields, sent in each `context` event, in the final `result` frame and in ev
 |-------|---------|
 | `context_tokens` | Size of the last request of the conversation (instructions, tools, messages, results). `null` = not measured, `0` = no session yet |
 | `context_window` | Usable window, or `null` |
-| `context_compact_at` | Where the engine compacts by itself, or `null` |
+| `context_compact_at` | Expected automatic compaction threshold, or `null` |
 | `context_early_at` | Where "Compact early" acts |
 | `context_warn_at`, `context_warn_red` | Yellow and red |
 | `context_warn_basis` | `"capacity"`, `"cost"` or `null`: why yellow starts there |
@@ -300,6 +300,10 @@ Yellow is 80 % and red 95 % of the way to `context_compact_at` (of 95 % of the w
 unknown), measured from `context_fixed` when it is known. "Compact early" is at 85 % of the same way; for
 Codex it is 80 % of the window. A cloud Claude chat also has the cost limits (`CONTEXT_WARN_YELLOW`,
 `CONTEXT_WARN_RED`, `CONTEXT_ROTATE_AT`, see `.env.example`); the lower value wins.
+
+The panel distinguishes space in the whole window from space until automatic compaction.
+The latter is an estimate because the next input can cross the threshold. Turning off
+"Compact early" leaves the engine's native automatic compaction in place.
 
 ### Events
 
@@ -327,6 +331,10 @@ that is not known is `null`. `text` is the summary where the engine keeps one. A
 saw reads as it did live (from its `session_compacted` timeline row); the others (made in a terminal,
 older, or trimmed from the timeline) come from the engine's own files. A Claude response also carries
 `last_cache_ttl_sec` (`3600`, `300` or `null`).
+
+For Codex, missing sizes on the requested page can be recovered from a matching completed
+item in the last 32 MiB of that thread's rollout. These values describe the compaction boundary.
+The current `context_tokens` can change again as soon as work resumes.
 
 ### `/compact`
 

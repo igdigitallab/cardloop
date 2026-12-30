@@ -201,6 +201,27 @@ async def test_cancelling_the_run_mid_compaction_does_not_hang(model, ctx):
 
 
 @pytest.mark.asyncio
+async def test_native_auto_compaction_resumes_without_early_or_manual_compact(model, ctx):
+    """The next turn starts at the native limit, with the early switch off."""
+    thread_id = await _first_turn(model, ctx, tokens=244_800)
+    model.tokens.extend([150_123, 35_000])  # the summarizer, then the actual answer
+    events = await _run(model, ctx, "continue here", thread_id)
+    done, result = _one(events, "compact"), _one(events, "result")
+    assert done["trigger"] == "auto" and done["pre_tokens"] == 244_800
+    assert 0 < done["post_tokens"] < 100_000
+    assert result["thread_id"] == thread_id and result["context_tokens"] == 35_000
+    assert not any(e.get("context_tokens") == 150_123 for e in events)
+    assert len(model.requests) == 3 and b"continue here" in model.requests[-1]
+    assert ctx["noted"] == [("demo", "codex", done)]
+    payload = await codex_engine.read_thread(thread_id)
+    rows = codex_engine.history_messages(payload)   # also recover without the cockpit ledger
+    codex_engine.recover_compactions(thread_id, payload["thread"].get("path"), rows)
+    (row,) = [r for r in rows if r["role"] == "compact"]
+    assert (row["trigger"], row["pre_tokens"], row["post_tokens"]) == ("auto", 244_800, done["post_tokens"])
+    assert await _size_on_reload(thread_id) == 35_000
+
+
+@pytest.mark.asyncio
 async def test_early_compaction_starts_exactly_at_the_early_point(model, ctx):
     model.tokens.append(_EARLY_AT - 1)
     below = await _run(model, ctx, "just under", early_compact=True)

@@ -133,7 +133,7 @@ test('durations', () => {
 
 test('capacity banner: the point where the engine compacts, or "nearly full"', () => {
   assert.equal(bannerText(reading(), 'Engine X'),
-    '86% of context used. Engine X compacts it by itself at 245K; the chat stays.')
+    '86% of context used. Engine X compacts automatically around 245K. The chat stays.')
   assert.equal(bannerText(reading({ context_compact_at: null }), 'Engine X'),
     '86% of context used. Engine X compacts it by itself when it is nearly full; the chat stays.')
   assert.equal(bannerText(reading({ context_tokens: 240_000 }), 'Engine X'),

@@ -31,12 +31,26 @@ const action = (html: string, id: string) =>
 test('all rows, in the order of the spec', () => {
   const html = render()
   assert.deepEqual(rowLabels(html),
-    ['Free', 'Compacts by itself', 'Fixed part', 'Since last answer', 'Prompt cache'])
-  for (const text of ['221K / 258K · 86%', '37K', 'at 245K',
+    ['Free', 'Compacts by itself', 'Until auto-compact', 'Fixed part', 'Since last answer', 'Prompt cache'])
+  for (const text of ['221K / 258K · 86%', '37K', 'around 245K (95%)', '~24K tokens',
     '58K — instructions, tools and memory; compaction cannot remove it', '+12K', 'warm, 43 min left',
     'The chat above stays in full. Context is only what the model re-reads.']) {
     assert.ok(html.includes(text), text)
   }
+})
+
+test('auto stays visible with early off, and a completed compact is distinct from the current size', () => {
+  const html = render({
+    reading: { ...props.reading, context_tokens: 247_000 },
+    earlyCompact: false,
+    lastCompact: { trigger: 'manual', pre: 220_296, post: 24_515, approx: false, ms: 60_074,
+      itemId: 'c1', failed: false, cancelled: false, error: null },
+  })
+  assert.match(html, /around 245K \(95%\)/)
+  assert.match(html, /Threshold reached/)
+  assert.doesNotMatch(html, /~-\d/)
+  assert.match(html, /on request · 220K → 25K/)
+  assert.match(action(html, 'context-compact-early'), /aria-checked="false"/)
 })
 
 test('a row without a value is absent; no compaction point reads "nearly full"', () => {
@@ -67,7 +81,7 @@ test('actions: names are the accessible names, the switch has a state', () => {
     assert.doesNotMatch(action(html, id), /disabled/, id)
   }
   assert.match(action(html, 'context-compact-early'), /role="switch" aria-checked="true"/)
-  assert.match(action(html, 'context-compact-early'), /once the context passes 207K/)
+  assert.match(action(html, 'context-compact-early'), /after an answer at 207K \(80%\)/)
   assert.match(action(html, 'context-compact-now'), /Engine X summarizes the earlier messages/)
   assert.match(action(html, 'context-recap'), /Uses one turn, frees nothing/)
 })

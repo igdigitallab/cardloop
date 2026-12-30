@@ -12,6 +12,8 @@ import os
 import re
 import threading
 import time
+from collections import deque
+from datetime import datetime
 from pathlib import Path
 from typing import AsyncGenerator, Iterable
 
@@ -1099,28 +1101,37 @@ async def read_thread(thread_id: str) -> dict:
         return response.model_dump(mode="json", by_alias=True)
 
 
-def _rollout_context(thread_id: str, raw_path: str) -> dict | None:
-    """Read only the recent token_count events of this thread's own rollout, off the event loop."""
+def _rollout_events(thread_id: str, raw_path: str | None, max_bytes: int) -> Iterable[tuple[object, dict]]:
+    """Stream a bounded tail of this thread's own rollout. A missing file never blocks history."""
+    if not isinstance(raw_path, str):
+        return
     try:
         path = Path(raw_path).resolve()
         home = codex_home()
         if not (path.name.startswith("rollout-") and path.name.endswith(f"-{thread_id}.jsonl")
                 and any(path.is_relative_to((home / d).resolve()) for d in ("sessions", "archived_sessions"))):
-            return None
-        latest = None
-        for _, row in iter_jsonl(path, max_bytes=512 * 1024, max_line=16 * 1024):
+            return
+        for _, row in iter_jsonl(path, max_bytes=max_bytes, max_line=16 * 1024):
             payload = row.get("payload")
-            if row.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
-                continue
-            info = payload.get("info")
-            last = info.get("last_token_usage") if isinstance(info, dict) else None
-            if isinstance(last, dict):
-                reading = context_fields(last.get("total_tokens"), info.get("model_context_window"))
-                if reading["context_tokens"] is not None:
-                    latest = reading
-        return latest
+            if row.get("type") == "event_msg" and isinstance(payload, dict):
+                yield row.get("timestamp"), payload
     except (OSError, ValueError, RuntimeError):
-        return None
+        return
+
+
+def _rollout_context(thread_id: str, raw_path: str) -> dict | None:
+    """Read only the recent token_count events of this thread's own rollout, off the event loop."""
+    latest = None
+    for _, payload in _rollout_events(thread_id, raw_path, 512 * 1024):
+        if payload.get("type") != "token_count":
+            continue
+        info = payload.get("info")
+        last = info.get("last_token_usage") if isinstance(info, dict) else None
+        if isinstance(last, dict):
+            reading = context_fields(last.get("total_tokens"), info.get("model_context_window"))
+            if reading["context_tokens"] is not None:
+                latest = reading
+    return latest
 
 
 def _thread_context(thread_id: str, thread: dict) -> dict:
@@ -1170,12 +1181,60 @@ def compaction_ledger(data_dir: Path | None, thread_id: str) -> dict[str, dict]:
     return out
 
 
+def recover_compactions(thread_id: str, raw_path: str | None, page: list[dict]) -> None:
+    """Fill gaps on this history page when a compaction predates our ledger or the turn is still open.
+
+    The binary can also record a request to the summarizer. Use the last reading BEFORE the
+    item started and its zero-input, zero-output boundary reading, never the next user turn.
+    Blocking IO. Only the requested completed items may change, never a value recorded live.
+    """
+    missing = {r["uuid"]: r for r in page if r.get("role") == "compact" and isinstance(r.get("uuid"), str)
+               and (r.get("pre_tokens") is None or r.get("post_tokens") is None)}
+    if not missing:
+        return
+    recent = deque(maxlen=8)  # prior request, possible resume / summarizer readings, boundary
+    for timestamp, p in _rollout_events(thread_id, raw_path, 32 * 1024 * 1024):
+        if p.get("type") == "token_count":
+            info = p.get("info")
+            last = info.get("last_token_usage") if isinstance(info, dict) else None
+            total = last.get("total_tokens") if isinstance(last, dict) else None
+            if type(total) is not int or total <= 0 or not isinstance(timestamp, str):
+                continue
+            try:
+                at = datetime.fromisoformat(timestamp)
+                if at.tzinfo is None:
+                    continue
+                ms = round(at.timestamp() * 1000)
+            except (ValueError, OSError, OverflowError):
+                continue
+            recent.append((ms, total, last.get("input_tokens") == last.get("output_tokens") == 0))
+            continue
+        item = p.get("item")
+        if (p.get("type") != "item_completed" or p.get("thread_id") != thread_id
+                or not isinstance(item, dict) or item.get("type") != "ContextCompaction"
+                or not isinstance(item.get("id"), str) or item["id"] not in missing):
+            continue
+        start, end = p.get("started_at_ms"), p.get("completed_at_ms")
+        if _ms_between(start, end) is None:
+            continue
+        target = missing.pop(item["id"])
+        if target.get("pre_tokens") is None:
+            target["pre_tokens"] = next((n for ms, n, _ in reversed(recent) if ms < start), None)
+        if target.get("post_tokens") is None and recent:
+            ms, total, boundary = recent[-1]
+            if boundary and start <= ms <= end:
+                target["post_tokens"] = total
+        if not missing:
+            break
+
+
 def history_messages(thread_payload: dict, compactions: "dict[str, dict] | None" = None) -> list[dict]:
     thread = thread_payload.get("thread") or {}
     out: list[dict] = []
     for turn in thread.get("turns") or []:
         # turn/steer appends user items to the same turn. Its first prompt still owns the replay.
         has_prompt = False
+        answered = False
         for raw_item in turn.get("items") or []:
             item = raw_item.get("root", raw_item)
             kind = item.get("type")
@@ -1189,6 +1248,8 @@ def history_messages(thread_payload: dict, compactions: "dict[str, dict] | None"
                                 **({"steered": True} if has_prompt else {})})
                     has_prompt = True
             elif kind == "agentMessage" and item.get("text"):
+                if item.get("phase") == "final_answer":
+                    answered = True
                 row = {"role": "assistant", "text": item["text"], "tools": [], "uuid": item.get("id")}
                 if item.get("phase") in ("commentary", "final_answer"):
                     row["note"] = item["phase"] == "commentary"
@@ -1198,9 +1259,14 @@ def history_messages(thread_payload: dict, compactions: "dict[str, dict] | None"
                 if completed is None and started is not None:
                     continue                    # still running, or it never finished
                 known = (compactions or {}).get(item.get("id")) or {}
+                # A manual compact has its own turn. Native auto can even precede the user item.
+                trigger = known.get("trigger")
+                if not trigger and not answered and (has_prompt or any(
+                        raw.get("root", raw).get("type") == "userMessage" for raw in turn["items"])):
+                    trigger = "auto"
                 ms = _ms_between(started, completed)
                 out.append({"role": "compact", "text": "", "tools": [], "uuid": item.get("id"), "ts": completed,
-                            "trigger": known.get("trigger"), "pre_tokens": known.get("pre"),
+                            "trigger": trigger, "pre_tokens": known.get("pre"),
                             "post_tokens": known.get("post"), "post_approx": False,
                             "duration_ms": ms if ms is not None else known.get("ms")})
     return out  # session-history pages these after filtering service messages

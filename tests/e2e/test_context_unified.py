@@ -41,6 +41,7 @@ def test_one_meter_one_compaction(e2e_context_server, page, engine):
     rows = cs.rows(page)
     assert list(rows) == spec["rows"], rows
     assert rows["Compacts by itself"] == spec["compacts_at"]
+    assert re.fullmatch(r"~[\d.]+K tokens", rows["Until auto-compact"]), rows
     assert re.fullmatch(r"\+\d+K", rows["Since last answer"]), rows
     assert panel.locator(".ctx-act-name").all_inner_texts() == cs.ACTIONS
     expect(panel.get_by_role("button", name="Compact now")).to_be_enabled()
@@ -78,6 +79,10 @@ def test_one_meter_one_compaction(e2e_context_server, page, engine):
     expect(page.locator(".chat-msg-assistant", has_text=re.compile("reply|answer")).first).to_be_visible()
     cs.assert_no_compact_bubble(page)
     cs.shot(page, f"{engine}-1280-reloaded")
+    cs.open_panel(page)
+    assert cs.rows(page)["Last compaction"] == "on request · " + live_details.split(" · ")[0]
+    cs.shot(page, f"{engine}-1280-result")
+    page.keyboard.press("Escape")
 
     # The same dialog, from the panel and from the reset button.
     for opener in (lambda: cs.open_panel(page).get_by_role("button", name="New session…").click(),

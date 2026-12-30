@@ -112,7 +112,7 @@ export function meterVisible(reading: ContextReading | null | undefined, hasMess
 /** `245K → 24K · freed 90%`. "freed" only when the context really shrank; an estimated size
  *  carries `~` on the size and on the percent. Null when neither size is known. */
 export function changeLine(
-  pre: number | null | undefined, post: number | null | undefined, approx?: boolean,
+  pre: number | null | undefined, post: number | null | undefined, approx?: boolean, showFreed = true,
 ): string | null {
   const before = count(pre)
   const after = count(post)
@@ -122,7 +122,7 @@ export function changeLine(
   }
   if (after == null) return fill(t['context.change_was'], { size: formatTokens(before) })
   const line = `${formatTokens(before)} → ${mark}${formatTokens(after)}`
-  if (after >= before) return line
+  if (!showFreed || after >= before) return line
   // Never "freed 100%" while something is left.
   const freed = Math.min(after > 0 ? 99 : 100, Math.round(((before - after) / before) * 100))
   return freed > 0 ? `${line} · ${fill(t['context.freed'], { pct: `${mark}${freed}%` })}` : line

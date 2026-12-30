@@ -7,11 +7,21 @@
 import { test, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  compactingLabel, compactionElapsedSec, compactionFromEvent, compactionFromHistory, IDLE_COMPACTION,
+  compactingLabel, compactionElapsedSec, compactionFromEvent, compactionFromHistory, IDLE_COMPACTION, lastCompaction,
   inCompactTurn, isCompactCommand, isCompactionEvent, lastAnswerIndex, mergeCompactRows, placeCompactRow, windowStartTs, timelineCompactionText, reduceCompaction, replayCompaction, type CompactFeedRow, type CompactionState,
 } from './compaction'
 
 const STARTED = 1_800_000_000   // epoch seconds
+test('last compact stays in its own session and skips a failed attempt', () => {
+  const info = compactionFromHistory({ trigger: 'auto', pre_tokens: 220_000, post_tokens: 24_000 })
+  const row = { role: 'compact', compaction: info }
+  const failed = { role: 'compact', compaction: { ...info, failed: true } }
+  const reset = { role: 'session_break' }
+  assert.equal(lastCompaction([row, failed, { role: 'assistant' }]), info)
+  assert.equal(lastCompaction([row, reset, failed]), null)
+  assert.equal(lastCompaction([reset, row]), info)
+})
+
 const start = (seq?: number) =>
   ({ type: 'compact_start', trigger: 'manual', pre_tokens: 221_000, started_at: STARTED, seq })
 const done = (seq?: number, over: object = {}) => ({

@@ -374,6 +374,54 @@ async def test_codex_compact_rows_take_their_sizes_from_the_ledger(
         ("early", 245_000, 24_000, 94_000)
 
 
+async def test_codex_history_restores_an_old_compaction_from_its_own_rollout(
+        aiohttp_client, fake_ctx, app, codex_on, monkeypatch, tmp_path):
+    tid = "thread-ctx12345"
+    _seed(fake_ctx, _chat(provider="codex", codex_thread_id=tid))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = tmp_path / "sessions" / f"rollout-date-{tid}.jsonl"
+    path.parent.mkdir()
+
+    def count(sec, total, *, boundary=False):
+        last = {"input_tokens": 0 if boundary else total - 10, "output_tokens": 0 if boundary else 10,
+                "total_tokens": total}
+        return {"timestamp": f"1970-01-01T00:00:{sec:02d}.000Z", "type": "event_msg", "payload": {
+            "type": "token_count", "info": {"last_token_usage": last, "model_context_window": 258_400}}}
+
+    def done(item, start, end, thread=tid):
+        return {"type": "event_msg", "payload": {"type": "item_completed", "thread_id": thread,
+                "item": {"type": "ContextCompaction", "id": item},
+                "started_at_ms": start * 1000, "completed_at_ms": end * 1000}}
+
+    path.write_text("\n".join(map(json.dumps, [
+        count(1, 244_918), count(3, 150_123),  # summarizer
+        {"type": "compacted", "payload": {"message": "x" * 100_000}},
+        count(4, 21_341, boundary=True), done("first", 2, 5),
+        count(6, 120_000), count(8, 85_000), done("incomplete", 7, 9),
+        count(10, 231_000), count(12, 19_000, boundary=True), done("foreign", 11, 13, "other"),
+        count(14, 35_000),
+    ])))
+
+    async def read_thread(thread_id):
+        items = [{"type": "userMessage", "content": [{"type": "text", "text": "start"}]}]
+        items.extend({"type": "contextCompaction", "id": item, "startedAtMs": start * 1000,
+                      "completedAtMs": end * 1000} for item, start, end in
+                     [("first", 2, 5), ("incomplete", 7, 9), ("foreign", 11, 13)])
+        return {"thread": {"id": thread_id, "path": str(path), "turns": [{"items": items}]}}
+
+    monkeypatch.setattr(_webapp._codex, "read_thread", read_thread)
+    client = await aiohttp_client(app)
+    body = await _history(client, fake_ctx)
+    assert body["context_tokens"] == 35_000
+    first, incomplete, foreign = [r for r in body["messages"] if r["role"] == "compact"]
+    assert (first["trigger"], first["pre_tokens"], first["post_tokens"]) == ("auto", 244_918, 21_341)
+    assert incomplete["post_tokens"] is None
+    assert foreign["pre_tokens"] is foreign["post_tokens"] is None
+    path = path.rename(tmp_path / path.name)  # same name, outside the session store
+    first = (await _history(client, fake_ctx))["messages"][1]
+    assert first["pre_tokens"] is first["post_tokens"] is None
+
+
 @pytest.fixture
 def grok_rows(monkeypatch):
     rows = [{"role": "user", "text": "hi", "tools": [], "uuid": "u1"},

@@ -34,9 +34,9 @@ SPEC = {
         "before": "612K / 1M · 61%",
         "after": "72K / 1M · 7%",
         "change": r"612K → 72K · freed 88%",
-        "compacts_at": "at 967K",
+        "compacts_at": "around 967K (97%)",
         # Claude knows the part compaction cannot remove and reports the cache lifetime.
-        "rows": ["Free", "Compacts by itself", "Fixed part", "Since last answer", "Prompt cache"],
+        "rows": ["Free", "Compacts by itself", "Until auto-compact", "Fixed part", "Since last answer", "Prompt cache"],
     },
     "codex": {
         "name": "Codex",
@@ -44,8 +44,8 @@ SPEC = {
         "before": "221K / 258K · 86%",
         "after": "24K / 258K · 9%",
         "change": r"221K → 24K · freed 89%",
-        "compacts_at": "at 245K",
-        "rows": ["Free", "Compacts by itself", "Since last answer"],
+        "compacts_at": "around 245K (95%)",
+        "rows": ["Free", "Compacts by itself", "Until auto-compact", "Since last answer"],
     },
     "grok": {
         "name": "Grok",
@@ -53,8 +53,8 @@ SPEC = {
         "before": "200K / 256K · 78%",
         "after": "~14K / 256K · 5%",          # Grok's size after a compaction is an estimate (M17)
         "change": r"200K → ~14K · freed ~93%",
-        "compacts_at": "at 205K",
-        "rows": ["Free", "Compacts by itself", "Since last answer"],
+        "compacts_at": "around 205K (80%)",
+        "rows": ["Free", "Compacts by itself", "Until auto-compact", "Since last answer"],
     },
 }
 

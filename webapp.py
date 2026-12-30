@@ -15555,8 +15555,10 @@ async def api_project_session_history(req: web.Request) -> web.Response:
             messages = _history_messages_for_display(_codex.history_messages(payload, ledger))
             thread = payload.get("thread") or {}
             readings = await asyncio.to_thread(_codex.thread_contexts, {thread_id: thread}, ctx.get("DATA"))
+            page = await _adapter_page("codex", thread_id, messages, thread.get("createdAt"))
+            await asyncio.to_thread(_codex.recover_compactions, thread_id, thread.get("path"), page["messages"])
             return web.json_response({
-                **await _adapter_page("codex", thread_id, messages, thread.get("createdAt")), "session_id": None,
+                **page, "session_id": None,
                 "codex_thread_id": thread_id, "provider": "codex",
                 **readings[thread_id],
                 "last_cache_hit_pct": None,

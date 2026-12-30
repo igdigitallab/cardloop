@@ -1,7 +1,8 @@
 import { useEffect, useId, useState, type ReactNode } from 'react'
 import { t } from '../i18n'
+import { triggerText, type CompactionInfo } from '../lib/compaction'
 import {
-  cacheState, cacheText, compactDisabledReason, fill, formatTokens, meterView,
+  cacheState, cacheText, changeLine, compactDisabledReason, fill, formatTokens, meterView,
   type ContextReading, type MeterView,
 } from '../lib/contextMeter'
 
@@ -20,6 +21,8 @@ export function MeterBar({ view, wide = false }: { view: MeterView; wide?: boole
 export interface ContextPanelProps {
   /** The chat's current reading. */
   reading: ContextReading
+  /** Last completed compaction visible in this session's history. */
+  lastCompact?: CompactionInfo | null
   /** Display name of the engine, only ever used inside sentences. */
   engine: string
   /** Current size minus the size stored at `run_start`, signed; null = nothing stored (row absent). */
@@ -76,7 +79,7 @@ function Action({ testId, name, hint, disabled = false, onClick, checked }: {
 }
 
 export function ContextPanel({
-  reading, engine, sinceLastAnswer, lastAnswerAt, cacheTtlSec, running, compactSupported,
+  reading, lastCompact, engine, sinceLastAnswer, lastAnswerAt, cacheTtlSec, running, compactSupported,
   earlySupported, earlyCompact, onCompactNow, onEarlyCompactChange, onRecap, onNewSession, now,
 }: ContextPanelProps) {
   // The cache countdown moves while the panel stays open.
@@ -92,12 +95,25 @@ export function ContextPanel({
   const earlyAt = reading.context_early_at || null
   const fixed = reading.context_fixed || null
   const cache = cacheState({ lastAnswerAt, ttlSec: cacheTtlSec, running, now: now ?? Date.now() })
+  const threshold = (at: number) => reading.context_window
+    ? `${formatTokens(at)} (${Math.round(at / reading.context_window * 100)}%)`
+    : formatTokens(at)
 
   const rows: [string, string][] = []
   if (view.free != null) rows.push([t['context.free'], mark + formatTokens(view.free)])
   rows.push([t['context.compacts_at_label'], compactAt
-    ? fill(t['context.compacts_at'], { at: formatTokens(compactAt) })
+    ? fill(t['context.compacts_at'], { at: threshold(compactAt) })
     : t['context.nearly_full']])
+  if (compactAt && view.tokens != null) {
+    const left = compactAt - view.tokens
+    rows.push([t['context.until_auto'], left > 0
+      ? fill(t['context.until_auto_tokens'], { size: formatTokens(left) }) : t['context.at_threshold']])
+  }
+  if (lastCompact) {
+    const detail = [triggerText(lastCompact.trigger),
+      changeLine(lastCompact.pre, lastCompact.post, lastCompact.approx, false)].filter(Boolean).join(' · ')
+    if (detail) rows.push([t['context.last_compact'], detail])
+  }
   if (fixed) rows.push([t['context.fixed_label'], fill(t['context.fixed'], { size: formatTokens(fixed) })])
   if (sinceLastAnswer) {
     rows.push([t['context.since_label'],
@@ -110,7 +126,7 @@ export function ContextPanel({
   const compactHint = reason
     ?? (little ? t['context.compact_little'] : fill(t['context.compact_now_hint'], { engine }))
   const earlyHint = !earlySupported ? t['context.early_unsupported']
-    : compactAt && earlyAt ? fill(t['context.early_hint'], { at: formatTokens(earlyAt) })
+    : compactAt && earlyAt ? fill(t['context.early_hint'], { at: threshold(earlyAt) })
     : t['context.early_hint_nearly_full']
 
   return (

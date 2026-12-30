@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { t } from '../i18n'
-import type { CompactionInfo } from '../lib/compaction'
+import { triggerText, type CompactionInfo } from '../lib/compaction'
 import { changeLine, durationText, fill } from '../lib/contextMeter'
 
 /** The feed's record of one compaction (spec-102 §7.4). */
@@ -14,10 +14,6 @@ export interface CompactRowProps {
   /** How to draw the summary (the chat passes its markdown renderer); plain text otherwise. */
   renderSummary?: (summary: string) => ReactNode
 }
-
-// A commanded one carries no label: a transcript cannot always tell an early one from one by hand
-// after a reload, and "by hand" would then be false.
-const TRIGGERS = { auto: 'context.trigger_auto', early: 'context.trigger_early' } as const
 
 /** "Compaction failed: {error}. Nothing was changed." without a doubled full stop. */
 function failureText(info: CompactionInfo): string {
@@ -46,9 +42,8 @@ export function CompactRow({ info, summary, when, renderSummary }: CompactRowPro
     )
   }
 
-  const key = info?.trigger && info.trigger !== 'manual' ? TRIGGERS[info.trigger] : null
   const details = [
-    key && t[key],
+    triggerText(info?.trigger),
     info && changeLine(info.pre, info.post, info.approx),
     info && durationText(info.ms),
     t['context.same_session'],
