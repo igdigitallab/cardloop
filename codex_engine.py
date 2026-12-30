@@ -408,13 +408,15 @@ def _subagent_event(item, *, completed: bool) -> dict | None:
         }
     if kind == "SubAgentActivityThreadItem":
         activity = _enum_value(getattr(item, "kind", "progress"))
-        terminal = any(word in activity.lower() for word in ("complete", "fail", "close"))
+        status = {"completed": "completed", "closed": "completed", "failed": "failed",
+                  "interrupted": "stopped"}.get(activity, "running")
         return {
             "type": "subagent",
-            "subtype": "notification" if terminal else "progress",
+            "subtype": "notification" if status != "running" else ("started" if activity == "started" else "progress"),
+            "task_type": "local_agent",
             "task_id": getattr(item, "agent_thread_id", ""),
             "description": getattr(item, "agent_path", ""),
-            "status": "failed" if "fail" in activity.lower() else ("completed" if terminal else "running"),
+            "status": status,
             "summary": activity,
             "last_tool_name": None,
         }
@@ -1183,7 +1185,10 @@ def history_messages(thread_payload: dict, compactions: "dict[str, dict] | None"
                 if text:
                     out.append({"role": "user", "text": text, "tools": [], "uuid": item.get("id")})
             elif kind == "agentMessage" and item.get("text"):
-                out.append({"role": "assistant", "text": item["text"], "tools": [], "uuid": item.get("id")})
+                row = {"role": "assistant", "text": item["text"], "tools": [], "uuid": item.get("id")}
+                if item.get("phase") in ("commentary", "final_answer"):
+                    row["note"] = item["phase"] == "commentary"
+                out.append(row)
             elif kind == "contextCompaction":
                 started, completed = item.get("startedAtMs"), item.get("completedAtMs")
                 if completed is None and started is not None:

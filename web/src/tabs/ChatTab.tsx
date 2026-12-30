@@ -70,7 +70,7 @@ import { t } from '../i18n'
 import { setAppBusy } from '../lib/appBusy'
 import { isLocalCliCommand, offersUrgent } from '../localCommands'
 import {
-  OLDER_PAGE, OLDER_TRIGGER_PX, breakReason, breakRow, continuesAfterReset, feedSwitched, historyId, historyToMessages,
+  OLDER_PAGE, OLDER_TRIGGER_PX, beforeCodexReplay, breakReason, breakRow, continuesAfterReset, feedSwitched, historyId, historyToMessages,
   nextOlder, olderAfterHydrate, sinceFor, type FeedSource,
 } from '../lib/historyPaging'
 import { streamErrorText } from '../lib/streamErrors'
@@ -86,7 +86,7 @@ interface SubagentEntry {
   description: string
   last_tool_name: string | null
   /** 'running' until a notification event arrives. */
-  status: 'running' | 'completed' | 'failed'
+  status: 'running' | 'completed' | 'failed' | 'stopped'
   /** spec-085 Phase 3: forwarded text blocks (live nested transcript peek), capped. */
   transcript?: string[]
   /** Latest progress line ("Running sleep 20 …"). Kept OUT of `description` on purpose. */
@@ -118,7 +118,8 @@ function applySubagentEvent(
     ? subtype === 'started'
     : AGENT_TASK_TYPES.has(evt.task_type)
   if (subtype === 'started') {
-    if (existing || !isAgentTask) return prev  // idempotent; tool-tasks get no row
+    if (!isAgentTask || existing?.status === 'running') return prev
+    if (existing) return prev.map(e => e === existing ? { ...e, status: 'running' } : e)
     return [...prev, {
       task_id,
       description: description ?? '',
@@ -139,6 +140,8 @@ function applySubagentEvent(
     }
     return prev.map(e => e.task_id !== task_id ? e : {
       ...e,
+      // A follow-up reuses the same Codex thread. Late token samples carry its terminal status.
+      status: status === 'running' && isAgentTask ? 'running' : e.status,
       context_tokens: evt.context_tokens ?? e.context_tokens,
       last_tool_name: last_tool_name ?? e.last_tool_name,
       // `description` is the agent's TASK and must survive: a progress event's description is
@@ -148,7 +151,7 @@ function applySubagentEvent(
     })
   }
   if (subtype === 'notification') {
-    const terminal: SubagentEntry['status'] = status === 'completed' ? 'completed' : 'failed'
+    const terminal = status === 'completed' || status === 'stopped' ? status : 'failed'
     if (!existing) {
       if (!isAgentTask) return prev
       return [...prev, {
@@ -1266,7 +1269,7 @@ const RunStatusBar = memo(function RunStatusBar({
             title={t['chat.subagent_lane_label']}
             aria-expanded={expanded}
           >
-            ⚙ {runningAgents > 0 ? `${runningAgents}/${subagents.length}` : subagents.length}
+            ⚙ {runningAgents}/{subagents.length}
             <span className="chat-runbar-caret" style={{ transform: expanded ? 'rotate(90deg)' : 'none' }}>›</span>
           </button>
         )}
@@ -1292,7 +1295,9 @@ const RunStatusBar = memo(function RunStatusBar({
                   role={hasText ? 'button' : undefined}
                   aria-expanded={hasText ? open : undefined}
                 >
-                  <span>{sa.status === 'completed' ? '✓' : sa.status === 'failed' ? '✗' : '⚙'}</span>
+                  <span title={sa.status} aria-label={sa.status}>
+                    {sa.status === 'completed' ? '✓' : sa.status === 'failed' ? '✗' : sa.status === 'stopped' ? '■' : '⚙'}
+                  </span>
                   <span className="chat-runbar-agent-name">
                     <span className="chat-runbar-agent-desc" title={sa.activity ?? undefined}>
                       {sa.description || sa.task_id}
@@ -2321,14 +2326,17 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // already ends with this exact prompt; still inject it otherwise (e.g. a queued
       // send the SDK hasn't flushed, or a missed run_start). Compared trimmed — history
       // strips SDK service blocks.
-      const histMsgs = historyToMessages(histRes.messages)
       const livePrompt = (liveRes.prompt || '').trim()
       // A `/compact` is never drawn as a user row, and matching an old one in history would end
       // the running turn — so none of the prompt matching below applies to it.
       const compactPrompt = isCompactCommand(livePrompt)
+      const replayBase = liveIsOurs && liveRes.running && histRes.provider === 'codex' && !compactPrompt
+        ? beforeCodexReplay(histRes.messages, livePrompt, liveRes.events)
+        : null
+      const histMsgs = historyToMessages(replayBase ?? histRes.messages)
       const openAnswer = (): ChatMessage => ({ ...makeAssistantMsg(), ...(compactPrompt ? { compactTurn: true } : {}) })
       // A compaction between turns runs with no prompt at all: no '…' bubble for it either.
-      const promptInHistory = compactPrompt || (!livePrompt && liveRes.events.some(isCompactionEvent)) || (
+      const promptInHistory = replayBase != null || compactPrompt || (!livePrompt && liveRes.events.some(isCompactionEvent)) || (
         livePrompt.length > 0 &&
         histMsgs.length > 0 &&
         histMsgs[histMsgs.length - 1].role === 'user' &&
@@ -2336,14 +2344,14 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       const matchingUserIndex = livePrompt && !compactPrompt
         ? histMsgs.findLastIndex(m => m.role === 'user' && m.text.trim() === livePrompt)
         : -1
-      const liveAnswerInHistory = matchingUserIndex >= 0 &&
+      const liveAnswerInHistory = replayBase == null && matchingUserIndex >= 0 &&
         histMsgs.slice(matchingUserIndex + 1).some(m => m.role === 'assistant' && !m.streaming)
 
       // Multichat isolation: if the live buffer belongs to a different chat in this
       // project, don't adopt it — treat it as "not running for us". When chat_id is
       // absent (old server, card/TG run) fall through to normal logic (no regression).
-      if (liveIsOurs && liveRes.running && liveAnswerInHistory) {
-        hydratedCompletedTurnRef.current = true
+      hydratedCompletedTurnRef.current = liveIsOurs && liveRes.running && liveAnswerInHistory
+      if (hydratedCompletedTurnRef.current) {
         setMessages([...mergeCompactRows(histMsgs, liveRes.events, historyId(histRes)), ...boardRows])
         setRun(null)
         seedCursor(liveRes.cursor)
@@ -2363,7 +2371,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         // attachment), so the buffer replay below must not render it a second time.
         const histUserTexts = new Set(
           histMsgs.filter(m => m.role === 'user').map(m => m.text.trim()))
-        const liveSubagents: SubagentEntry[] = []
+        let liveSubagents: SubagentEntry[] = []
         let compactStart: Record<string, unknown> | null = null
         for (const ev of liveRes.events) {
           const etype = ev['type'] as string | undefined
@@ -2378,11 +2386,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             liveMsgs = appendChunk(liveMsgs, { kind: 'tool', tool: toolFields as unknown as ChatToolCall })
           } else if (etype === 'subagent') {
             const sEvt = toSubagentEvent(ev)
-            if (sEvt) {
-              const updated = applySubagentEvent(liveSubagents, sEvt)
-              liveSubagents.length = 0
-              liveSubagents.push(...updated)
-            }
+            if (sEvt) liveSubagents = applySubagentEvent(liveSubagents, sEvt)
           } else if (etype === 'peer_message') {
             const who = (ev['sender'] as string) || 'another session'
             const body = (ev['text'] as string) || ''
@@ -2407,7 +2411,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           // server sets running=true only for ongoing turns, so these are absent.
         }
         setMessages([...liveMsgs, ...boardRows])
-        setSubagents([...liveSubagents])
+        setSubagents(liveSubagents)
         // Spec-035: server-authoritative timer — convert epoch seconds to ms
         const startMs = liveRes.started_at != null ? liveRes.started_at * 1000 : Date.now()
         setServerStartedAt(startMs)

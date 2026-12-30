@@ -689,6 +689,28 @@ def _activity(phase, kind="started", child="child-1"):
                          "agentPath": "/root/reviewer"})
 
 
+@pytest.mark.parametrize("kind,subtype,status", [
+    ("started", "started", "running"),
+    ("interacted", "progress", "running"),
+    ("completed", "notification", "completed"),
+    ("interrupted", "notification", "stopped"),
+])
+def test_codex_agent_lifecycle_without_token_samples(kind, subtype, status):
+    for phase in ("started", "completed"):
+        event, = codex_engine.normalize_notification(_activity(phase, kind))
+        assert event == {
+            "type": "subagent", "subtype": subtype, "task_type": "local_agent", "task_id": "child-1",
+            "description": "/root/reviewer", "status": status, "summary": kind, "last_tool_name": None,
+        }
+
+
+def test_codex_history_distinguishes_commentary_from_a_final_answer():
+    items = [{"type": "agentMessage", "phase": phase, "text": "Checking."}
+             for phase in ("commentary", "final_answer", None)]
+    rows = codex_engine.history_messages({"thread": {"turns": [{"items": items}]}})
+    assert [row.get("note") for row in rows] == [True, False, None]
+
+
 @pytest.mark.asyncio
 async def test_a_subagent_shows_its_own_size_and_never_moves_the_parents_meter(monkeypatch, tmp_path):
     fake = _Codex()

@@ -326,15 +326,30 @@ def test_another_chats_turn_does_not_move_the_meter_on_screen(e2e_context_server
 
 @pytest.mark.parametrize("engine,prompt", [("claude", "ctx:subagent"), ("codex", "codex:subagent")])
 def test_the_run_bar_shows_a_sub_agents_size_as_it_grows(e2e_context_server, page, engine, prompt):
-    cs.start(page, e2e_context_server, f"ctx-sub-{engine}")
+    project = f"ctx-sub-{engine}"
+    cs.start(page, e2e_context_server, project)
     cs.turn(page, "hello")
     send_chat(page, prompt)
-    page.locator(".chat-runbar-chip:visible", has_text="⚙").click()
+    agents = page.locator(".chat-runbar-chip:visible", has_text="⚙")
+    agents.click()
     size = page.locator(".chat-runbar-agent-size")
+    if engine == "codex":
+        expect(page.locator(".chat-runbar-agent-desc")).to_have_text("review_diff")
+        expect(size).to_have_count(0)
     expect(size).to_have_text("· 45K")
+    if engine == "codex":
+        cs.reload(page, project)
+        agents.click()
+        expect(agents).to_contain_text("1/1")
+        expect(page.locator(".chat-msg-user", has_text=prompt)).to_have_count(1)
+        expect(page.locator(".chat-msg-body", has_text="Checking the diff.")).to_have_count(1)
     cs.shot(page, f"{engine}-1280-subagent")
     expect(size).to_have_text("· 90K", timeout=15_000)
     expect(cs.chip_label(page)).not_to_contain_text("90K")     # never the parent's meter
+    if engine == "codex":
+        for status, count in [("completed", "0/1"), ("running", "1/1"), ("stopped", "0/1")]:
+            expect(page.locator(f".chat-runbar-agent-row [aria-label={status}]")).to_be_visible(timeout=10_000)
+            expect(agents).to_contain_text(count)
 
 
 # ── A7: the feed after two compactions ──────────────────────────────────────────────────────────

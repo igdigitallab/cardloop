@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  breakReason, breakRow, continuesAfterReset, feedSwitched, historyId, historyToMessages, nextOlder, olderAfterHydrate, sinceFor,
+  beforeCodexReplay, breakReason, breakRow, continuesAfterReset, feedSwitched, historyId, historyToMessages, nextOlder, olderAfterHydrate, sinceFor,
   type PrevOf,
 } from './historyPaging'
 import type { ChatMessage, PrevSession } from '../types'
@@ -16,6 +16,25 @@ const prev = (session_id: string, extra: Partial<PrevSession> = {}): PrevSession
 })
 const none: PrevOf = () => undefined
 const links = (map: Record<string, PrevSession | null>): PrevOf => sid => map[sid ?? '']
+
+test('Codex replays live commentary and compactions only once, preserving a settled answer', () => {
+  const user = { role: 'user' as const, text: 'Review', tools: [] }
+  const note = { role: 'assistant' as const, text: 'Checking.', tools: [] }
+  const compact = { role: 'compact' as const, uuid: 'c', text: '', tools: [] }
+  const history = [user, { ...note, note: true }, compact, note]
+  const text = { type: 'text', text: note.text }
+  const events = [{ kind: 'run_start' }, text, { type: 'subagent' }, { type: 'compact', item_id: 'c' }, text]
+  assert.deepEqual(beforeCodexReplay(history, 'Review', events), [user])
+  assert.deepEqual(beforeCodexReplay(history, 'Review', events.slice(2)), history.slice(0, 2))
+  assert.equal(beforeCodexReplay(history, 'Review', events.slice(0, -1)), null)
+  const ahead = [...history.slice(0, -1), { ...note, note: true }]
+  assert.deepEqual(beforeCodexReplay(ahead, 'Review', events.slice(0, -1)), [user])
+  assert.deepEqual(beforeCodexReplay(ahead, 'Review', [{ type: 'subagent' }]), ahead)
+  const settled = [...history.slice(0, -1), { ...note, note: false }]
+  assert.equal(beforeCodexReplay(settled, 'Review', events), null)
+  const later = [...history, { ...user, text: 'Next' }]
+  assert.equal(beforeCodexReplay(later, 'Review', events), null)
+})
 
 test('the next page is fetched above the loaded pages, or above the window when none', () => {
   assert.deepEqual(nextOlder([], 'S', 200, none), { kind: 'page', sid: 'S', before: 200 })

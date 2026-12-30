@@ -197,12 +197,23 @@ class _E2eTurn:
                     break
             size = 200_000
         if "codex:subagent" in self.prompt:
-            yield self._item({"type": "subAgentActivity", "id": "activity-1", "kind": "started",
-                              "agentThreadId": "child-thread-1", "agentPath": "review_diff"})
+            note = {"type": "agentMessage", "id": f"a{next(_E2E_IDS)}", "text": "Checking the diff.", "phase": "commentary"}
+            state["items"].append(note)
+            yield self._item(note, done=True)
+            activity = {"type": "subAgentActivity", "id": "activity-1", "kind": "started",
+                        "agentThreadId": "child-thread-1", "agentPath": "review_diff"}
+            yield self._item(activity)
+            yield self._item(activity, done=True)
+            if await self._wait(2):
+                return
             for step in (45_000, 90_000):
                 self.codex._client._sync._router.route_notification(
                     _e2e_usage("child-thread-1", "child-turn", step))
                 if await self._wait(6):
+                    break
+            for kind in ("completed", "interacted", "interrupted"):
+                yield self._item({**activity, "id": f"activity-{kind}", "kind": kind}, done=True)
+                if await self._wait(2):
                     break
         answer = f"Fake Codex answer {state['turns']}."
         reply = {"type": "agentMessage", "id": f"a{next(_E2E_IDS)}", "text": answer, "phase": "final_answer"}

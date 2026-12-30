@@ -239,6 +239,11 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
 - **Board markers: use `board._iter_markers`, never `_MARKER_RE.finditer/search/sub` on card text (spec-096 P2b, CodeQL polynomial-redos).** The pattern ends in `[^>]*-->`, so a bare `finditer` rescans to the end of the text from EVERY `<!--` start: 100 KB of `<!--ops:a <!--ops:a ...` cost 10 s on the event loop (36 s with the old `\s*` prefix). `_iter_markers` yields `Marker(id, meta, start, end)` identical to what the reference `_MARKER_RE` matches, in linear time (skip-ahead on the first `>`, only a head regex runs; CodeQL cannot see a guard around the bare pattern, alert #90); `_strip_markers` removes a marker plus the blanks before it (the old leading `\s*`). The card patterns have no two adjacent parts that can match the same character; `tests/test_board_regex_redos.py` keeps the OLD patterns and compares them on a fixture, a fuzz corpus and timing. Not covered (found, left alone): `spec_mirror._done_cards_for_spec` still has `\s*(.*?)\s*<!--`.
 
 ### Codex model and effort
+- Codex writes `agentMessage` commentary into thread history while a turn is still running.
+  On reload replay those messages and any matching compaction once from the live buffer.
+  Treating the first comment as a final answer hides the active agents. Use the
+  `subAgentActivity` kind for their status. Both item notifications can describe the same
+  start, a short task may send no token counts, and a follow-up reuses the child thread id.
 - The Python SDK 0.180.0 accepts new effort strings before it adds named enum members. Use the
   live `model/list` entry on the turn's subscription for Persistent. The CLI owns how that mode
   translates into a Responses request. Check `turn_context.effort` in the rollout to confirm
