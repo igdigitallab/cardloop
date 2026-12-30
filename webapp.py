@@ -166,8 +166,7 @@ def _context_rotation_on() -> bool:
 
 # Progress notes in the history feed — same switch the engine reads (engine.PROGRESS_NOTES).
 _PROGRESS_NOTES = os.environ.get("PROGRESS_NOTES", "1") not in ("0", "false", "False")
-# spec-086: mid-turn steering — inject an operator message into the RUNNING turn's CLI stdin
-# (terminal Claude Code behaviour) instead of parking it in the chat queue until the turn ends.
+# spec-086: send an operator's follow-up into a running Claude or Codex turn when possible.
 STEER_MID_TURN = int(os.environ.get("STEER_MID_TURN", "1"))
 
 # ── spec-053 Phase B: Web Push state (initialized by _push_init) ──────────────────────────────
@@ -13625,7 +13624,8 @@ async def api_agent_providers(req: web.Request) -> web.Response:
                 "backends": claude_backends,
                 "error": None,
             },
-            {**codex_info, "accounts": codex_accounts, "backends": []},
+            {**codex_info, "accounts": codex_accounts, "backends": [],
+             "capabilities": {**(codex_info.get("capabilities") or {}), "steer": bool(STEER_MID_TURN)}},
             # spec-095: a server with Grok switched off does not list it at all (the cockpit
             # hides an unlisted provider), so a default install's payload is unchanged. A chat
             # already pinned to Grok keeps its record and shows as unavailable instead.
@@ -16249,22 +16249,76 @@ def _not_for_own_turn(ctx, session_key: str, entry, chat_id: "str | None") -> "s
     return None
 
 
+def _publish_steer(session_key: str, prompt: str, chat_id: "str | None", msg_id: str) -> None:
+    """One accepted input, in order on the live canvas, on reconnect and in the timeline."""
+    ev = _live_turn_append(session_key, {
+        "kind": "steer", "text": prompt,
+        **({"chat_id": chat_id} if chat_id else {}),
+        **({"msg_id": msg_id} if msg_id else {}),
+    })
+    _bus_publish(session_key, ev, persist=True)
+    _chat_trace(session_key, "steer", msg_id=msg_id, chat_id=chat_id, text=prompt,
+                seq=ev.get("seq"))
+
+
+async def _steer_codex(ctx, session_key, live, prompt, chat_id, msg_id, plan, ask) -> bool:
+    """Use the running SDK handle, which sends both threadId and expectedTurnId to turn/steer."""
+    def reject(reason):
+        _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id, why=reason)
+        return False
+
+    # A board card has no chat. A project's other chats share this slot but never this input.
+    if not chat_id or live.get("chat_id") != chat_id:
+        return reject("chat_mismatch")
+    if ask or (plan is not None and plan != live.get("plan_mode", False)):
+        return reject("ask_mode" if ask else "plan_mode")
+
+    # The web turn can start a little before the CLI has opened its handle. Keep quick sends
+    # in order through startup. Never wait for, or send to, a replacement turn.
+    deadline = time.monotonic() + 3
+    async with live.setdefault("steer_lock", asyncio.Lock()):
+        while True:
+            if _live_turns.get(session_key) is not live or live.get("status") != "running":
+                return reject("turn_ended")
+            if _compaction_running(session_key):
+                return reject("compacting")
+            handle = ctx["running"].get(session_key)
+            if handle is not True or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+        if not callable(getattr(handle, "steer", None)):
+            return reject("no_codex_handle")
+        if msg_id and msg_id in live.get("steered_ids", ()):
+            return True
+        try:
+            ack = await handle.steer(prompt)
+        except Exception as exc:
+            # A finished or interrupted turn rejects steering. Let the usual queue deliver it.
+            print(f"[steer] {session_key}: Codex rejected input ({type(exc).__name__})")
+            return reject("inject_failed")
+        if not getattr(ack, "turn_id", None) or ack.turn_id != getattr(handle, "id", None):
+            return reject("turn_mismatch")
+        # An accepted input belongs to the old turn even if its response raced run_end.
+        # Never add it to the next turn's buffer or send it again through the queue.
+        if _live_turns.get(session_key) is live and live.get("status") == "running":
+            if msg_id:
+                live.setdefault("steered_ids", set()).add(msg_id)
+            _publish_steer(session_key, prompt, chat_id, msg_id)
+        return True
+
+
 async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str | None",
                               msg_id: str = "", own_turn: bool = True,
                               plan: "bool | None" = None, ask: "bool | None" = None) -> bool:
     """spec-086: inject `prompt` into the in-flight turn (CLI steering). Returns True on inject.
 
-    The bundled CLI queues stdin user messages and weaves them into the running turn between
-    tool calls — the same behaviour as typing mid-turn in terminal Claude Code. Steer ONLY when
-    the in-flight turn runs on this session's LIVE client: ctx["running"] holds the client
-    object mid-turn (engine sets it for /stop), so an identity check against the live entry's
-    client excludes every non-steerable lane at once — the True placeholder (turn not started),
-    plan/ask gated turns (fresh client), the codex provider, and rotation locks.
+    Codex accepts input on the active turn handle. Claude queues stdin messages and weaves
+    them into its turn between tool calls. Only its registered live client can do that.
 
     chat_id guard: a project's chats share one session_key, so require the running turn to
     belong to the same chat (or to none — TG/cockpit share sessions by design).
 
-    Boundary race is benign by design: if the turn ends before the CLI reads the line, the
+    Claude boundary race: if the turn ends before the CLI reads the line, the
     message starts an autonomous turn that the between-turns drain surfaces as a background
     run (spec-063 'bg' lane) — visible and in the transcript, never lost.
 
@@ -16286,6 +16340,9 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
         # its answer could end another queued message's turn: it gets a turn of its own instead
         _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id, why="compacting")
         return False
+    live = _live_turns.get(session_key)
+    if live and live.get("provider") == "codex" and live.get("status") == "running":
+        return await _steer_codex(ctx, session_key, live, prompt, chat_id, msg_id, plan, ask)
     run_client = ctx["running"].get(session_key)
     entry = (ctx.get("live_clients") or {}).get(session_key)
     into_own = own_turn and run_client is None and entry is not None and _bg_turn_active(session_key)
@@ -16297,7 +16354,7 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
         run_client = getattr(entry, "client", None)
     if entry is None or run_client is None or run_client is not getattr(entry, "client", None):
         # The single most common refusal, and previously the most opaque: the turn is not on
-        # this session's live client (True placeholder / plan-ask fresh client / codex /
+        # this session's live client (True placeholder / plan-ask fresh client /
         # rotation), so the message falls through to the queue.
         _chat_trace(session_key, "steer_reject", msg_id=msg_id, chat_id=chat_id,
                     why="not_live_client", has_entry=entry is not None,
@@ -16328,16 +16385,7 @@ async def _try_steer_mid_turn(ctx, session_key: str, prompt: str, chat_id: "str 
         if hasattr(entry, "expect_turn"):
             entry.expect_turn()     # read too late, it opens the next such turn: nobody takes the client
         _bg_continue_reset(session_key)     # the operator has spoken: a new auto-continue episode
-    # Single-writer canvas (spec-063): publish the steered message as a seq-tagged bus event
-    # so every tab renders the user bubble at its true in-turn position. persist=True — a
-    # steer is a turn-level control event like run_start, worth a timeline record.
-    ev = _live_turn_append(session_key, {
-        "kind": "steer", "text": prompt,
-        **({"chat_id": chat_id} if chat_id else {}),
-    })
-    _bus_publish(session_key, ev, persist=True)
-    _chat_trace(session_key, "steer", msg_id=msg_id, chat_id=chat_id, text=prompt,
-                seq=ev.get("seq"))
+    _publish_steer(session_key, prompt, chat_id, msg_id)
     return True
 
 
@@ -16367,7 +16415,7 @@ async def api_chat_steer(req: web.Request) -> web.Response:
     """POST /api/projects/{id}/chat/steer — inject a message into the running turn (spec-086).
 
     Falls back to the ordinary chat queue when the turn is not steerable (fresh-client turn,
-    codex lane, rotation, or the turn just ended), so the caller can always fire-and-forget:
+    rotation, or the turn just ended), so the caller can always fire-and-forget:
     response is {"steered": true} or {"steered": false, "item": {...}} (enqueued).
 
     spec-089 §5: "urgent": true in the body takes a DIFFERENT path, for local CLI commands
@@ -16396,6 +16444,8 @@ async def api_chat_steer(req: web.Request) -> web.Response:
     # The toggles it was sent with; None = the window does not say.
     _s_plan, _s_ask = (body[k] if isinstance(body.get(k), bool) else None for k in ("plan_mode", "ask_mode"))
     session_key = (project.get("session_key") or project.get("tg_thread", ""))
+    if not _s_chat_id and (_live_turns.get(session_key) or {}).get("provider") == "codex":
+        _s_chat_id = (_find_chat(_load_chats(ctx).get(project["id"], {})) or {}).get("id")
     _chat_trace(session_key, "recv", msg_id=_s_msg_id, chat_id=_s_chat_id, text=text,
                 via="POST /chat/steer", project=project["id"])
     if _s_plan is not None and not _context_meter.is_compact_command(text):
@@ -17007,11 +17057,11 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             print(f"[handoff] {session_key}: delivering {len(_q_armed['text'])} chars to a "
                   f"queued turn ({_q_armed.get('from_label')} → {_q_armed.get('to_label')})")
 
-        if _live_turns.get(session_key) is None:
-            _lt = _live_turn_create(session_key, model, prompt)
-            _lt["provider"] = provider
+        # The queue drain normally created the buffer before the provider was resolved.
+        _lt = _live_turns.get(session_key) or _live_turn_create(session_key, model, prompt)
+        _lt.update(provider=provider, plan_mode=_q_plan_mode)
         if _resolved_chat_id:
-            _live_turns[session_key]["chat_id"] = _resolved_chat_id
+            _lt["chat_id"] = _resolved_chat_id
         # Seq-tag via _live_turn_append (like every content event) so a client that
         # reconnects mid-turn replays this run_start instead of never seeing it: a bare
         # _bus_publish() event carries no seq and is therefore invisible to the ?since=
@@ -18073,10 +18123,11 @@ async def api_project_chat(req: web.Request) -> web.Response:
             payload = json.dumps({"type": "queued", "duplicate": True}, ensure_ascii=False)
             await resp.write(f"data: {payload}\n\n".encode())
             return resp
-        # spec-086: try steering first — inject into the running turn's CLI stdin instead of
+        # spec-086: try steering first — inject into the running turn instead of
         # parking until turn end. Falls through to the queue on any non-steerable lane.
         # A plan or ask message needs a turn with its approval hook, not one that runs already.
-        if await _try_steer_mid_turn(ctx, session_key, prompt, _req_chat_id, msg_id=_msg_id,
+        _steer_chat = (_run_chat or {}).get("id") if _provider_for_run == "codex" else _req_chat_id
+        if await _try_steer_mid_turn(ctx, session_key, prompt, _steer_chat, msg_id=_msg_id,
                                      own_turn=not (_plan_mode or _ask_mode), plan=_plan_said, ask=_ask_mode):
             payload = json.dumps({"type": "steered"}, ensure_ascii=False)
             await resp.write(f"data: {payload}\n\n".encode())
@@ -18191,7 +18242,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # Spec-035: start live turn buffer for this session.
     # Store the requesting chat_id in the turn so /live consumers can verify ownership.
     _live_turn_obj = _live_turn_create(session_key, model, prompt)
-    _live_turn_obj["provider"] = _provider_for_run
+    _live_turn_obj.update(provider=_provider_for_run, plan_mode=_plan_mode)
     if _req_chat_id:
         _live_turn_obj["chat_id"] = _req_chat_id
     # Generate a short run id so the bus run_start/run_end pair is correlated.

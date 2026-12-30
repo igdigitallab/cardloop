@@ -796,6 +796,8 @@ export interface HistoryMessage {
   idx?: number
   /** The row holds nothing but progress notes (commentary between tool calls). */
   note?: boolean
+  /** Extra user input within an existing turn. */
+  steered?: boolean
   /** `compact` rows (spec-102 §4.5); a value that is not known is null. */
   trigger?: string | null
   pre_tokens?: number | null
@@ -1163,6 +1165,7 @@ export interface ActivityEventToolDecided {
 export interface ActivityEventSteer {
   kind: 'steer'
   text: string
+  msg_id?: string
   chat_id?: string
   seq?: number
 }

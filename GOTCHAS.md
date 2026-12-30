@@ -239,6 +239,12 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
 - **Board markers: use `board._iter_markers`, never `_MARKER_RE.finditer/search/sub` on card text (spec-096 P2b, CodeQL polynomial-redos).** The pattern ends in `[^>]*-->`, so a bare `finditer` rescans to the end of the text from EVERY `<!--` start: 100 KB of `<!--ops:a <!--ops:a ...` cost 10 s on the event loop (36 s with the old `\s*` prefix). `_iter_markers` yields `Marker(id, meta, start, end)` identical to what the reference `_MARKER_RE` matches, in linear time (skip-ahead on the first `>`, only a head regex runs; CodeQL cannot see a guard around the bare pattern, alert #90); `_strip_markers` removes a marker plus the blanks before it (the old leading `\s*`). The card patterns have no two adjacent parts that can match the same character; `tests/test_board_regex_redos.py` keeps the OLD patterns and compares them on a fixture, a fuzz corpus and timing. Not covered (found, left alone): `spec_mirror._done_cards_for_spec` still has `\s*(.*?)\s*<!--`.
 
 ### Codex model and effort
+- A Codex chat keeps its SDK turn handle in `ctx["running"]`. Only that handle can steer the
+  active turn. Match the chat before calling `steer()` because every chat of a project shares
+  a slot. The SDK appends another `userMessage` to the same turn. Keep its original prompt
+  as the replay anchor. A queue drain reserves a live buffer before it resolves the provider,
+  so stamp the provider and plan mode even when the buffer already exists. The loopback test
+  in `tests/test_codex_compaction_real.py` checks what the binary actually sends to the model.
 - Codex writes `agentMessage` commentary into thread history while a turn is still running.
   On reload replay those messages and any matching compaction once from the live buffer.
   Treating the first comment as a final answer hides the active agents. Use the

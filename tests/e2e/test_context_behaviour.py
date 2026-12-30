@@ -251,6 +251,41 @@ def _user_bubbles(page) -> list[str]:
     return [t.split("\n")[0] for t in page.locator(".chat-msg-user").all_inner_texts()]
 
 
+def test_codex_steers_in_the_current_turn_before_and_after_reload(e2e_context_server, page):
+    project = "ctx-steer-codex"
+    cs.start(page, e2e_context_server, project)
+    cs.turn(page, "same detail")
+    send_chat(page, "codex:steer")
+    expect(page.locator(".chat-feed")).to_contain_text("Checking the diff.")
+    composer = page.locator(".chat-textarea")
+    expect(composer).to_have_attribute("placeholder", "Add a detail to the current turn…")
+    composer.fill("/compact")
+    expect(page.locator(".chat-send-btn.btn-primary")).to_have_text("Queue")
+    composer.fill("same detail")
+    cs.shot(page, "codex-steer", page.locator(".chat-composer:visible"))
+    with page.expect_response(lambda r: r.url.endswith("/chat/steer")) as ack:
+        page.get_by_role("button", name="Steer", exact=True).click()
+    assert ack.value.json() == {"steered": True}
+    said = ["same detail", "codex:steer", "same detail"]
+    expect(page.locator(".chat-msg-user")).to_have_count(3)
+    assert _user_bubbles(page) == said
+    expect(page.locator(".chat-msg-queued")).to_have_count(0)
+    cs.reload(page, project)
+    expect(cs.runbar(page)).to_be_visible()
+    expect(page.locator(".chat-msg-user")).to_have_count(3)
+    assert _user_bubbles(page) == said
+    expect(page.locator(".chat-msg-body", has_text="Checking the diff.")).to_have_count(1)
+    send_chat(page, "finish now")
+    expect(page.locator(".chat-feed")).to_contain_text("Fake Codex answer 2.", timeout=15_000)
+    cs.wait_idle(page)
+    cs.reload(page, project)
+    expect(page.locator(".chat-msg-user")).to_have_count(4)
+    assert _user_bubbles(page) == said + ["finish now"]
+    steers = [r for r in cs.codex_log(e2e_context_server) if r["kind"] == "steer"]
+    assert [r["text"] for r in steers] == ["same detail", "finish now"]
+    assert steers[0]["turn"] == steers[1]["turn"]
+
+
 @pytest.mark.parametrize("engine", cs.ENGINES)
 def test_a_failed_manual_compaction_keeps_the_size_and_says_so(e2e_context_server, page, engine):
     project, (command, control) = f"ctx-fail-{engine}", FAIL[engine]

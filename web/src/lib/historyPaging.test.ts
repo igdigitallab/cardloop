@@ -17,6 +17,20 @@ const prev = (session_id: string, extra: Partial<PrevSession> = {}): PrevSession
 const none: PrevOf = () => undefined
 const links = (map: Record<string, PrevSession | null>): PrevOf => sid => map[sid ?? '']
 
+test('steered inputs stay in their original Codex turn, even after repeated text and a reload', () => {
+  const user = { role: 'user' as const, text: 'Review', tools: [] }
+  const added = { ...user, text: 'Continue', steered: true }
+  const note = { role: 'assistant' as const, text: 'Reading.', tools: [], note: true }
+  const history = [user, note, added, added]
+  const steer = { kind: 'steer', text: added.text }
+  const events = [{ kind: 'run_start' }, { type: 'text', text: note.text }, steer, steer]
+  assert.deepEqual(beforeCodexReplay(history, user.text, events), [user])
+  assert.deepEqual(beforeCodexReplay(history, user.text, events.slice(0, -1)), [user])
+  assert.deepEqual(beforeCodexReplay(history, user.text, events.slice(2)), [user, note])
+  assert.equal(beforeCodexReplay([...history, { ...note, note: false }], user.text, events), null)
+  assert.equal(beforeCodexReplay([...history, { ...added, steered: false }], user.text, events), null)
+})
+
 test('Codex replays live commentary and compactions only once, preserving a settled answer', () => {
   const user = { role: 'user' as const, text: 'Review', tools: [] }
   const note = { role: 'assistant' as const, text: 'Checking.', tools: [] }

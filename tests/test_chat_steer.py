@@ -14,9 +14,12 @@ Covers:
 - chat_id mismatch between the steer and the in-flight turn → queued, not injected
 - STEER_MID_TURN=0 kills the feature → queued
 """
+import asyncio
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -202,6 +205,112 @@ async def test_steer_helper_query_failure_falls_back(fake_ctx):
     client.query = _boom
     ok = await _webapp._try_steer_mid_turn(fake_ctx, "1001:42", "go left", None)
     assert ok is False
+
+
+@pytest.fixture
+def codex_turn(fake_ctx, monkeypatch):
+    monkeypatch.setenv("CODEX_ENABLED", "true")
+    monkeypatch.setattr(_webapp, "STEER_MID_TURN", 1)
+    chat = {"id": "abc123", "provider": "codex", "name": "Main", "model": "gpt-test"}
+    _webapp._save_chats(fake_ctx, {"myproject": {"active": chat["id"], "chats": [chat]}})
+    fake_ctx["run_codex_engine"] = AsyncMock()
+    handle = SimpleNamespace(id="t1", steer=AsyncMock(return_value=SimpleNamespace(turn_id="t1")))
+    fake_ctx["running"]["1001:42"] = handle
+    live = _webapp._live_turn_create("1001:42", "gpt-test", "first")
+    live.update(provider="codex", chat_id=chat["id"])
+    return handle, live
+
+
+@pytest.mark.asyncio
+async def test_codex_steer_from_composer_and_busy_chat(aiohttp_client, fake_ctx, chat_app, codex_turn):
+    handle, live = codex_turn
+    client = await aiohttp_client(chat_app)
+    # Repeating a request id is a retry. The same words with a different id are another input.
+    for _ in range(2):
+        response = await client.post("/api/projects/myproject/chat/steer", headers=_auth_headers(fake_ctx),
+                                     json={"text": "detail", "chat_id": "abc123", "msg_id": "a"})
+        assert await response.json() == {"steered": True}
+    response = await client.post("/api/projects/myproject/chat", headers=_auth_headers(fake_ctx),
+                                 json={"prompt": "detail", "msg_id": "b"})  # active chat
+    assert await _read_sse_events(response) == [{"type": "steered"}]
+    assert [c.args for c in handle.steer.await_args_list] == [("detail",), ("detail",)]
+    assert [e["msg_id"] for e in live["events"] if e["kind"] == "steer"] == ["a", "b"]
+    assert _webapp._chat_queue_get("1001:42") == []
+
+
+@pytest.mark.asyncio
+async def test_a_turn_started_from_the_queue_can_be_steered(fake_ctx, chat_app, codex_turn, monkeypatch):
+    key = "1001:42"
+    handle, _ = codex_turn
+    fake_ctx["running"].pop(key)
+    _webapp._live_turns.clear()
+    dispatched = []
+
+    async def run(**kwargs):
+        assert kwargs["prompt"] == "from the queue"
+        fake_ctx["running"][key] = handle
+        dispatched.append(await _webapp._try_steer_mid_turn(fake_ctx, key, "more detail", "abc123"))
+        yield {"type": "result", "thread_id": "test-thread"}
+
+    fake_ctx["run_codex_engine"] = run
+    tasks = []
+    monkeypatch.setattr(_webapp, "_spawn_bg", lambda coro: tasks.append(asyncio.create_task(coro)))
+    _webapp._chat_queue_enqueue(key, "from the queue", "abc123", "myproject")
+    assert await _webapp._chat_queue_drain_one(fake_ctx, key)
+    await asyncio.gather(*tasks)
+    assert dispatched == [True]
+    handle.steer.assert_awaited_once_with("more detail")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["chat", "plan", "ask", "manual", "auto", "command", "failed", "wrong_ack"])
+async def test_codex_steer_falls_back_once(aiohttp_client, fake_ctx, chat_app, codex_turn, blocked):
+    handle, live = codex_turn
+    data = {"text": "detail", "chat_id": "abc123", "plan_mode": False}
+    if blocked == "chat":
+        data["chat_id"] = "def456"
+    elif blocked == "plan":
+        live["plan_mode"] = True
+    elif blocked == "ask":
+        data["ask_mode"] = True
+    elif blocked == "manual":
+        live["prompt"] = "/compact"
+    elif blocked == "auto":
+        live["events"].append({"type": "compact_start"})
+    elif blocked == "command":
+        data["text"] = "/compact"
+    elif blocked == "failed":
+        handle.steer.side_effect = RuntimeError("turn finished")
+    else:
+        handle.steer.return_value = SimpleNamespace(turn_id="other")
+    client = await aiohttp_client(chat_app)
+    response = await client.post("/api/projects/myproject/chat/steer", json=data, headers=_auth_headers(fake_ctx))
+    assert response.status == 201 and not (await response.json())["steered"]
+    item, = _webapp._chat_queue_get("1001:42")
+    assert (item["chat_id"], item["text"]) == (data["chat_id"], data["text"])
+    assert not any(e.get("kind") == "steer" for e in live["events"])
+    assert handle.steer.await_count == int(blocked in {"failed", "wrong_ack"})
+
+
+@pytest.mark.asyncio
+async def test_codex_input_waits_for_start_and_never_leaks_to_next_turn(fake_ctx, codex_turn):
+    handle, live = codex_turn
+    key = "1001:42"
+    fake_ctx["running"][key] = True
+    before_start = asyncio.create_task(_webapp._try_steer_mid_turn(fake_ctx, key, "first detail", "abc123"))
+    await asyncio.sleep(0)
+    assert not before_start.done()
+    fake_ctx["running"][key] = handle
+    assert await before_start
+
+    async def late_ack(text):
+        _webapp._live_turn_create(key, "gpt-test", "a new turn")
+        return SimpleNamespace(turn_id=handle.id)
+
+    handle.steer.side_effect = late_ack
+    assert await _webapp._try_steer_mid_turn(fake_ctx, key, "accepted", "abc123")
+    assert not _webapp._live_turns[key]["events"]
+    assert [e["text"] for e in live["events"]] == ["first detail"]
 
 
 # ─────────────────────────── POST /chat busy branch ───────────────────────────

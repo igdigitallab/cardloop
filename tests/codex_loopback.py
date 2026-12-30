@@ -35,10 +35,11 @@ class _Handler(BaseHTTPRequestHandler):
             mode = model.modes.popleft() if model.modes else "ok"
             total = model.tokens.popleft() if mode == "ok" and model.tokens else _SMALL
         try:
-            if mode == "hang":
+            if mode in ("hang", "pause"):
                 model.hanging.set()
                 model.release.wait(_HANG_SEC)
-                return
+                if mode == "hang":
+                    return
             if mode == "fail":
                 self.send_response(500)
                 self.send_header("Content-Type", "application/json")
@@ -78,7 +79,7 @@ class LoopbackModel:
     """One server plus the Codex home that talks to it.
 
     ``tokens`` scripts ``total_tokens`` of the next requests, ``modes`` their behaviour
-    (``ok`` | ``fail`` = HTTP 500 | ``hang`` = no answer until ``release``)."""
+    (``ok`` | ``fail`` = HTTP 500 | ``hang`` = drop on release | ``pause`` = answer on release)."""
 
     def __init__(self, root: Path, *, window: int = RAW_WINDOW):
         self.lock = threading.Lock()

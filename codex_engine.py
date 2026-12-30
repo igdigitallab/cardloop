@@ -1174,6 +1174,8 @@ def history_messages(thread_payload: dict, compactions: "dict[str, dict] | None"
     thread = thread_payload.get("thread") or {}
     out: list[dict] = []
     for turn in thread.get("turns") or []:
+        # turn/steer appends user items to the same turn. Its first prompt still owns the replay.
+        has_prompt = False
         for raw_item in turn.get("items") or []:
             item = raw_item.get("root", raw_item)
             kind = item.get("type")
@@ -1183,7 +1185,9 @@ def history_messages(thread_payload: dict, compactions: "dict[str, dict] | None"
                     if part.get("type") == "text" and part.get("text")
                 )
                 if text:
-                    out.append({"role": "user", "text": text, "tools": [], "uuid": item.get("id")})
+                    out.append({"role": "user", "text": text, "tools": [], "uuid": item.get("id"),
+                                **({"steered": True} if has_prompt else {})})
+                    has_prompt = True
             elif kind == "agentMessage" and item.get("text"):
                 row = {"role": "assistant", "text": item["text"], "tools": [], "uuid": item.get("id")}
                 if item.get("phase") in ("commentary", "final_answer"):

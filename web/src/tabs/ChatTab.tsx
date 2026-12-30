@@ -2369,7 +2369,9 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           : [...histMsgs, makeUserMsg(liveRes.prompt || '…'), liveAssistantMsg]
         // spec-086: session-history already carries a steered message (queued_command
         // attachment), so the buffer replay below must not render it a second time.
-        const histUserTexts = new Set(
+        // Codex already cut the overlap at the turn boundary. The same words in a previous
+        // turn ("continue", for example) must not suppress a new input.
+        const histUserTexts = new Set(histRes.provider === 'codex' ? [] :
           histMsgs.filter(m => m.role === 'user').map(m => m.text.trim()))
         let liveSubagents: SubagentEntry[] = []
         let compactStart: Record<string, unknown> | null = null
@@ -2398,7 +2400,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             // saw their own message flash and vanish. Skip when history already carries it.
             const steerText = ((ev['text'] as string) ?? '').trim()
             if (steerText && !isCompactCommand(steerText) && !histUserTexts.has(steerText)) {
-              liveMsgs = [...finalizeStreaming(liveMsgs), makeUserMsg(steerText)]
+              liveMsgs = [...finalizeStreaming(liveMsgs), makeUserMsg(steerText, ev['msg_id'] as string | undefined)]
             }
           } else if (etype === 'compact_start') {
             compactStart = ev
@@ -2961,6 +2963,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // DIRECT_STREAM_FALLBACK_MS comment). Skip re-adding it; still render for a PEER
       // tab/session that steered the same turn, which has no local bubble to dedup against.
       if (evt.text) setMessages(prev => {
+        if (evt.msg_id && prev.some(m => m.msgId === evt.msg_id)) return prev
         // spec-088: this bus event can beat our own {type:'steered'} ack. The optimistic
         // [user, assistant(streaming, empty)] pair is then still intact, so "is the last
         // message this user bubble?" saw the empty placeholder, not the bubble, and pushed a
@@ -2971,8 +2974,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           !tail.text && tail.tools.length === 0 && !tail.error
         const base = emptyPlaceholder ? prev.slice(0, -1) : finalizeStreaming(prev)
         const last = base[base.length - 1]
-        if (last && last.role === 'user' && last.text === evt.text) return base
-        return [...base, makeUserMsg(evt.text)]
+        if (!evt.msg_id && last && last.role === 'user' && last.text === evt.text) return base
+        return [...base, makeUserMsg(evt.text, evt.msg_id)]
       })
 
     } else if (evt.kind === 'text') {
@@ -3292,7 +3295,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       if (overrideText === undefined) { setInput(''); setAttachments([]) }
       // spec-086: try steering — the server injects the message into the RUNNING turn
       // (terminal Claude Code behaviour) and the bus 'steer' event renders the user
-      // bubble at its true in-turn position. Non-steerable turn (plan/ask gate, codex,
+      // bubble at its true in-turn position. Non-steerable turn (different chat or mode,
       // rotation) → the server enqueues it instead, same as the old chatQueueAdd path.
       // spec-088: remember which chat this follow-up belongs to. The ack lands later; if the
       // operator switched chats in between, rendering into the now-active chat put the bubble
@@ -3324,12 +3327,13 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
           // the visible queue panel, so it could never vanish; after it, a bus that is dead or
           // lagging (the whole premise of DIRECT_STREAM_FALLBACK_MS) left the operator's
           // follow-up with NO on-screen trace at all, which reads as "it wasn't sent".
-          // The bus 'steer' handler dedups against this exact bubble by text.
+          // The bus may beat the acknowledgement and the model may already be answering.
           if (compactSend) return
           setMessages(prev => {
+            if (prev.some(m => m.msgId === msgId)) return prev
             const fin = finalizeStreaming(prev)
             const last = fin[fin.length - 1]
-            if (last && last.role === 'user' && last.text === fullText) return fin
+            if (last && last.role === 'user' && !last.msgId && last.text === fullText) return fin
             return [...fin, makeUserMsg(fullText, msgId)]
           })
         })
@@ -4478,6 +4482,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   }
 
   const turnRunning = streaming || run != null || compaction != null
+  const canSteer = turnRunning && activeCapabilities?.steer && !rotating && !compaction && !isCompactCommand(input)
   const meterLevel = meterView(chatContext.reading).level
   const cacheTtlMs = chatContext.cacheTtlSec ? chatContext.cacheTtlSec * 1000 : null
   const banner = bannerDismissed(chatContext.reading, chatContext.dismissedAt)
@@ -5497,6 +5502,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
             className="chat-textarea"
             placeholder={rotating
               ? 'Type a message — it will send when the new session is ready'
+              : canSteer ? t['chat.steer_placeholder']
               : streaming
               ? t['chat.input_placeholder_busy']
               : isTouchDevice ? t['chat.input_placeholder_touch'] : t['chat.input_placeholder']}
@@ -5607,7 +5613,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
               const busy = !!run || streaming
               const hasContent = input.trim().length > 0 || attachments.filter(a => a.path).length > 0
               // The PRIMARY button never shifts (pinned right by margin-left:auto):
-              // running + typed text → Queue, running + empty → Stop, idle → Send.
+              // running + typed text → Steer or Queue, running + empty → Stop, idle → Send.
               // INVARIANT: while a run is active, Stop is ALWAYS on screen. With text in
               // the box it rides as a compact icon LEFT of Queue instead of replacing it.
               // The old rule ("clear the input to expose Stop") left the operator with a
@@ -5631,8 +5637,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
                       className="btn-primary chat-send-btn"
                       disabled={rotating}
                       onClick={() => sendMessage()}
-                      title={t['chat.queue_title']}
-                    >{t['chat.queue']}</button>
+                      title={canSteer ? t['chat.steer_title'] : t['chat.queue_title']}
+                    >{canSteer ? t['chat.steer'] : t['chat.queue']}</button>
                   </>
                 )
               }

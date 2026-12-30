@@ -19,14 +19,16 @@ import { continuityId, providerShort } from './providers'
  *  below the live replay, or null if there is no matching, unfinished turn. */
 export function beforeCodexReplay(history: readonly HistoryMessage[], prompt: string,
                                   events: readonly Record<string, unknown>[]): readonly HistoryMessage[] | null {
-  const user = history.findLastIndex(m => m.role === 'user')
+  const user = history.findLastIndex(m => m.role === 'user' && !m.steered)
   if (!prompt || user < 0 || history[user].text.trim() !== prompt || user === history.length - 1) return null
   const tail = history.slice(user + 1)
   if (tail.some(m => m.note === false)) return null  // explicit final_answer
-  const rows = events.filter(e => e.type === 'text' || e.type === 'compact')
-  const matches = (m: HistoryMessage, row: Record<string, unknown>) => m.role === 'compact'
-    ? !!m.uuid && row.type === 'compact' && row.item_id === m.uuid
-    : row.type === 'text' && row.text === m.text
+  const rows = events.filter(e => e.type === 'text' || e.type === 'compact' || e.kind === 'steer')
+  const matches = (m: HistoryMessage, row: Record<string, unknown>) => {
+    if (m.role === 'compact') return !!m.uuid && row.type === 'compact' && row.item_id === m.uuid
+    if (m.role === 'user') return row.kind === 'steer' && row.text === m.text
+    return row.type === 'text' && row.text === m.text
+  }
   // A long turn can roll the start out of the ring buffer. Retain its earlier known notes.
   let keep = 0
   if (events[0]?.kind !== 'run_start') {
@@ -36,7 +38,7 @@ export function beforeCodexReplay(history: readonly HistoryMessage[], prompt: st
   }
   // History may be ahead of /live. The stream will deliver a pending note after the cursor.
   // An unmarked message from an older server needs an exact match to rule out a final answer.
-  const covered = tail.slice(keep).every((m, i) => rows[i] ? matches(m, rows[i]) : m.note === true)
+  const covered = tail.slice(keep).every((m, i) => rows[i] ? matches(m, rows[i]) : m.note || m.steered)
   return covered ? history.slice(0, user + 1 + keep) : null
 }
 

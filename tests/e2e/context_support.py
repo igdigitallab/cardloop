@@ -63,7 +63,7 @@ ACTIONS = ["Compact now", "Compact early", "Recap", "New session…"]
 CHOICES = ["Compact this session", "New session + handoff", "New session (blank)"]
 
 # One project per (test, engine): a chat's context is state.
-CASES = ("a1", "a2", "a7", "a11", "a11bg", "a12", "a13", "a17", "stop", "fail", "two", "a21", "sub", "a20")
+CASES = ("a1", "a2", "a7", "a11", "a11bg", "a12", "a13", "a17", "stop", "fail", "two", "a21", "sub", "a20", "steer")
 PROJECTS = [f"ctx-{case}-{engine}" for case in CASES for engine in ENGINES]
 
 _CODEX_FAKE = r'''
@@ -127,6 +127,18 @@ class _E2eTurn:
         self.id = f"turn-{next(_E2E_IDS)}-{os.urandom(3).hex()}"
         self.compact_only = compact_only
         self._stop = asyncio.Event()
+        self.items = []
+        self._finish = asyncio.Event()
+
+    async def steer(self, text):
+        if self.prompt != "codex:steer":
+            raise RuntimeError("No steering expected")
+        self.items.append({"type": "userMessage", "id": f"u{next(_E2E_IDS)}",
+                           "content": [{"type": "text", "text": text}]})
+        _e2e_log(kind="steer", turn=self.id, text=text)
+        if text == "finish now":
+            self._finish.set()
+        return _v2.TurnSteerResponse(turnId=self.id)
 
     async def interrupt(self):
         self._stop.set()
@@ -169,7 +181,7 @@ class _E2eTurn:
         yield _e2e_usage(self.thread_id, self.id, 199_999)
         yield _e2e_usage(self.thread_id, self.id, _E2E_AFTER)
         state["size"] = _E2E_AFTER
-        state["items"].append({**item, "startedAtMs": began, "completedAtMs": int(time.time() * 1000)})
+        self.items.append({**item, "startedAtMs": began, "completedAtMs": int(time.time() * 1000)})
         self.failed = False
         yield self._item(item, done=True)
 
@@ -178,14 +190,15 @@ class _E2eTurn:
 
     async def _run(self):
         state, started = _E2E_THREADS[self.thread_id], time.time()
+        state["history"].append({"items": self.items})
         if self.compact_only:
             async for note in self._compaction(started):
                 yield note
             if not self.failed:
                 yield self._end("completed", started)
             return
-        state["items"].append({"type": "userMessage", "id": f"u{next(_E2E_IDS)}",
-                               "content": [{"type": "text", "text": self.prompt}]})
+        self.items.append({"type": "userMessage", "id": f"u{next(_E2E_IDS)}",
+                           "content": [{"type": "text", "text": self.prompt}]})
         state["turns"] += 1
         size = state["size"] + 3000 if state["size"] else 42_000
         if "codex:bigctx" in self.prompt:
@@ -196,10 +209,13 @@ class _E2eTurn:
                 if await self._wait(5):
                     break
             size = 200_000
-        if "codex:subagent" in self.prompt:
+        if self.prompt == "codex:steer" or "codex:subagent" in self.prompt:
             note = {"type": "agentMessage", "id": f"a{next(_E2E_IDS)}", "text": "Checking the diff.", "phase": "commentary"}
-            state["items"].append(note)
+            self.items.append(note)
             yield self._item(note, done=True)
+        if self.prompt == "codex:steer":
+            await asyncio.wait_for(self._finish.wait(), 40)
+        if "codex:subagent" in self.prompt:
             activity = {"type": "subAgentActivity", "id": "activity-1", "kind": "started",
                         "agentThreadId": "child-thread-1", "agentPath": "review_diff"}
             yield self._item(activity)
@@ -219,7 +235,7 @@ class _E2eTurn:
         reply = {"type": "agentMessage", "id": f"a{next(_E2E_IDS)}", "text": answer, "phase": "final_answer"}
         state["size"] = size
         yield _e2e_usage(self.thread_id, self.id, size)
-        state["items"].append(reply)
+        self.items.append(reply)
         yield self._item(reply, done=True)
         percent = (self.codex.config or {}).get("model_post_turn_compact_threshold_percent")
         if percent and size >= _E2E_WINDOW * percent // 100:
@@ -271,13 +287,13 @@ class _E2eCodex:
     async def thread_start(self, **kw):
         self.config = kw.get("config")
         thread_id = "thread-" + os.urandom(6).hex()
-        _E2E_THREADS[thread_id] = {"items": [], "size": 0, "turns": 0}
+        _E2E_THREADS[thread_id] = {"history": [], "size": 0, "turns": 0}
         _e2e_log(kind="start", thread=thread_id, config=self.config)
         return _E2eThread(self, thread_id)
 
     async def thread_resume(self, thread_id, **kw):
         self.config = kw.get("config")
-        state = _E2E_THREADS.setdefault(thread_id, {"items": [], "size": 0, "turns": 0})
+        state = _E2E_THREADS.setdefault(thread_id, {"history": [], "size": 0, "turns": 0})
         _e2e_log(kind="resume", thread=thread_id, config=self.config)
         if state["size"]:       # the server re-sends the old size on a resume
             self._client._sync._router.route_notification(_e2e_usage(thread_id, "old-turn", state["size"]))
@@ -307,8 +323,8 @@ async def list_threads(**_kw):
 
 
 async def read_thread(thread_id):
-    state = _E2E_THREADS.get(thread_id) or {"items": []}
-    return {"thread": {"id": thread_id, "turns": [{"items": list(state["items"])}]}}
+    state = _E2E_THREADS.get(thread_id) or {"history": []}
+    return {"thread": {"id": thread_id, "turns": state["history"]}}
 '''
 
 _CLAUDE_EXTRA = r'''

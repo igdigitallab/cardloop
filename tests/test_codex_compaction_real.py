@@ -1,4 +1,4 @@
-"""In-place compaction against the REAL Codex binary (the SDK's bundle) and a loopback model.
+"""In-place compaction and steering against the REAL Codex binary (the SDK's bundle) and a loopback model.
 
 No login, no network, no model: see tests/codex_loopback.py. Only the account check is patched.
 """
@@ -75,6 +75,37 @@ async def _next_turn_works(model, ctx, thread_id):
     events = await _run(model, ctx, "still there?", thread_id)
     assert _one(events, "result")["context_tokens"] == 30_000
     assert any(e["type"] == "text" and e["text"].startswith("OK ") for e in events)
+
+
+@pytest.mark.asyncio
+async def test_steering_reaches_the_model_in_the_same_turn(model, ctx, monkeypatch):
+    """Hold the model's first answer. The CLI must deliver both inputs before returning a result."""
+    import webapp
+
+    monkeypatch.setattr(webapp, "_live_turns", {})
+    monkeypatch.setattr(webapp, "_bus_publish", lambda *a, **kw: None)
+    monkeypatch.setattr(webapp, "STEER_MID_TURN", 1)
+    live = webapp._live_turn_create("demo", MODEL, "start")
+    live.update(provider="codex", chat_id="abc123")
+    model.modes.append("pause")
+    task = asyncio.create_task(_run(model, ctx, "start", chat_id="abc123"))
+    try:
+        assert await asyncio.to_thread(model.hanging.wait, 8)
+        for text in ("first detail", "second detail"):
+            assert await asyncio.wait_for(webapp._try_steer_mid_turn(ctx, "demo", text, "abc123"), 4)
+        assert not task.done()
+    finally:
+        model.release.set()
+        events = await task
+    assert len(model.requests) == 2
+    for text in (b"first detail", b"second detail"):
+        assert text not in model.requests[0] and model.requests[1].count(text) == 1
+    assert [e["text"] for e in live["events"] if e["kind"] == "steer"] == ["first detail", "second detail"]
+    payload = await codex_engine.read_thread(_one(events, "result")["thread_id"])
+    assert len(payload["thread"]["turns"]) == 1
+    rows = codex_engine.history_messages(payload)
+    assert [r["text"] for r in rows] == ["start", "first detail", "second detail", "OK 2"]
+    assert [r["text"] for r in rows if r.get("steered")] == ["first detail", "second detail"]
 
 
 @pytest.mark.asyncio
