@@ -234,26 +234,21 @@ interface Props {
 
 type ModelKey = 'fable' | 'opus' | 'sonnet' | 'haiku'
 // Effort ladder — the value IS the effort string sent to the engine (as think_mode).
-type ThinkMode = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'
-
-const THINK_MODE_VALUES: ThinkMode[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
-const DEFAULT_THINK_MODE: ThinkMode = 'xhigh'
-
-// Official SDK effort names verbatim — no renaming (matches Claude CLI / API effort levels).
-const THINK_MODES: { value: ThinkMode; label: string }[] = [
+const THINK_MODES = [
   { value: 'low',    label: 'low'    },
   { value: 'medium', label: 'medium' },
   { value: 'high',   label: 'high'   },
   { value: 'xhigh',  label: 'xhigh'  },
   { value: 'max',    label: 'max'    },
   { value: 'ultra',  label: 'ultra · automatic delegation' },
-]
+  { value: 'persistent', label: '∞ Persistent' },
+] as const
+type ThinkMode = typeof THINK_MODES[number]['value']
+const DEFAULT_THINK_MODE: ThinkMode = 'xhigh'
 
 /** Coerce any stored value (incl. legacy 'min'/'default'/'max'-as-H) to a valid ladder value. */
 function coerceThinkMode(stored: string | null): ThinkMode {
-  return (stored && (THINK_MODE_VALUES as string[]).includes(stored))
-    ? (stored as ThinkMode)
-    : DEFAULT_THINK_MODE
+  return THINK_MODES.find(m => m.value === stored)?.value ?? DEFAULT_THINK_MODE
 }
 
 function thinkModeStorageKey(projectId: string, chatId?: string) {
@@ -907,12 +902,6 @@ function SaveToBoardButton({ projectId, text }: { projectId: string; text: strin
   )
 }
 
-// ─── ModelThinkButton ────────────────────────────────────────────────────────
-// Combined pill: "<Model> · <H|M|L>" that opens ONE popover to pick both the model
-// and the thinking level. Used on BOTH mobile (composer bar, menu opens up) and
-// desktop (top bar, menu opens down via menuPlacement="down").
-const THINK_TAG: Record<ThinkMode, string> = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max', ultra: 'ultra' }
-
 type RuntimePatch = Pick<Parameters<typeof api.patchChat>[2], 'provider' | 'model' | 'account' | 'codex_account' | 'backend'>
 
 /** spec-092: one selectable runtime = provider x account, flattened for a single-column menu.
@@ -994,7 +983,10 @@ const ModelThinkButton = memo(function ModelThinkButton({
   // maps to nothing. Registry not loaded yet (undefined) stays fail-soft, as before.
   const hasThinkControl = !adapter || !reasoningLevels || reasoningLevels.length > 0
   // Label for the current selection: live label first, then static modelLabel().
-  const currentLabel = modelList.find(m => m.value === model)?.label ?? modelLabel(model)
+  const fullLabel = modelList.find(m => m.value === model)?.label ?? modelLabel(model)
+  const currentLabel = fullLabel.replace(/^Latest Astra · /, '↻ ')
+  const shortLabel = currentLabel.replace(/GPT-([0-9.]+)[ -]Astra/i, '$1')
+  const choicesRef = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
   const btnRef = useRef<HTMLButtonElement>(null)
@@ -1019,6 +1011,12 @@ const ModelThinkButton = memo(function ModelThinkButton({
     }
   }, [open])
 
+  useLayoutEffect(() => {
+    const choices = choicesRef.current
+    const selected = choices?.querySelector<HTMLElement>('.selected')
+    if (choices && selected) choices.scrollTop = selected.offsetTop - (choices.clientHeight - selected.offsetHeight) / 2
+  }, [open, model])
+
   // Compute fixed coordinates for the downward (desktop) menu when it opens.
   useLayoutEffect(() => {
     if (!open || menuPlacement !== 'down') { setFixedPos(null); return }
@@ -1026,16 +1024,22 @@ const ModelThinkButton = memo(function ModelThinkButton({
     if (r) setFixedPos({ top: r.bottom + 6, right: Math.max(0, window.innerWidth - r.right) })
   }, [open, menuPlacement])
 
-  // spec-058: when ultracode is on the CLI pins effort to xhigh (NOT max — its own /effort help
+  // spec-058: when Claude ultracode is on the CLI pins effort to xhigh (NOT max — its own /effort help
   // says "ultracode: xhigh + dynamic workflow orchestration"). Must mirror engine.ULTRACODE_EFFORT,
   // asserted by test_ultracode_effort_label_matches_engine.
   const ULTRACODE_EFFORT = 'xhigh'
-  const tag = ultracode ? ULTRACODE_EFFORT : hasThinkControl ? THINK_TAG[thinkValue] : ''
+  // Only Claude workflows override effort. Codex multi-agent is independent.
+  const tag = !adapter && ultracode ? ULTRACODE_EFFORT
+    : !hasThinkControl ? '' : thinkValue === 'persistent' ? '∞ Persistent' : thinkValue
   const isDown = menuPlacement === 'down'
+  const pillTag = !isDown && tag === '∞ Persistent' ? '∞' : tag
+  const title = [fullLabel, tag].filter(Boolean).join(' · ')
   return (
     <div className="composer-modelthink" ref={ref}>
       <button
         ref={btnRef}
+        title={title}
+        aria-label={title}
         className={`composer-modelthink-btn${ultracode ? ' ultracode-on' : ''}`}
         disabled={disabled}
         aria-haspopup="listbox"
@@ -1047,7 +1051,9 @@ const ModelThinkButton = memo(function ModelThinkButton({
         {isDown && runtimeTag && (
           <RuntimeTagChip tag={runtimeTag} title={`Runs on ${runtimeLabel || runtimeTag} — change it in the usage pill`} />
         )}
-        {planMode ? '🗺 ' : ''}{askMode && !planMode ? '🙋 ' : ''}{ultracode ? '⚡ ' : ''}{currentLabel}{tag ? ` · ${tag}` : ''}
+        {planMode ? '🗺 ' : ''}{askMode && !planMode ? '🙋 ' : ''}{ultracode ? '⚡ ' : ''}
+        <span className="composer-model-label">{isDown ? currentLabel : shortLabel}</span>
+        {pillTag && <span>· {pillTag}</span>}
       </button>
       {open && (
         <div
@@ -1060,36 +1066,40 @@ const ModelThinkButton = memo(function ModelThinkButton({
           <div className="composer-modelthink-sec">
             {adapter ? `${providerName} model (this chat)` : t['chat.model_hint']}
           </div>
-          {modelList.map(m => (
-            <div
-              key={m.value}
-              role="option"
-              aria-selected={m.value === model}
-              className={`chat-think-option${m.value === model ? ' selected' : ''}`}
-              onMouseDown={e => { e.preventDefault(); onModelChange(m.value); setOpen(false) }}
-            >
-              {m.label}
-            </div>
-          ))}
-          {hasThinkControl && <div className="composer-modelthink-sec">{t['chat.think_mode_label']}</div>}
-          {(!hasThinkControl ? [] : adapter
-            ? THINK_MODES.filter(m => !reasoningLevels || reasoningLevels.includes(m.value))
-            : THINK_MODES.filter(m => m.value !== 'ultra')).map(m => {
-            // Ultracode pins effort to xhigh — grey out the manual ladder while it's on.
-            const inert = ultracode
-            return (
-              <div
+          <div className="composer-model-list" ref={choicesRef}>
+            {modelList.map(m => (
+              <button
+                type="button"
                 key={m.value}
                 role="option"
-                aria-selected={m.value === thinkValue}
-                className={`chat-think-option${m.value === thinkValue ? ' selected' : ''}`}
-                style={inert ? { opacity: 0.4, pointerEvents: 'none' } : undefined}
-                onMouseDown={e => { e.preventDefault(); if (inert) return; onThinkChange(m.value); setOpen(false) }}
+                aria-selected={m.value === model}
+                className={`chat-think-option${m.value === model ? ' selected' : ''}`}
+                onClick={() => { onModelChange(m.value); setOpen(false) }}
               >
                 {m.label}
-              </div>
-            )
-          })}
+              </button>
+            ))}
+          </div>
+          {hasThinkControl && <div className="composer-modelthink-sec">{t['chat.think_mode_label']}</div>}
+          {hasThinkControl && THINK_MODES.filter(m => adapter && reasoningLevels
+            ? reasoningLevels.includes(m.value)
+            : m.value !== 'ultra' && m.value !== 'persistent').map(m => (
+            <button
+              type="button"
+              key={m.value}
+              role="option"
+              data-effort={m.value}
+              aria-selected={m.value === thinkValue}
+              className={`chat-think-option${m.value === thinkValue ? ' selected' : ''}`}
+              disabled={!adapter && ultracode}
+              onClick={() => { onThinkChange(m.value); setOpen(false) }}
+            >
+              {provider === 'codex' && m.value === 'max' ? 'max · deepest reasoning' : m.label}
+              {m.value === 'persistent' && (
+                <small>Keeps working on long tasks at a fixed effort. May use much more of your limit.</small>
+              )}
+            </button>
+          ))}
           {/* spec-080: Plan mode toggle — read-only planning + approval gate. Placed ABOVE
               ultracode: on a phone the menu scrolls, and the bottom section is the one that
               falls below the fold (QA finding — the row was undiscoverable at 390×844). */}
@@ -1578,7 +1588,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
   const [streaming, setStreaming] = useState(false)
   const [error, setError] = useState('')
   const [changingModel, setChangingModel] = useState(false)
-  // Thinking mode selector — persisted per-chat in localStorage; default = "default"
+  // Thinking mode selector — persisted per chat in this browser.
   // Spec-037: key is <projectId>:<chatId> so each chat has its own setting.
   const [thinkMode, setThinkMode] = useState<ThinkMode>(() => {
     try {
@@ -1587,13 +1597,17 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     return DEFAULT_THINK_MODE
   })
   useEffect(() => {
-    if (!isAdapterProvider(activeProvider) || !activeReasoningLevels?.length) return
-    if (!activeReasoningLevels.includes(thinkMode)) {
+    if (!activeChat) return
+    if (!isAdapterProvider(activeProvider)) {
+      if (thinkMode === 'persistent' || thinkMode === 'ultra') setThinkMode(DEFAULT_THINK_MODE)
+      return
+    }
+    if (activeReasoningLevels && !activeReasoningLevels.includes(thinkMode)) {
       setThinkMode(activeDefaultReasoning && activeReasoningLevels.includes(activeDefaultReasoning)
         ? activeDefaultReasoning
-        : activeReasoningLevels[0])
+        : activeReasoningLevels[0] ?? DEFAULT_THINK_MODE)
     }
-  }, [activeProvider, activeReasoningLevels, activeDefaultReasoning, thinkMode])
+  }, [activeChat, activeProvider, activeReasoningLevels, activeDefaultReasoning, thinkMode])
   // spec-058: Ultracode mode — per-chat toggle, persisted in localStorage (mirrors thinkMode).
   const [ultracode, setUltracode] = useState<boolean>(() => {
     try {
@@ -3281,7 +3295,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
       // in the wrong transcript (and it "appeared" only after a reload of the right one).
       const steerChatId = effectiveChatId
       api.chatSteer(projectId, fullText, effectiveChatId || undefined, msgId, undefined, opts?.bare ? undefined
-        : { plan_mode: planMode, ask_mode: askMode && !planMode && askModeSupportedRef.current })
+        : { plan_mode: planMode, ask_mode: askMode && !planMode && askModeSupportedRef.current,
+            effort: activeProvider === 'codex' ? thinkMode : undefined })
         .then(res => {
           if (effectiveChatIdRef.current !== steerChatId) {
             if (steerChatId) setChatActivity(prev => prev[steerChatId] === 'ready' ? prev : { ...prev, [steerChatId]: 'running' })
@@ -3380,7 +3395,7 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         // Spec-037: pass active chat_id so the backend writes session_id to the right chat entry
-        body: JSON.stringify({ prompt: fullPrompt, msg_id: msgId, think_mode: thinkMode, ...(ultracode && !opts?.bare ? { ultracode: true } : {}), ...(opts?.bare ? {} : { plan_mode: planMode }), ...(askMode && !planMode && !opts?.bare && askModeSupportedRef.current ? { ask_mode: true } : {}), ...(effectiveChatId ? { chat_id: effectiveChatId } : {}) }),
+        body: JSON.stringify({ prompt: fullPrompt, msg_id: msgId, think_mode: opts?.bare && thinkMode === 'persistent' ? undefined : thinkMode, ...(ultracode && !opts?.bare ? { ultracode: true } : {}), ...(opts?.bare ? {} : { plan_mode: planMode }), ...(askMode && !planMode && !opts?.bare && askModeSupportedRef.current ? { ask_mode: true } : {}), ...(effectiveChatId ? { chat_id: effectiveChatId } : {}) }),
         signal: ac.signal,
       })
 
@@ -4098,7 +4113,8 @@ export function ChatTab({ project, onProjectsReload, isActive, collapsed, onTogg
     resetLocalRunState()
     try {
       const res = await api.chatSteer(projectId, fullText, effectiveChatId || undefined, msgId, true,
-        { plan_mode: planMode, ask_mode: askMode && !planMode && askModeSupportedRef.current })
+        { plan_mode: planMode, ask_mode: askMode && !planMode && askModeSupportedRef.current,
+            effort: activeProvider === 'codex' ? thinkMode : undefined })
       const item = res.item
       if (item) setQueueItems(prev => addQueueItem(prev, item))
       if (isCompactCommand(fullText)) return

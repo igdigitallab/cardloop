@@ -716,7 +716,7 @@ export const api = {
   // `mode` = the toggles. A message joins only a turn of its own kind (planning, asking, normal);
   // otherwise it becomes a turn of its own, in the mode it was sent in.
   chatSteer: (id: string, text: string, chatId?: string, msgId?: string, urgent?: boolean,
-              mode?: { plan_mode: boolean; ask_mode: boolean }) =>
+              mode?: { plan_mode: boolean; ask_mode: boolean; effort?: string }) =>
     apiFetch<{
       steered: boolean;
       item?: { id: string; text: string; created_at: number };

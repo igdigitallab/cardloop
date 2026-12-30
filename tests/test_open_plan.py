@@ -333,6 +333,8 @@ async def test_a_deferred_run_whose_client_is_held_waits_quietly(aiohttp_client,
     """It reported a failed run with every look at the clock, a push message each time."""
     monkeypatch.setattr(_webapp, "_DEFERRED_FILE", tmp_path / "deferred.json")
     monkeypatch.setattr(_webapp, "_awaiting", {})
+    # The deferred job must use a different account even when the host's active login is "work".
+    monkeypatch.setattr(_engine._accounts, "active_id", lambda: _engine._accounts.MAIN_ID)
     heard: list = []
     real = _webapp._bus_publish
     monkeypatch.setattr(_webapp, "_bus_publish", lambda key, ev, persist=True: (

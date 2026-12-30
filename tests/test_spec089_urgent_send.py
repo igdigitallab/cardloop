@@ -404,3 +404,19 @@ def test_enqueue_front_flushes_to_disk(fake_ctx):
     _webapp._chat_queue_enqueue(SESSION_KEY, "urgent", front=True)
     raw = json.loads(_webapp._CHAT_QUEUE_FILE.read_text(encoding="utf-8"))
     assert [i["text"] for i in raw[SESSION_KEY]] == ["urgent", "a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("urgent", [False, True])
+async def test_codex_followup_keeps_the_selected_effort_when_queued(
+    aiohttp_client, fake_ctx, chat_app, monkeypatch, reset_state, urgent
+):
+    _webapp._last_turn_options[SESSION_KEY] = {"effort": "high"}
+    _webapp._chat_queue_init(fake_ctx)
+    _spy_redrain(monkeypatch)
+    http = await aiohttp_client(chat_app)
+    resp = await http.post("/api/projects/myproject/chat/steer",
+                           json={"text": "continue", "effort": "persistent", "urgent": urgent},
+                           headers=_auth_headers(fake_ctx))
+    assert resp.status == 201
+    assert (await resp.json())["item"]["effort"] == "persistent"

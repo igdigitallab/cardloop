@@ -249,6 +249,9 @@
 /* Combined model+think pill + its upward popover (mobile composer). */
 .composer-modelthink { position: relative; display: inline-flex; }
 .composer-modelthink-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   background: var(--bg3);
   border: 1px solid var(--border);
   color: var(--text);
@@ -257,6 +260,17 @@
   border-radius: var(--radius-sm);
   cursor: pointer;
   white-space: nowrap;
+}
+.composer-model-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.composer-model-list {
+  position: relative;
+  max-height: 18vh;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 .composer-modelthink-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .composer-modelthink-menu {
@@ -366,6 +380,24 @@
   box-shadow: none;
   z-index: 10002;
   overflow: hidden;
+}
+button:where(.chat-think-option) {
+  display: block;
+  width: 100%;
+  border: 0;
+  text-align: left;
+  background: transparent;
+}
+button.chat-think-option:disabled { opacity: .5; cursor: not-allowed; }
+.chat-think-option small {
+  display: block;
+  width: min(206px, 60vw);
+  margin-top: 3px;
+  font-size: 11px;
+  font-weight: normal;
+  white-space: normal;
+  line-height: 1.35;
+  color: var(--text2);
 }
 .chat-think-option {
   padding: 6px 12px;

@@ -183,7 +183,7 @@ async def test_run_start_resume_usage_and_interrupt(monkeypatch, tmp_path):
 
     resumed = [event async for event in codex_engine.run_codex_engine(
         project_name="demo", cwd=str(tmp_path), prompt="continue", session_key="chat:demo",
-        resume_thread_id="thread-existing-9", ctx=ctx, plan_mode=True,
+        resume_thread_id="thread-existing-9", model="gpt-test", ctx=ctx, plan_mode=True,
     )]
     resumed_instance = _FakeCodex.instances[-1]
     assert resumed_instance.resumed["thread_id"] == "thread-existing-9"
@@ -834,7 +834,7 @@ async def test_the_project_env_reaches_the_codex_process_and_its_shell(monkeypat
     ctx = {"running": {}, "DATA": tmp_path}
     env = {"TELEGRAM_BOT_TOKEN": "tg-tok", "OPENAI_API_KEY": "sk-proj", "COPS_MEDIA_DIR": str(tmp_path / "m")}
     events = [e async for e in codex_engine.run_codex_engine(
-        project_name="demo", cwd=str(tmp_path), prompt="go", session_key="chat:demo", ctx=ctx, env=env)]
+        project_name="demo", cwd=str(tmp_path), prompt="go", session_key="chat:demo", model="gpt-listed", ctx=ctx, env=env)]
     assert events[-1]["type"] == "result"
     (config,) = _FakeCodexWithConfig.configs
     assert config.env["TELEGRAM_BOT_TOKEN"] == "tg-tok"
@@ -957,3 +957,32 @@ async def test_signed_out_default_does_not_hide_other_codex_choices(monkeypatch)
     assert probes == ["work"] and info["available"] and info["models"]
     assert info["plan_type"] is None
     assert codex_engine.codex_accounts.active_id() == "main"
+
+
+@pytest.mark.asyncio
+async def test_latest_astra_is_resolved_on_the_turn_login_and_pins_stay_pinned(monkeypatch):
+    monkeypatch.setattr(codex_engine, "DEFAULT_CODEX_MODEL", "latest-astra")
+    monkeypatch.setenv("CODEX_EXTRA_MODELS", "gpt-12-astra,latest-astra")
+    entries = [{"model": "gpt-6.9-astra", "isDefault": True},
+               {"model": "gpt-7-astra", "hidden": True}, {"model": "gpt-8-astra-preview"},
+               {"model": "gpt-6.10-astra", "supportedReasoningEfforts": [
+                   {"reasoningEffort": "max"}, {"reasoningEffort": "persistent"}]}]
+
+    async def models():
+        return _Dump({"data": entries})
+
+    client = SimpleNamespace(models=models)
+    rows = codex_engine._picker_models(await codex_engine._catalog(client))
+    (default,) = [row for row in rows if row["default"]]
+    assert default["value"] == "latest-astra" and default["resolved_model"] == "gpt-6.10-astra"
+    assert default["reasoning_levels"] == ["max", "persistent"]
+    assert await codex_engine._resolve_model(client, "latest-astra", "persistent") == "gpt-6.10-astra"
+    assert await codex_engine._resolve_model(client, "gpt-6.9-astra", "high") == "gpt-6.9-astra"
+    entries.append({"model": "gpt-6.11-astra"})
+    assert await codex_engine._resolve_model(client, "latest-astra", "high") == "gpt-6.11-astra"
+    for model in ("latest-astra", "gpt-6.9-astra", "gpt-12-astra"):
+        with pytest.raises(codex_engine.CodexUnavailableError, match="Persistent is unavailable"):
+            await codex_engine._resolve_model(client, model, "persistent")
+    entries.clear()
+    with pytest.raises(codex_engine.CodexUnavailableError, match="no Astra"):
+        await codex_engine._resolve_model(client, "latest-astra", "max")

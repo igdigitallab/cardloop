@@ -302,8 +302,9 @@ async def test_chat_saves_session_id(aiohttp_client, tmp_path, project_dir):
     )
 
 
+@pytest.mark.parametrize("mode", ["max", "ultra", "persistent"])
 async def test_codex_chat_routes_thread_without_touching_claude_session(
-    aiohttp_client, tmp_path, project_dir
+    aiohttp_client, tmp_path, project_dir, mode
 ):
     codex_calls = []
 
@@ -332,13 +333,13 @@ async def test_codex_chat_routes_thread_without_touching_claude_session(
     client = await aiohttp_client(_make_app(ctx))
     resp = await client.post(
         "/api/projects/myproject/chat",
-        json={"prompt": "Continue", "chat_id": "abcdef", "think_mode": "ultra"},
+        json={"prompt": "Continue", "chat_id": "abcdef", "think_mode": mode},
         headers=_auth_headers(ctx),
     )
     events = await _read_sse_events(resp)
 
     assert codex_calls[0]["resume_thread_id"] == "thread-old-12345678"
-    assert codex_calls[0]["effort"] == "ultra"
+    assert codex_calls[0]["effort"] == mode
     assert ctx["sessions"]["1001:42"] == "claude-session-stays"
     chat = _webapp._load_chats(ctx)["myproject"]["chats"][0]
     assert chat["codex_thread_id"] == "thread-new-12345678"
@@ -536,7 +537,7 @@ async def test_chat_think_mode_ladder_passthrough(aiohttp_client, tmp_path, proj
     assert effort == level, f"Expected effort={level!r}, got: {effort!r}"
 
 
-@pytest.mark.parametrize("bad", ["default", "min", "ultra", "", "HIGH", None])
+@pytest.mark.parametrize("bad", ["default", "min", "ultra", "persistent", "", "HIGH", None])
 async def test_chat_think_mode_unknown_passes_none_effort(
     aiohttp_client, tmp_path, project_dir, bad
 ):

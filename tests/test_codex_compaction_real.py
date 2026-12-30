@@ -5,6 +5,7 @@ No login, no network, no model: see tests/codex_loopback.py. Only the account ch
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 
 import pytest
@@ -39,10 +40,10 @@ def ctx(tmp_path):
             "note_compaction": lambda key, provider, event: noted.append((key, provider, event))}
 
 
-async def _run(model, ctx, prompt, resume=None, **kwargs):
+async def _run(model, ctx, prompt, resume=None, *, selection=MODEL, **kwargs):
     async def collect():
         return [event async for event in codex_engine.run_codex_engine(
-            project_name="demo", cwd=str(model.cwd), prompt=prompt, session_key="demo", model=MODEL,
+            project_name="demo", cwd=str(model.cwd), prompt=prompt, session_key="demo", model=selection,
             resume_thread_id=resume, ctx=ctx, **kwargs)]
     return await asyncio.wait_for(collect(), _LIMIT)
 
@@ -245,3 +246,36 @@ async def test_a_late_reading_of_an_older_turn_is_not_taken_for_the_compaction(m
         turn_id, methods = await asyncio.wait_for(compact(), 8.0)
         assert turn_id != "an-older-turn"
         assert methods[0] == "turn/started" and methods[-1] == "turn/completed"
+
+
+@pytest.mark.asyncio
+async def test_native_effort_survives_start_and_resume_then_switches_back(model, ctx, monkeypatch):
+    # Loopback has no subscription catalogue. Exercise the real SDK, app-server and rollout.
+    async def catalog(client):
+        return [{"value": MODEL, "reasoning_levels": ["max", "persistent"]}]
+
+    monkeypatch.setattr(codex_engine, "_catalog", catalog)
+    thread_id = None
+    choices = ["persistent", "persistent", "max"]
+    for mode in choices:
+        events = await _run(model, ctx, "continue", thread_id, selection=codex_engine.LATEST_ASTRA, effort=mode)
+        result = _one(events, "result")
+        assert result["model"] == MODEL
+        assert not thread_id or result["thread_id"] == thread_id
+        thread_id = result["thread_id"]
+    (rollout,) = model.codex_home.glob(f"sessions/*/*/*/*{thread_id}.jsonl")
+    records = map(json.loads, rollout.read_text().splitlines())
+    assert [r["payload"]["effort"] for r in records if r["type"] == "turn_context"] == choices
+    usage = map(json.loads, (ctx["DATA"] / "codex_usage.jsonl").read_text().splitlines())
+    assert [r["effort"] for r in usage] == choices
+
+
+@pytest.mark.asyncio
+async def test_missing_persistent_never_spends_a_turn_on_another_effort(model, ctx, monkeypatch):
+    async def catalog(client):
+        return [{"value": MODEL, "reasoning_levels": ["max"]}]
+
+    monkeypatch.setattr(codex_engine, "_catalog", catalog)
+    events = await _run(model, ctx, "continue", selection=codex_engine.LATEST_ASTRA, effort="persistent")
+    assert "Persistent is unavailable" in str(_one(events, "error")["exc"])
+    assert not model.requests

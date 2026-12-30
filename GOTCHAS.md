@@ -238,6 +238,17 @@ Subsystem-level gotchas. Turn-1 safety guards (Auth, Restart/cgroup) live in CLA
 - **Everything the feed computes per message runs on EVERY keystroke and EVERY streamed delta.** `input` and the live turn are ChatTab state, so the whole feed re-renders. Measured on 520 messages (scroll-back e2e, Chrome profiler): `toLocaleDateString`/`toLocaleString` build a new Intl formatter per call and were 63 % of a keystroke — `fmtStamp` / `fmtFullStamp` are now cached per timestamp; message bodies go through the memoised `ChatMarkdown`. Typing 30 characters: 5.1 s → 0.42 s on 520 messages, 1.27 s → 0.21 s on the usual 100. A new per-message formatter or parser in the render loop must be cached the same way.
 - **Board markers: use `board._iter_markers`, never `_MARKER_RE.finditer/search/sub` on card text (spec-096 P2b, CodeQL polynomial-redos).** The pattern ends in `[^>]*-->`, so a bare `finditer` rescans to the end of the text from EVERY `<!--` start: 100 KB of `<!--ops:a <!--ops:a ...` cost 10 s on the event loop (36 s with the old `\s*` prefix). `_iter_markers` yields `Marker(id, meta, start, end)` identical to what the reference `_MARKER_RE` matches, in linear time (skip-ahead on the first `>`, only a head regex runs; CodeQL cannot see a guard around the bare pattern, alert #90); `_strip_markers` removes a marker plus the blanks before it (the old leading `\s*`). The card patterns have no two adjacent parts that can match the same character; `tests/test_board_regex_redos.py` keeps the OLD patterns and compares them on a fixture, a fuzz corpus and timing. Not covered (found, left alone): `spec_mirror._done_cards_for_spec` still has `\s*(.*?)\s*<!--`.
 
+### Codex model and effort
+- The Python SDK 0.180.0 accepts new effort strings before it adds named enum members. Use the
+  live `model/list` entry on the turn's subscription for Persistent. The CLI owns how that mode
+  translates into a Responses request. Check `turn_context.effort` in the rollout to confirm
+  what a turn selected. The loopback test in `tests/test_codex_compaction_real.py` exercises the
+  actual binary on start and resume without spending a subscription turn.
+- Keep `latest-astra` on the chat. Resolve it to a concrete id for both the thread and the turn.
+  Writing the resolved value back to the chat would silently pin it after its first message.
+  Update the matching `openai-codex` and `openai-codex-cli-bin` pins together. Updating a separate
+  terminal CLI leaves the app-server inside the virtual environment unchanged.
+
 ### Grok provider (spec-095)
 
 Operator runbook → `docs/GROK.md`. Everything below was measured on grok 1.0.46 unless it says otherwise.

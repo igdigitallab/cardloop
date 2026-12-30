@@ -15291,7 +15291,11 @@ async def _meter_runtime(ctx: dict, project: dict, chat: "dict | None",
     own = chat if chat is not None and _chat_provider(chat) == provider else None
     spec = providers.get(provider)
     if not spec.is_default:
-        return (own or {}).get("model") or spec.project_model(project, ctx) or None, False
+        model = (own or {}).get("model") or spec.project_model(project, ctx) or None
+        if provider == "codex" and model == _codex.LATEST_ASTRA:
+            info = await (ctx.get("codex_provider_info") or _codex.provider_info)()
+            model = next((m.get("resolved_model") for m in info.get("models", []) if m.get("value") == model), None)
+        return model, False
     backend = str(project.get("backend") or (own or {}).get("backend") or "")
     model = (own or {}).get("model") or project.get("model") or ctx.get("DEFAULT_MODEL", "sonnet")
     if backend:
@@ -16188,7 +16192,7 @@ async def api_chat_queue_add(req: web.Request) -> web.Response:
         v = body.get(name)
         return bool(v) if isinstance(v, bool) else None
     _q_effort = (body.get("effort")
-                 if body.get("effort") in ("low", "medium", "high", "xhigh", "max", "ultra")
+                 if body.get("effort") in _codex.CODEX_EFFORTS
                  else None)
     # spec-092 item 3: pin the runtime this message was accepted against.
     _pinned_rt = _pin_chat_runtime(ctx, project, _q_chat_id)
@@ -16388,6 +16392,7 @@ async def api_chat_steer(req: web.Request) -> web.Response:
     if _s_chat_id and not _valid_chat_id(_s_chat_id):
         return web.json_response({"error": "invalid chat_id"}, status=400)
     _s_msg_id = str(body.get("msg_id") or "")[:64]
+    _s_effort = body.get("effort") if body.get("effort") in _codex.CODEX_EFFORTS else None
     # The toggles it was sent with; None = the window does not say.
     _s_plan, _s_ask = (body[k] if isinstance(body.get(k), bool) else None for k in ("plan_mode", "ask_mode"))
     session_key = (project.get("session_key") or project.get("tg_thread", ""))
@@ -16415,7 +16420,7 @@ async def api_chat_steer(req: web.Request) -> web.Response:
         # and any still-running background children get SIGTERM'd).
         _s_opts = _last_turn_options.get(session_key) or {}
         _s_item = _chat_queue_enqueue(session_key, text, _s_chat_id, project["id"],
-                                      effort=_s_opts.get("effort"), ultracode=_s_opts.get("ultracode"),
+                                      effort=_s_effort or _s_opts.get("effort"), ultracode=_s_opts.get("ultracode"),
                                       plan_mode=_s_plan, ask_mode=_s_ask, msg_id=_s_msg_id, front=True)
         if _s_item is None:
             _chat_trace(session_key, "queue_full", msg_id=_s_msg_id, chat_id=_s_chat_id,
@@ -16438,7 +16443,7 @@ async def api_chat_steer(req: web.Request) -> web.Response:
     if await _try_steer_mid_turn(ctx, session_key, text, _s_chat_id, msg_id=_s_msg_id, plan=_s_plan, ask=_s_ask):
         return web.json_response({"steered": True})
     item = _chat_queue_enqueue(session_key, text, _s_chat_id, project["id"], plan_mode=_s_plan,
-                               ask_mode=_s_ask, msg_id=_s_msg_id)
+                               ask_mode=_s_ask, msg_id=_s_msg_id, effort=_s_effort)
     if item is None:
         _chat_trace(session_key, "queue_full", msg_id=_s_msg_id, chat_id=_s_chat_id, text=text,
                     limit=_CHAT_QUEUE_MAX)
@@ -16651,8 +16656,11 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
         # effort/ultracode are live-client fingerprint inputs — omitting them forced an
         # evict+reconnect that SIGTERMed still-working background sub-agents.
         _lto = _last_turn_options.get(session_key) or {}
-        _q_effort = item.get("effort") or _lto.get("effort")
-        if _q_effort not in ("low", "medium", "high", "xhigh", "max", "ultra"):
+        # A long-running Codex mode must never be inherited from another chat sharing this key.
+        _q_effort = item.get("effort")
+        if not _q_effort and _lto.get("effort") != "persistent":
+            _q_effort = _lto.get("effort")
+        if _q_effort not in _codex.CODEX_EFFORTS:
             _q_effort = None
         _q_ultracode = item.get("ultracode")
         if _q_ultracode is None:
@@ -16832,7 +16840,7 @@ async def _chat_queue_execute(ctx: dict, session_key: str, item: dict) -> None:
             # Legacy item (no project_id) or chats.json unavailable: keep the old behavior. The
             # flat map holds Claude's session id, so it may only ever resume a Claude run.
             resume_id = ctx["sessions"].get(session_key)
-        if provider == "claude" and _q_effort == "ultra":
+        if provider != "codex" and _q_effort in ("ultra", "persistent"):
             _q_effort = None
         # The account was validated when the message was ACCEPTED; by drain time the operator
         # can have logged that subscription out or removed it. engine.py then calls
@@ -17842,13 +17850,13 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # from a server-side drop. Absent (TG, older client) → the trace still records the stage.
     _msg_id = str(body.get("msg_id") or "")[:64]
 
-    # Thinking ladder (effort). The UI sends one of: low | medium | high | xhigh | max.
+    # The Codex ladder includes two modes filtered out for other engines below.
     # The value is passed 1:1 to run_engine as the effort override (same string the SDK's
     # EffortLevel literal expects). Anything else / missing → no override, so the engine uses
     # its own _DEFAULT_EFFORT env. Note: --effort is honored on Fable 5 (low..xhigh|max; official default high).
     _think_mode = (body.get("think_mode") or "").strip()
     _effort_override: "str | None" = (
-        _think_mode if _think_mode in {"low", "medium", "high", "xhigh", "max", "ultra"} else None
+        _think_mode if _think_mode in _codex.CODEX_EFFORTS else None
     )
 
     # spec-058 v2: Ultracode mode (per-chat toggle). When on, run_engine activates the CLI's
@@ -18015,7 +18023,7 @@ async def api_project_chat(req: web.Request) -> web.Response:
                  "provider": _provider_for_run},
                 status=409,
             )
-    if _provider_for_run == "claude" and _effort_override == "ultra":
+    if _provider_for_run != "codex" and _effort_override in ("ultra", "persistent"):
         _effort_override = None
     run_engine = _spec.engine(ctx)
     if _plan_said is not None:
@@ -18171,8 +18179,11 @@ async def api_project_chat(req: web.Request) -> web.Response:
     # A `/compact` says nothing to the agent: it opens no episode and changes no standing option.
     if not _is_compact:
         _bg_continue_reset(session_key)
-        _last_turn_options[session_key] = {"effort": _effort_override, "ultracode": _ultracode,
-                                           "plan_mode": _plan_mode, "ask_mode": _ask_mode}
+        # Persistent always needs an explicit choice on a Codex message, including follow-ups.
+        _last_turn_options[session_key] = {
+            "effort": None if _effort_override == "persistent" else _effort_override,
+            "ultracode": _ultracode, "plan_mode": _plan_mode, "ask_mode": _ask_mode,
+        }
         _crash_state_mark_dirty()  # root-fix B1: options must survive a restart for wake parity
     # spec-069 643ecf: clear COMPLETED sub-agent monitors left over from a prior turn so this
     # turn's panel starts clean (any still-running sub-agents stay). Stops done/failed rows piling up.

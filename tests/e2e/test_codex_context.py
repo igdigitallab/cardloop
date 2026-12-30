@@ -12,7 +12,7 @@ from .conftest import (
 pytestmark = pytest.mark.e2e
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def context_server(tmp_path_factory):
     root = tmp_path_factory.mktemp("context")
     app, home, cwd = root / "app", root / "home", root / "demo"
@@ -21,13 +21,19 @@ def context_server(tmp_path_factory):
     _build_app_copy(app)
     _seed_data(app, {"demo": cwd})
     (app / "data" / "chats.json").write_text(json.dumps({"demo": {"active": "aaaaaa", "chats": [
-        {"id": "aaaaaa", "provider": "codex", "name": "Main", "model": "gpt-test", "codex_thread_id": "test-thread"},
+        {"id": "aaaaaa", "provider": "codex", "name": "Main", "model": "latest-astra", "codex_thread_id": "test-thread"},
     ]}}))
     with (app / "codex_engine.py").open("a") as f:
         f.write("""
 async def provider_info(**kwargs):
     return {"provider": "codex", "enabled": True, "available": True, "authenticated": True,
-            "models": [{"value": "gpt-test", "label": "GPT Test"}], "capabilities": {"chat": True, "compact": True, "early_compact": True}}
+            "models": _picker_models([
+                {"value": "gpt-6.3-astra", "label": "GPT-6.3-Astra", "reasoning_levels": list(CODEX_EFFORTS)},
+                *[{"value": name.lower(), "label": name, "reasoning_levels": ["high", "max"],
+                   "default_reasoning": "high"} for name in ("GPT-6.2-Astra", "GPT-6.2-Sol", "GPT-6.1-Terra",
+                                                            "GPT-6.1-Sol", "GPT-6-Astra", "GPT-6-Sol")]]),
+            "capabilities": {"chat": True, "compact": True, "early_compact": True,
+                             "plan_mode": True, "multi_agent": True}}
 import time
 def refresh_rate_limits(*a, **kw):
     pass
@@ -47,7 +53,7 @@ async def run_codex_engine(**kw):
     await asyncio.sleep(2)
     items.extend([{"type": "contextCompaction", "id": "compaction-1", "startedAtMs": 1000, "completedAtMs": 2000},
                   {"type": "agentMessage", "text": "Finished."}])
-    _append_usage(kw["ctx"]["DATA"], thread_id="test-thread", model="gpt-test", project_name="demo",
+    _append_usage(kw["ctx"]["DATA"], thread_id="test-thread", model="gpt-6.3-astra", project_name="demo",
                   entrypoint="chat", session_key="demo", duration_ms=4000,
                   usage={"total_tokens": 24218, "context_window": 258400})
     yield {"type": "text", "text": "Finished."}
@@ -116,3 +122,52 @@ def test_codex_meter_survives_reload_and_drops_mid_turn(context_server, page):
     expect(page.locator(".chat-session-break:not(.chat-compact-row)")).to_contain_text("handoff summary carried over")
     expect(meter).to_have_count(0)
     expect(page.get_by_text("of context used", exact=False)).to_have_count(0)
+
+
+def test_codex_persistent_is_per_model_and_visible_on_mobile(context_server, page):
+    page.set_default_timeout(10000)
+    _login(page, context_server)
+    open_project(page, "demo")
+    pill = page.locator(".composer-modelthink-btn:visible")
+    menu = page.locator(".composer-modelthink-menu:visible")
+    persistent = menu.locator("[data-effort=persistent]")
+    expect(pill).to_contain_text("GPT-6.3-Astra")
+    pill.click()
+    expect(persistent).to_contain_text("limit")
+    menu.locator("[data-effort=max]").click()
+    expect(pill).to_contain_text("max")
+    pill.click()
+    menu.locator("[data-testid=multi-agent-row]").click()
+    expect(pill).to_contain_text("max")
+    if not menu.is_visible():
+        pill.click()
+    persistent.click()
+    expect(pill).to_contain_text("∞ Persistent")
+    page.reload()
+    open_project(page, "demo")
+    expect(pill).to_contain_text("∞ Persistent")
+    if os.environ.get("E2E_SHOTS"):
+        pill.click()
+        menu.screenshot(path=os.path.join(os.environ["E2E_SHOTS"], "persistent.png"))
+        page.keyboard.press("Escape")
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(pill).to_contain_text("6.3")
+    expect(pill).to_contain_text("∞")
+    assert pill.evaluate("e => e.scrollWidth <= e.clientWidth")
+    pill.click()
+    expect(persistent).to_have_attribute("aria-selected", "true")
+    expect(persistent).to_be_in_viewport(ratio=0.99)
+    if os.environ.get("E2E_SHOTS"):
+        page.screenshot(path=os.path.join(os.environ["E2E_SHOTS"], "persistent-mobile.png"))
+    page.keyboard.press("Escape")
+    page.set_viewport_size({"width": 1280, "height": 800})
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/chat")) as sent:
+        send_chat(page, "Complete the task.")
+    assert sent.value.post_data_json["think_mode"] == "persistent"
+    expect(page.locator(".chat-msg-body", has_text="Finished.")).to_be_visible()
+    pill.click()
+    menu.get_by_text("GPT-6.2-Astra", exact=True).click()
+    expect(pill).to_contain_text("GPT-6.2-Astra")
+    expect(pill).to_contain_text("high")
+    pill.click()
+    expect(persistent).to_have_count(0)

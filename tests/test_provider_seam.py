@@ -191,7 +191,9 @@ def _install_engines(ctx, case, calls):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["claude", "codex"])
-async def test_queue_drain_kwargs_and_writeback(fake_ctx, codex_on, provider):
+@pytest.mark.parametrize("effort", [None, "persistent"])
+async def test_queue_drain_kwargs_and_writeback(fake_ctx, codex_on, provider, effort, monkeypatch):
+    monkeypatch.setitem(_webapp._last_turn_options, SESSION_KEY, {"effort": "persistent"})
     case = CASES[provider]
     _seed_chat(fake_ctx, provider=provider, model=case["model"], field=case["field"],
                value="OLD-ID",
@@ -200,7 +202,7 @@ async def test_queue_drain_kwargs_and_writeback(fake_ctx, codex_on, provider):
     pinned = _webapp._pin_chat_runtime(fake_ctx, {"id": PROJECT_ID}, CHAT_ID)
     assert pinned == {"provider": provider, "model": case["model"]}
     item = _webapp._chat_queue_enqueue(SESSION_KEY, "do the thing", chat_id=CHAT_ID,
-                                       project_id=PROJECT_ID, pinned_runtime=pinned)
+                                       project_id=PROJECT_ID, pinned_runtime=pinned, effort=effort)
     assert item is not None
     calls: list = []
     _install_engines(fake_ctx, case, calls)
@@ -215,6 +217,7 @@ async def test_queue_drain_kwargs_and_writeback(fake_ctx, codex_on, provider):
     kw = calls[0]
     assert set(kw) == case["keys"], (set(kw) ^ case["keys"])
     assert kw["ctx"] is fake_ctx
+    assert kw["effort"] == (effort if provider == "codex" else None)
     assert kw["model"] == case["model"]
     assert kw[case["resume_kwarg"]] == "OLD-ID"
     assert kw["ephemeral"] is False

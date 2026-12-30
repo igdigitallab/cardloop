@@ -28,6 +28,9 @@ PROVIDER = "codex"
 # (gpt-5.6-sol, retired 2026-12-23) while new chats kept being stamped with it.
 DEFAULT_CODEX_MODEL = os.getenv("CODEX_MODEL", "").strip()
 CODEX_REASONING_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
+# Only a live model row can opt into Persistent. A manually added model has no such row.
+CODEX_EFFORTS = (*CODEX_REASONING_LEVELS, "persistent")
+LATEST_ASTRA = "latest-astra"
 _REGISTRY_TTL_SEC = 300.0
 _registry_cache: dict = {"ts": 0.0, "data": None}
 # Limits (`refresh_rate_limits`): when they were last asked for, the read in flight, the last failure.
@@ -59,12 +62,71 @@ def _configured_extra_models() -> list[str]:
     return out
 
 
-def _registry_default(raw_models: list) -> str:
-    """The model the app-server's `model/list` marks `isDefault` ("" when it marks none)."""
-    for item in raw_models:
-        if item.get("isDefault") and not item.get("hidden"):
-            return item.get("model") or item.get("id") or ""
-    return ""
+def _latest_astra(rows: list[dict]) -> dict | None:
+    """Newest public, numbered Astra on this login. Ignore previews and other model families."""
+    candidates = {}
+    for row in rows:
+        match = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-astra", row.get("value") or "")
+        if match:
+            candidates[tuple(map(int, match[1].split(".")))] = row
+    return candidates[max(candidates)] if candidates else None
+
+
+async def _catalog(codex) -> list[dict]:
+    raw = (await codex.models()).model_dump(mode="json", by_alias=True).get("data") or []
+    rows = []
+    for item in raw:
+        model_id = item.get("model") or item.get("id")
+        if item.get("hidden") or not model_id:
+            continue
+        rows.append({
+            "value": model_id,
+            "label": item.get("displayName") or model_id,
+            "default": bool(item.get("isDefault")),
+            "default_reasoning": item.get("defaultReasoningEffort"),
+            "reasoning_levels": [
+                e["reasoningEffort"] for e in item.get("supportedReasoningEfforts") or []
+                if e.get("reasoningEffort") in CODEX_EFFORTS
+            ],
+        })
+    return rows
+
+
+def _picker_models(rows: list[dict]) -> list[dict]:
+    latest = _latest_astra(rows)
+    if latest:
+        rows = [dict(latest, value=LATEST_ASTRA, label=f"Latest Astra · {latest['label']}",
+                     default=False, resolved_model=latest["value"]), *rows]
+    listed = {row["value"] for row in rows}
+    for model_id in _configured_extra_models():
+        if model_id not in listed and model_id != LATEST_ASTRA:
+            rows.append({"value": model_id, "label": model_id, "default": False,
+                         "default_reasoning": None, "reasoning_levels": list(CODEX_REASONING_LEVELS)})
+    if DEFAULT_CODEX_MODEL in {row["value"] for row in rows}:
+        for row in rows:
+            row["default"] = row["value"] == DEFAULT_CODEX_MODEL
+    return rows
+
+
+async def _resolve_model(codex, model: str, effort: str | None) -> str | None:
+    # Always check the selected subscription, even if another login populated the UI cache.
+    if model and model != LATEST_ASTRA and effort != "persistent":
+        return model
+    rows = await _catalog(codex)
+    if model == LATEST_ASTRA:
+        latest = _latest_astra(rows)
+        if not latest:
+            raise CodexUnavailableError("This Codex login lists no Astra model. Choose another model or login.")
+        model = latest["value"]
+    if not model:
+        model = next((row["value"] for row in rows if row["default"]), "")
+    if effort == "persistent" and not any(
+        row["value"] == model and "persistent" in row["reasoning_levels"] for row in rows
+    ):
+        raise CodexUnavailableError(
+            f"Persistent is unavailable for {model or 'the default model'} on this Codex login. "
+            "Choose another reasoning mode or model.")
+    return model or None
 
 
 def default_model() -> str:
@@ -196,7 +258,7 @@ async def provider_info(*, force: bool = False) -> dict:
             "authenticated": False,
             "auth_type": None,
             "models": [],
-            "reasoning_levels": list(CODEX_REASONING_LEVELS),
+            "reasoning_levels": list(CODEX_EFFORTS),
             "capabilities": _capabilities(),
             "error": "Codex is disabled by CODEX_ENABLED=false",
         }
@@ -220,33 +282,7 @@ async def provider_info(*, force: bool = False) -> dict:
                     "Codex is not signed in with a ChatGPT subscription (an API key is not accepted): limits menu → "
                     "Manage subscriptions → Log in"
                 )
-            response = await codex.models()
-            raw_models = response.model_dump(mode="json", by_alias=True).get("data") or []
-            models = []
-            for item in raw_models:
-                if item.get("hidden"):
-                    continue
-                models.append({
-                    "value": item.get("model") or item.get("id"),
-                    "label": item.get("displayName") or item.get("model") or item.get("id"),
-                    "default": bool(item.get("isDefault")),
-                    "default_reasoning": item.get("defaultReasoningEffort"),
-                    "reasoning_levels": [
-                        effort.get("reasoningEffort")
-                        for effort in item.get("supportedReasoningEfforts") or []
-                        if effort.get("reasoningEffort")
-                    ],
-                })
-            listed = {item.get("value") for item in models}
-            for model_id in _configured_extra_models():
-                if model_id not in listed:
-                    models.append({
-                        "value": model_id,
-                        "label": model_id,
-                        "default": False,
-                        "default_reasoning": None,
-                        "reasoning_levels": list(CODEX_REASONING_LEVELS),
-                    })
+            models = _picker_models(await _catalog(codex))
             data = {
                 "provider": PROVIDER,
                 "enabled": True,
@@ -255,7 +291,7 @@ async def provider_info(*, force: bool = False) -> dict:
                 "auth_type": auth_type,
                 "plan_type": plan_type if not probe else None,
                 "models": models,
-                "reasoning_levels": list(CODEX_REASONING_LEVELS),
+                "reasoning_levels": list(CODEX_EFFORTS),
                 "capabilities": _capabilities(),
                 "error": None,
             }
@@ -267,7 +303,7 @@ async def provider_info(*, force: bool = False) -> dict:
             "authenticated": False,
             "auth_type": None,
             "models": [],
-            "reasoning_levels": list(CODEX_REASONING_LEVELS),
+            "reasoning_levels": list(CODEX_EFFORTS),
             "capabilities": _capabilities(),
             "error": str(exc),
         }
@@ -440,7 +476,7 @@ def _cache_fields(request) -> dict:
 
 def _append_usage(data_dir: Path | None, *, thread_id: str, model: str, project_name: str,
                   session_key: str, entrypoint: str, usage: dict, duration_ms: int | None,
-                  compactions: "list[dict] | None" = None) -> None:
+                  compactions: "list[dict] | None" = None, effort: str | None = None) -> None:
     if data_dir is None:
         return
     try:
@@ -450,6 +486,8 @@ def _append_usage(data_dir: Path | None, *, thread_id: str, model: str, project_
             "project": project_name, "session_key": session_key, "entrypoint": entrypoint,
             "model": model, "duration_ms": duration_ms, **usage,
         }
+        if effort:
+            row["effort"] = effort
         if compactions:
             row["compactions"] = compactions
         with path.open("a", encoding="utf-8") as fh:
@@ -898,7 +936,7 @@ async def run_codex_engine(
     data_dir = (ctx or {}).get("DATA")
     login = codex_accounts.login_key(account_id)
     selected_model = model or default_model()
-    selected_effort = effort if effort in CODEX_REASONING_LEVELS else None
+    selected_effort = effort if not manual and effort in CODEX_EFFORTS else None
     sandbox = Sandbox.read_only if plan_mode else Sandbox.full_access
     developer_instructions = _developer_instructions(
         project_name, cwd, plan_mode=plan_mode, multi_agent=multi_agent, media=adapter_env.media_hint(env),
@@ -920,7 +958,7 @@ async def run_codex_engine(
             data_dir, thread_id=thread.id, model=selected_model, project_name=project_name,
             session_key=session_key, entrypoint=entrypoint,
             usage=_usage_dict(tracker.request, total, tracker.size()[1]),
-            duration_ms=getattr(final_turn, "duration_ms", None), compactions=tracker.compactions,
+            duration_ms=getattr(final_turn, "duration_ms", None), compactions=tracker.compactions, effort=selected_effort,
         )
 
     def result() -> dict:
@@ -942,11 +980,7 @@ async def run_codex_engine(
                 f"Codex requires ChatGPT subscription auth (current auth: {auth_type or 'none'}): limits menu → "
                 "Manage subscriptions → Log in"
             )
-        if not selected_model:
-            # Cold registry cache and no CODEX_MODEL: ask this session's registry rather than let
-            # the app-server fall back to ~/.codex/config.toml (the operator's own CLI setting).
-            listed = (await codex.models()).model_dump(mode="json", by_alias=True).get("data") or []
-            selected_model = _registry_default(listed) or None
+        selected_model = await _resolve_model(codex, selected_model, selected_effort)
         thread_kwargs = {
             "approval_mode": ApprovalMode.deny_all,
             "cwd": cwd,
